@@ -108,6 +108,7 @@
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
 #include "../../metal/src/engine/window_batch.h"   // EN2: the batch slots' sequences in the decode window
+#include "../../metal/src/engine/window_sample.h"  // Metal sampling: sampling_on() for the INFO line
 #endif
 
 #include <array>
@@ -9684,6 +9685,11 @@ int main(int argc, char** argv) {
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups)).c_str() : "");
+#if defined(STRATA_GPU_METAL)
+            // METAL_SAMPLING_SPEC.md D7: Metal has no logit_bias (the server merges INFO lines key by key, a later key
+            // wins, and then refuses a biased request), and says whether STRATA_METAL_SAMPLING=1 samples on the host
+            std::printf("INFO logit_bias=0 metal_sampling=%d\n", strata::metal_engine::sampling_on() ? 1 : 0);   // D7
+#endif
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the
