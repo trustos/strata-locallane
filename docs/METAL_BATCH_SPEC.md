@@ -138,9 +138,7 @@ The unfused GDN path (`STRATA_METAL_FUSE=0`) also works unchanged: `gdn_step` wr
   3. The `attn_output` gemv with ntok = S.
 - `moe_half(ds, l, S)`: the MoE half of `layer()` (`:760-885`), unchanged and row-independent. Streaming cuts are recorded by its existing `if (cuts_) cuts_->push_back(...)` at `:862`.
 
-**Score and top-k are always pushed per row.** For `n_kv <= 2051`, `qsa_topk2` writes the identity (`qsa2.metal:132-133`). The solo fused window instead skips both (`sel`, `:724`, `:977`) and reads `qids_` identity rows. Both give `qsa_attn` the same ids, so the result is bitwise the same. After every batch window `qdirty_ = true`, so the next solo `!sel` window rewrites the identity (`:979-983`).
-
-Optional micro-optimization: give score grid 0 when `pos+1 <= 2051`. topk2 cannot be skipped, because it writes the identity rows.
+**Score and top-k per window, as solo (W2 review; supersedes "always pushed per row").** The window selects when `!fuse_` or any row has `pos+1 > 2051`; then score and top-k run for every row, and a row with `n_kv <= 2051` gets the identity from `qsa_topk2` (`qsa2.metal:132-133`). Otherwise the window skips both, as the solo fused window does (`sel`, `:724`, `:977`), and its rows read `qids_` identity rows. Both give `qsa_attn` the same ids, so the result is bitwise the same. `qdirty_` follows `run()` (`:979-983`): a selecting window sets it; a window that skips restores the identity first if it is set. Skipping saves 2 x 12 x S dispatches and 24 barrier stages a window, so the barriers equal those of the solo one-token window at the same selection.
 
 **Window-level plan** (`build_batch(BCached& b, S)`):
 1. `nb_ = false; cur_inj_ = 0; rec_ = nullptr; cuts_ = stream_ ? &b.c.cuts : nullptr; brec_ = &b;`
@@ -153,7 +151,7 @@ Optional micro-optimization: give score grid 0 when `pos+1 <= 2051`. topk2 canno
 6. `gr_read("output_hc", true, XA_, true, S)`, the head gemv over S rows, `argmax_part` grid (120,S) and `argmax_final` grid S (`:1069-1084`).
 7. `brec_ = nullptr; cuts_ = nullptr;`
 
-**Batch dispatch cache.** `std::map<int, BCached> bcache_` is keyed by **S only**. It wraps the solo `Cached` (`:254-258`), so the existing `run_ds(Cached&)` (`:1096-1099`) runs it, plain or streamed with `at_cut`:
+**Batch dispatch cache.** `std::map<int, BCached> bcache_` is keyed by **S and the selection** (`S * 2 + sel`). It wraps the solo `Cached` (`:254-258`), so the existing `run_ds(Cached&)` (`:1096-1099`) runs it, plain or streamed with `at_cut`:
 
 ```cpp
 struct BCached { Cached c; std::vector<int> qrow; };   // c.qsa = (dispatch, kind) as solo; qrow[k] = the row of c.qsa[k]

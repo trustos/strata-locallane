@@ -361,7 +361,10 @@ int64_t Window::prompt_piece_min() const {
 // every gemv, the hyper-connection reads, the MoE, the head, the argmax) runs once over the S rows (the weights read
 // once); the work on per-sequence state (gdn_step, the QSA chain, ple_conv_add) runs as one-token dispatches per row,
 // reading the row's scratch through offsets (row s uses the bytes solo row s would) and its sequence's state through
-// rb_[s].  Each such stage's row 0 sits behind the barrier, rows 1.. beside it: the barriers are the solo window's.
+// rb_[s].  Each such stage's row 0 sits behind the barrier, rows 1.. beside it, so the barriers are those of the solo
+// one-token window at the same selection: the window selects (score and top-k for every row: 5 QSA stages a layer) when
+// any row's context passes the 2051-cell budget or STRATA_METAL_FUSE=0, else it skips them as the solo window does (3).
+// The per-row dispatches are the only extra: (S - 1) per stage, and S - 1 ple_conv_add.
 
 namespace {
 // the per-row scratch strides in bytes (one token of the solo window's buffers)
@@ -371,8 +374,9 @@ constexpr size_t kRowQkv = 10240 * 4, kRowAB = 48 * 4, kRowZ = 6144 * 4, kRowQfu
 }  // namespace
 
 // one layer of the batch window (layer()'s dispatch plan with per-row state dispatches); the QsaArgs positions are
-// patched by run_batch on every run (kinds as the solo window's rec_: 0 prep/top-k/attn, 1 merge, 2 score)
-void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S) {
+// patched by run_batch on every run (kinds as the solo window's rec_: 0 prep/top-k/attn, 1 merge, 2 score).  sel: the
+// rows select their cells (score + top-k); else they read qids_' identity rows, as the solo window within the budget
+void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel) {
     const std::string b = "blk." + std::to_string(l) + ".";
     gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_), XA_, false, S);
     if (l % 4 != 3) {
@@ -452,9 +456,9 @@ void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S) {
             push(ds, d);
             rec(0, s);
         }
-        // the score and the top-k always (the solo fused window skips them up to 2051 cells and reads identity ids;
-        // qsa_topk2 writes the identity there: the same ids, bitwise)
-        for (int s = 0; s < S; ++s) {
+        // the score and the top-k when the window selects (a row within 2051 cells gets the identity from qsa_topk2,
+        // the ids the solo window reads from qids_ there: the same ids, bitwise)
+        for (int s = 0; s < S && sel; ++s) {
             const size_t r = (size_t) s;
             mtl::Dispatch d;
             d.p = P(lqsa_, "qsa_score", {}, "qsa_score");
@@ -467,7 +471,7 @@ void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S) {
             push(ds, d);
             rec(2, s);
         }
-        for (int s = 0; s < S; ++s) {
+        for (int s = 0; s < S && sel; ++s) {
             const size_t r = (size_t) s;
             mtl::Dispatch d;
             d.p = P(lqsa_, "qsa_topk2", {}, "qsa_topk");
@@ -517,8 +521,8 @@ void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S) {
     moe_half(ds, l, S);   // row-independent; with SSD streaming it records the layer's cut (cuts_)
 }
 
-// the batch window's dispatch list for S rows (once per S; the rows' buffers come through rb_)
-void Window::build_batch(BCached& bc, int S) {
+// the batch window's dispatch list for S rows (once per S and selection; the rows' buffers come through rb_)
+void Window::build_batch(BCached& bc, int S, bool sel) {
     std::vector<mtl::Dispatch>& ds = bc.c.ds;
     nb_ = false;
     cur_inj_ = 0;
@@ -531,7 +535,7 @@ void Window::build_batch(BCached& bc, int S) {
         nb_ = true;
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, S);
     }
-    batch_layer(ds, 0, S);
+    batch_layer(ds, 0, S, sel);
     if (ple_on_) {
         // run()'s PLE block over the S rows (keep the two in step), but ple_conv_add per row with its sequence's history
         const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
@@ -572,7 +576,7 @@ void Window::build_batch(BCached& bc, int S) {
             push(ds, g4);
         }
     }
-    for (int l = 1; l < 48; ++l) batch_layer(ds, l, S);
+    for (int l = 1; l < 48; ++l) batch_layer(ds, l, S, sel);
     // ---- the final mixer, the head and the greedy pick over the S rows
     gr_read(ds, "output_hc", true, XA_, true, S);
     gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, S);
@@ -600,18 +604,27 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     if (bpending_) { err = "metal window: the last batch window is not committed"; return false; }
     if (S < 1 || S > MAXT) { err = "metal window: a batch window of " + std::to_string(S) + " rows (1.." + std::to_string(MAXT) + ")"; return false; }
     if (seqs == nullptr || tokens == nullptr || pos == nullptr || out == nullptr) { err = "metal window: run_batch without its rows"; return false; }
+    // the rows, read once before anything is written: out may be the caller's tokens (or seqs) array
+    int sq[MAXT];
+    int32_t tk[MAXT];
+    int64_t ps[MAXT];
+    for (int s = 0; s < S; ++s) {
+        sq[s] = seqs[s];
+        tk[s] = tokens[s];
+        ps[s] = pos[s];
+    }
     const gguf::Tensor& te = T("token_embd.weight");
     const int64_t n_embd_rows = (int64_t) te.shape[1];
     for (int s = 0; s < S; ++s) {
-        const int q = seqs[s];
+        const int q = sq[s];
         if (q < 0 || q > n_slots()) { err = "metal window: batch row " + std::to_string(s) + ": no sequence " + std::to_string(q); return false; }
         for (int j = 0; j < s; ++j)
-            if (seqs[j] == q) { err = "metal window: sequence " + std::to_string(q) + " is in the batch twice"; return false; }
-        if (pos[s] < 0 || pos[s] + 2 >= max_cells_) {   // as run(): pos0 + T + 1 < max_cells_
-            err = "metal window: batch row " + std::to_string(s) + " at cell " + std::to_string(pos[s]) + " runs past the context";
+            if (sq[j] == q) { err = "metal window: sequence " + std::to_string(q) + " is in the batch twice"; return false; }
+        if (ps[s] < 0 || ps[s] + 2 >= max_cells_) {   // as run(): pos0 + T + 1 < max_cells_
+            err = "metal window: batch row " + std::to_string(s) + " at cell " + std::to_string(ps[s]) + " runs past the context";
             return false;
         }
-        if (tokens[s] < 0 || tokens[s] >= n_embd_rows) { err = "metal window: batch row " + std::to_string(s) + ": token out of range"; return false; }
+        if (tk[s] < 0 || tk[s] >= n_embd_rows) { err = "metal window: batch row " + std::to_string(s) + ": token out of range"; return false; }
         if (q == 0 && mrope_on()) { err = "metal window: sequence 0 reads pictures (M-RoPE): not batched"; return false; }
     }
     if (rb_[0].gst.size() != 36 || rb_[MAXT - 1].pooled.size() != 12) {   // sized once by init_slots, never resized
@@ -625,23 +638,23 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     const size_t rbytes = ref::row_bytes(te.type, N);
     for (int s = 0; s < S; ++s) {
         float* r = R_.as<float>() + (size_t) s * HC * N;
-        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[s] * rbytes, r, N);
+        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tk[s] * rbytes, r, N);
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
     // ---- the PLE rows: each row's n-grams from its own sequence's token window, the main session's table
     if (ple_on_) {
         uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
         for (int s = 0; s < S; ++s) {
-            const SeqView v = view(seqs[s]);
+            const SeqView v = view(sq[s]);
             int32_t prev[2] = {v.owner->ple_prev[0], v.owner->ple_prev[1]};
-            strata::kernels::ngram_rows(&tokens[s], prev, 1, ss_->ple.consts, rows + s * strata::kernels::PLE_N_HEADS);
+            strata::kernels::ngram_rows(&tk[s], prev, 1, ss_->ple.consts, rows + s * strata::kernels::PLE_N_HEADS);
         }
         if (!ss_->ple.table->gather_batch(rows, (size_t) S, emb_.as<float>(), err)) return false;
     }
     // ---- the rows' buffers (struct copies into the vectors the cached dispatches point at)
     for (int s = 0; s < S; ++s) {
         RowBind& r = rb_[s];
-        const SeqView v = view(seqs[s]);
+        const SeqView v = view(sq[s]);
         const int h = *v.hp;
         for (size_t i = 0; i < r.gst.size(); ++i) {
             r.gst[i] = (*v.gst)[i];
@@ -659,31 +672,41 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
         }
         r.pleHist = *v.pleHist;
     }
-    qdirty_ = true;   // the top-k wrote qids_ rows: the next solo window without selection restores the identity
-    BCached& bc = bcache_[S];
-    if (bc.c.ds.empty()) build_batch(bc, S);
+    // ---- the QSA selection, as run()'s: with FUSE on and every row within the 2051-cell budget the window skips the
+    // score and the top-k and its rows read the identity cell lists of qids_ (restored here after a window that
+    // selected); else every row selects (a row within the budget gets the identity from the top-k: the same ids)
+    bool sel = !fuse_;
+    for (int s = 0; s < S; ++s) sel = sel || ps[s] + 1 > 2051;
+    if (sel) qdirty_ = true;
+    else if (qdirty_) {
+        for (int t = 0; t < MAXT; ++t)
+            for (int c = 0; c < 2051; ++c) qids_.as<int>()[t * 2051 + c] = c;
+        qdirty_ = false;
+    }
+    BCached& bc = bcache_[S * 2 + (sel ? 1 : 0)];
+    if (bc.c.ds.empty()) build_batch(bc, S, sel);
     // the positions, every run (the first build too): the QsaArgs (the dispatch's last inline argument; qsa_prep has
     // the M-RoPE table bound after it) and the score grid
     for (size_t k = 0; k < bc.c.qsa.size(); ++k) {
         const auto [i, kind] = bc.c.qsa[k];
         const int row = bc.qrow[k];
         mtl::Dispatch& d = bc.c.ds[(size_t) i];
-        const QsaArgs a{(uint32_t) pos[row], 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : 1), eps_};
+        const QsaArgs a{(uint32_t) ps[row], 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : 1), eps_};
         mtl::Arg* qa = nullptr;
         for (auto& g : d.args)
             if (!g.bytes.empty()) qa = &g;
         std::memcpy(qa->bytes.data(), &a, sizeof a);
-        if (kind == 2) d.grid[0] = (uint32_t) (((pos[row] + 1) / 4 + 1 + 7) / 8);
+        if (kind == 2) d.grid[0] = (uint32_t) (((ps[row] + 1) / 4 + 1 + 7) / 8);
     }
     seg_T_ = S;
     last_gpu_ms_ = 1000.0 * run_ds(bc.c);   // plain, or segmented at the layers' cuts (SSD streaming)
     last_n_disp_ = (int) bc.c.ds.size();
     for (int s = 0; s < S; ++s) {
-        const SeqView v = view(seqs[s]);
+        const SeqView v = view(sq[s]);
         *v.hp = 1 - *v.hp;   // each row committed its token in the step: its sequence's conv history turned
+        bseq_[s] = sq[s];
+        btok_[s] = tk[s];
         out[s] = tokout_.as<int32_t>()[s];
-        bseq_[s] = seqs[s];
-        btok_[s] = tokens[s];
     }
     brows_ = S;
     bpending_ = true;
@@ -694,10 +717,10 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     if (trace) {
         std::string rows;
         for (int s = 0; s < S; ++s)
-            rows += (s ? ", " : "") + std::to_string(seqs[s]) + "@" + std::to_string(pos[s]) + " " + std::to_string(tokens[s]) +
-                    "->" + std::to_string(out[s]);
-        std::fprintf(stderr, "strata metal: batch window S=%d [%s] %.2f ms (GPU %.2f ms, %d dispatches)\n", S, rows.c_str(), bms_,
-                     last_gpu_ms_, last_n_disp_);
+            rows += (s ? ", " : "") + std::to_string(sq[s]) + "@" + std::to_string(ps[s]) + " " + std::to_string(tk[s]) + "->" +
+                    std::to_string(tokout_.as<int32_t>()[s]);
+        std::fprintf(stderr, "strata metal: batch window S=%d [%s] %.2f ms (GPU %.2f ms, %d dispatches%s)\n", S, rows.c_str(), bms_,
+                     last_gpu_ms_, last_n_disp_, sel ? ", selecting" : "");
     }
     return true;
 }

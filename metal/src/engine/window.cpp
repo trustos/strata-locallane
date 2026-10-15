@@ -307,7 +307,8 @@ private:
     int bseq_[MAXT] = {};
     int32_t btok_[MAXT] = {};
     int64_t cells_in_ = 0;                     // the max_cells init was given (max_cells_ is window_cells of it)
-    // the batch window's dispatch list per S (window_batch.inc): rows through rb_, positions patched every run
+    // the batch window's dispatch list per (S, selection) (window_batch.inc; key S * 2 + sel): rows through rb_,
+    // positions patched every run
     struct BCached {
         Cached c;                 // c.qsa: (dispatch, kind) as the solo window's; run by run_ds (plain or streamed)
         std::vector<int> qrow;    // qrow[k]: the batch row of c.qsa[k]
@@ -316,8 +317,8 @@ private:
     BCached* brec_ = nullptr;     // the list being built (batch_layer records its per-row QSA dispatches)
     int bwin_ = -1;               // the solo window count (win_n_) at the last batch window: its rows' logits valid while equal
     double bms_ = 0;              // the last batch window's time, host included
-    void batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S);
-    void build_batch(BCached& b, int S);
+    void batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel);
+    void build_batch(BCached& b, int S, bool sel);
     int solo_windows() const { int n = 0; for (int t = 1; t <= MAXT; ++t) n += win_n_[t]; return n; }
     SeqView view(int q);
     void flush_fold();
