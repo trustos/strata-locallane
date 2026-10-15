@@ -801,6 +801,17 @@ The other three landed together on `mb-cc` (CC), so the cache can be turned on:
   `conversations.limit_reuse(0)` keeps the next park from reusing it.  (The CUDA path has the same exposure; it is left
   unchanged, the CUDA text must stay byte-identical.)
 
+- **Memory (CC review, below).** The cache's budget is part of the engine's memory plan: `generate.cpp` passes
+  `--conversation-cache-mib` to the window (`set_host_reserve`) before the model loads, and `arena_budget.h` counts it
+  as if the process held it already (`ArenaMem::host_reserve`): the streaming arena is that much smaller, the batch
+  slots' sums (resident and anonymous) include it, and the choice between a resident pack and streaming adds it to the
+  12 GiB beside the pack.  The user's shape as estimated in 1.5 (Q2_0 wrapped, 8 slots) still fits with a 16 GiB
+  cache: 72.1 GB resident of 96.2, 39.1 GB anonymous of 82.5.  UD-Q4_K_XL with a 16 GiB cache streams (112.6 GB >
+  96.2), and the engine says why.  The admission reading on Metal counts only the file cache above the floor macOS
+  keeps (`vm.vm_page_filecache_min`).  Memory an eviction frees stays in the process on macOS (the allocator keeps it
+  for reuse), so the reading does not rise; the admission credits it to the incoming snapshot, which reuses it.  With
+  the cache off, the plan is the same bit for bit (`arena_budget_test` case e).
+
 Check: `metal/tools/batch_e2e.py convcache` with the config LocalLane runs (the stage is described in its docstring).
 
 ### 3.12 `serve/server.py` and `metal/setup_mac.py`
@@ -1107,3 +1118,22 @@ Also fixed while verifying, not raised by reviewers:
 - `BCached` wraps the solo `Cached`, so `run_ds` runs it streamed or plain; `rec_ = nullptr` while building.
 - The G6 refusal uses the `ERR BGENI:` prefix, so the #1994 slot-conflict retry does not swallow it.
 - G7 prints a separate guarded INFO line instead of editing the shared INFO printf, which keeps the CUDA text byte-identical.
+
+### CC review (2026-10-15)
+
+Two findings on `mb-cc`, both fixed:
+1. **[major] The memory plan did not count the conversation cache.** The streaming arena was sized to the footprint cap
+   as if the cache took nothing, and the cache's only guard, the 2560 MiB free-memory floor, was read against a macOS
+   figure that counted file cache macOS keeps (its floor here is 24.8 GiB, against 9.6 GiB of file-backed pages when
+   checked: the old reading said 30.5 GiB available, the new one 20.9).  Fixed in both places (3.11, "Memory"): the
+   budget is a host reserve in every rule of `arena_budget.h` and in `ExpertStream::wanted`, and the reading counts
+   only the file cache above that floor.
+2. **[minor] An eviction did not raise the reading on macOS,** so the admission loop could drop every parked
+   conversation and still refuse the park.  Measured on this Mac (CPU only): after freeing 32 segments of 16 MiB the
+   process footprint stayed at 514 MiB, `malloc_zone_pressure_relief` gave back 0 bytes, and the next 32 segments reused
+   the same memory.  The loop now credits the bytes it freed that the reading did not show (freed less what the
+   reading rose by since before `make_room`), and asks macOS only for the rest of the snapshot.  A Metal-only line says
+   when that credit decided a park.
+`generate.cpp` and `conversation_memory.cpp` pass the unifdef check against `17461ae`; the engine builds;
+`arena_budget_test` passes.  Not run on the real weights: before merging, `batch_e2e.py convcache` (no "skip parking"
+from the stricter reading), `throughput` (the slot caps and footprints with the cache off), `parity` and `solospeed`.
