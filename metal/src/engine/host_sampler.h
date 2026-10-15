@@ -14,7 +14,8 @@
 //   - `tail` is `sampled_tail_warp` (:482-548) with kProb = false and no Gumbel pick, in FP64 as there;
 //   - `philox_c0` / `philox_uniform` are the kernel's non-standard Philox 4x32-10 (:42-64).
 // One deliberate deviation (D9): a row whose tempered logits are not finite returns its top entry, where CUDA's pick
-// comes from NaN arithmetic.  The header does no I/O; `*nonfinite` tells the caller that D9 fired.
+// comes from NaN arithmetic.  The header does no I/O; `*nonfinite` tells the caller that D9 fired.  Invalid input (a
+// null row, n_vocab <= 0, an empty list) returns kInvalid (-1), never a token id: the caller fails the row on it.
 //
 // Equal to src/kernels/sampler_parity.cpp's `sampled_reference` on finite rows (bitwise, same host), which
 // metal/tests/host_sampler_test.cpp checks along with the statistics, the edge cases and a mutation harness.
@@ -23,8 +24,22 @@
 // strata/ includes, so the CPU test links nothing else.  Not thread-safe per Scratch: one Scratch per thread.
 #pragma once
 
-#if defined(__FAST_MATH__)
-#error "host_sampler.h needs IEEE arithmetic (NaN and inf tests, the exact FP64 tail): build it without -ffast-math"
+// IEEE arithmetic: select's NaN/-inf exclusion, the NaN-propagating block filter and D9 test NaN and inf, and the
+// tail's FP64 must be exact.  -ffast-math and -ffinite-math-only set the macros below.  -fno-honor-nans and
+// -fno-honor-infinities alone set no macro; clang 18+ reports them through -Wnan-infinity-disabled, which the probe
+// after it turns into an error.
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error "host_sampler.h needs IEEE arithmetic (NaN and inf tests, the exact FP64 tail): build it without -ffast-math or -ffinite-math-only"
+#endif
+#if defined(__clang__) && defined(__has_warning)
+#if __has_warning("-Wnan-infinity-disabled")
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wnan-infinity-disabled"
+// An error here means -fno-honor-nans or -fno-honor-infinities: host_sampler.h needs IEEE arithmetic.
+static_assert(__builtin_isnan(__builtin_nanf("")) != 0, "host_sampler.h: IEEE probe (NaN)");
+static_assert(__builtin_isinf(__builtin_inff()) != 0, "host_sampler.h: IEEE probe (inf)");
+#pragma clang diagnostic pop
+#endif
 #endif
 
 #include <algorithm>
@@ -42,6 +57,7 @@
 namespace strata::metal_engine::hs {
 
 constexpr int kSelMax = 64;   // the widest top_k list, sampler.cu's kSelMax
+constexpr int32_t kInvalid = -1;   // `sample` / `tail` on invalid input; never a token id
 
 // strata::kernels::SamplerParams without the counter (passed per row), the greedy flag (the caller's test), the bias
 // (refused on Metal, D7) and the Gumbel switch (not ported, D8).  Defaults are SamplerParams'.
@@ -206,12 +222,12 @@ enum Mut : int { kNone = 0, kTempFirst, kMinPTempered, kMinPFirst, kExclusiveCut
 
 // sampled_tail_warp (:482-548), kProb = false, no Gumbel, plus D9.  Every double is the kernel's: the same exp of the
 // same argument, the sums in index order, ex[i] / sum correctly rounded, cum in index order, (double) u < cum.
-// *nonfinite (if given) is set to whether D9 fired.
+// *nonfinite (if given) is set to whether D9 fired.  An empty list (l.n <= 0) returns kInvalid.
 template <int M = kNone>
 int32_t tail(const List& l, const Params& p, uint64_t counter, bool* nonfinite = nullptr) {
     if (nonfinite) *nonfinite = false;
     const int k = l.n < kSelMax ? l.n : kSelMax;
-    if (k <= 0) return 0;
+    if (k <= 0) return kInvalid;
     const float* v = l.v;
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     double ex[kSelMax];
@@ -263,6 +279,10 @@ int32_t tail(const List& l, const Params& p, uint64_t counter, bool* nonfinite =
         if (p.top_p < 1.0f) n_keep = top_p_stage(k);   // over the whole top_k list
         if (p.min_p > 0.0f) n_keep = min_p_stage(n_keep);
     }
+    // Nothing kept: only min_p > 1 does this (log(min_p) > 0 puts the threshold above v[0]; the engine clamps min_p
+    // to [0, 1], hs does not).  The kernel's pick is then sel_ids[0] with no arithmetic involved, so it is returned
+    // here and D9 does not fire.
+    if (n_keep == 0) return l.id[0];
 
     // temperature, then one Philox draw
     float smx = v[0] * inv_t;
@@ -271,8 +291,8 @@ int32_t tail(const List& l, const Params& p, uint64_t counter, bool* nonfinite =
     double sum = 0.0;
     for (int i = 0; i < n_keep; ++i) sum += ex[i];
     // D9: a non-finite tempered row (a +inf logit, penalty_repeat 0 on a seen positive logit, an overflowing v * inv_t,
-    // an all-NaN row) returns the top entry instead of CUDA's NaN-driven fallback.  Never fires on a finite row: smx is
-    // one of the terms, so sum >= 1.
+    // an all-NaN row) returns the top entry instead of CUDA's NaN-driven fallback.  Never fires when the n_keep >= 1
+    // tempered values are finite: smx is one of them, so its term is exp(0) = 1 and 1 <= sum <= n_keep.
     if (!std::isfinite(smx) || !std::isfinite(sum) || !(sum > 0.0)) {
         if (nonfinite) *nonfinite = true;
         return l.id[0];
@@ -310,12 +330,13 @@ struct Scratch {
 // One row (3.2): penalties over the tail of `hist` (hist_len entries, most recent last; nullptr or 0 = none), the
 // top_k list, then `tail` at `counter`.  The penalty stage runs only for non-neutral penalties with
 // penalty_last_n > 0; ids outside [0, n_vocab) are ignored.  Counts saturate at 65535 (the engine's window is at most
-// 4096).  Returns 0 for an empty vocabulary.
+// 4096).  Returns kInvalid (-1) for a null row or n_vocab <= 0, so a missed row check fails the row instead of
+// emitting token 0; every other return is an id in [0, n_vocab).
 template <int M = kNone>
 int32_t sample(const float* logits, int n_vocab, const Params& p, uint64_t counter, const int32_t* hist, int hist_len,
                Scratch& s, bool* nonfinite = nullptr) {
     if (nonfinite) *nonfinite = false;
-    if (logits == nullptr || n_vocab <= 0) return 0;
+    if (logits == nullptr || n_vocab <= 0) return kInvalid;
     int k = sampled_k(p.top_k, n_vocab);
     if constexpr (M == kNoTopK) k = sampled_k(0, n_vocab);
     const float* l = logits;

@@ -534,7 +534,7 @@ const float kGTemp[4] = {0.3f, 0.6f, 1.0f, 2.5f};
 const int kGMinKeep[2] = {1, 3};
 const uint64_t kGCounter[6] = {0, 999, 0xFFFFFFFEull, 0xFFFFFFFFull, 0x100000000ull, 0x100000001ull};
 const uint64_t kGSeed[2] = {1, ~0ull};
-constexpr long kGrid = 6 * 3 * 3 * 4 * 2 * 6 * 2;   // 10,368
+constexpr long kGrid = 6 * 3 * 3 * 4 * 2 * 6 * 2;   // 5,184 grid points (10,368 cases per V with both logits kinds)
 
 SamplerParams grid_params(long g) {
     SamplerParams sp;
@@ -647,7 +647,7 @@ long run_sections(const std::vector<T3Section>& secs, bool stop_early, bool verb
     long total_bad = 0;
     for (const auto& sec : secs) {
         const auto t = Clock::now();
-        std::atomic<long> bad{0}, pen_cases{0}, pen_changed{0};
+        std::atomic<long> bad{0}, pen_cases{0}, pen_changed{0}, quantized{0};
         std::atomic<bool> stop{false}, late{false};
         std::mutex mu;
         std::vector<std::string> fails;
@@ -660,6 +660,7 @@ long run_sections(const std::vector<T3Section>& secs, bool stop_early, bool verb
             bool changed = false;
             const bool good = check_case<M>(c, scr[(size_t) tid], &why, verbose ? &changed : nullptr);
             if (c.last_n > 0) { ++pen_cases; pen_changed += changed; }
+            quantized += c.kind;
             if (!good) {
                 ++bad;
                 std::lock_guard<std::mutex> g(mu);
@@ -668,7 +669,8 @@ long run_sections(const std::vector<T3Section>& secs, bool stop_early, bool verb
             }
         });
         if (verbose) {
-            std::printf("  %-58s %7ld cases, %ld mismatches (%.1f s)", sec.name.c_str(), sec.n, bad.load(), seconds_since(t));
+            std::printf("  %-58s %7ld cases (gauss %ld, quantized %ld), %ld mismatches (%.1f s)", sec.name.c_str(), sec.n,
+                        sec.n - quantized.load(), quantized.load(), bad.load(), seconds_since(t));
             if (pen_cases) std::printf("; the penalties changed the pick in %ld of %ld penalised cases", pen_changed.load(), pen_cases.load());
             std::printf("\n");
             for (const auto& f : fails) std::printf("    %s\n", f.c_str());
@@ -724,14 +726,16 @@ T3Section grid_section(const Pool& pool, std::vector<int> pen_modes, const char*
     }};
 }
 
-// `n` fixed-seed grid points over `Vs` (each case draws its V, kind and grid point from its own Rng);
-// last_ns: the penalty modes drawn from (0 = none).
-T3Section sampled_section(const char* name, long n, std::vector<int> Vs, std::vector<int> last_ns, uint64_t tag) {
-    return {name, n, [Vs, last_ns, tag](long i) {
+// `n` fixed-seed grid points over `Vs` (each case draws its V, row and grid point from its own Rng); last_ns: the
+// penalty modes drawn from (0 = none).  even_kinds: case i takes logits kind i % 2, so each kind gets exactly n / 2
+// cases; otherwise the kind is drawn too.
+T3Section sampled_section(const char* name, long n, std::vector<int> Vs, std::vector<int> last_ns, uint64_t tag,
+                          bool even_kinds = false) {
+    return {name, n, [Vs, last_ns, tag, even_kinds](long i) {
         Rng r(mix64(tag * 0x10001 + (uint64_t) i));
         const int V = Vs[r.below((uint32_t) Vs.size())];
         const Pool& pool = pool_for(V);
-        const int kind = (int) r.below(2);
+        const int kind = even_kinds ? (int) (i % 2) : (int) r.below(2);
         const size_t row = r.below((uint32_t) pool.rows[0].size());
         Case c;
         c.row = &pool.rows[kind][row];
@@ -749,7 +753,7 @@ std::vector<T3Section> t3_plan(bool full) {
     std::vector<T3Section> s;
     if (!full) {
         for (const auto& p : P.small) s.push_back(grid_section(p, {0}, "grid, no penalties,"));
-        s.push_back(sampled_section("200 points per logits kind at V=248320", 400, {kBigV}, {0}, 0xB16));
+        s.push_back(sampled_section("200 points per logits kind at V=248320", 400, {kBigV}, {0}, 0xB16, true));
         s.push_back(sampled_section("300 penalty points at V<=4096 (last_n 64/256)", 300, {64, 1000, 4096}, {64, 256}, 0x9E7));
     } else {
         for (const auto& p : P.small) s.push_back(grid_section(p, {0, 64, 256}, "whole grid,"));
@@ -1348,6 +1352,34 @@ bool t7_edges() {
         const int b = hs::sample(ninf_row.data(), V, p, 5, nullptr, 0, s, &f2);
         check(a == 0 && f1, "an all-NaN row returns 0 (CUDA's sentinel), nonfinite set");
         check(b == 0 && f2, "an all-(-inf) row returns 0, nonfinite set");
+    }
+    // min_p > 1 keeps nothing (n_keep 0): the kernel's pick is sel_ids[0], with no NaN arithmetic, so D9 stays quiet.
+    // (sampled_reference reads sel_ids[-1] there, so the list's head is the expected id.)
+    {
+        Rng r3(0x7702);
+        const std::vector<float> g = gauss_row(V, 2.5, 0, 0, r3);
+        const int argmax = top_ids(g, 1)[0];
+        bool good = true;
+        for (float mp : {1.5f, 2.0f, kInf})
+            for (float tp : {1.0f, 0.95f})
+                for (uint64_t c = 0; c < 100; ++c) {
+                    hs::Params p;
+                    p.top_k = 20; p.top_p = tp; p.min_p = mp; p.temperature = 0.6f;
+                    bool f = true;
+                    good = good && hs::sample(g.data(), V, p, c, nullptr, 0, s, &f) == argmax && !f;
+                }
+        check(good, "min_p 1.5, 2 and inf (nothing kept) return list.id[0], nonfinite not set");
+    }
+    // invalid input returns hs::kInvalid (-1), never token 0
+    {
+        hs::Params p;
+        bool f = true, good = true;
+        good = good && hs::sample(nullptr, V, p, 0, nullptr, 0, s, &f) == hs::kInvalid && !f;
+        good = good && hs::sample(base.data(), 0, p, 0, nullptr, 0, s) == hs::kInvalid;
+        good = good && hs::sample(base.data(), -5, p, 0, nullptr, 0, s) == hs::kInvalid;
+        hs::List empty;
+        good = good && hs::tail(empty, p, 0) == hs::kInvalid;
+        check(good, "a null row, n_vocab 0 or -5 and an empty list return -1 (kInvalid)");
     }
     std::printf("T7 %s\n", ok ? "PASS" : "FAIL");
     return ok;
