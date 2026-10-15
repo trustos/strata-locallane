@@ -89,6 +89,7 @@ if __name__ == "__main__" and "--mmproj" in sys.argv[1:]:
 
 import argparse  # noqa: E402
 import base64  # noqa: E402
+import collections  # noqa: E402
 import ctypes  # noqa: E402
 import hashlib  # noqa: E402
 import http.client  # noqa: E402
@@ -411,6 +412,7 @@ class Req:
         r = self.r
         t0 = r["t_start"] = now()
         times, text, usage = [], "", {}
+        calls: dict = {}    # index -> [name, arguments] (a tool call's id is random: left out)
         try:
             conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
                          headers={"content-type": "application/json"})
@@ -428,6 +430,9 @@ class Req:
                 for ch in d.get("choices") or []:
                     text += ((ch.get("message") or {}).get("content") or "")
                     r["finish"] = ch.get("finish_reason")
+                    for i, tc in enumerate((ch.get("message") or {}).get("tool_calls") or []):
+                        fn = tc.get("function") or {}
+                        calls[i] = [fn.get("name") or "", fn.get("arguments") or ""]
                 usage = d.get("usage") or {}
                 r["t_first"] = now() - t0
             else:
@@ -449,6 +454,11 @@ class Req:
                         piece = (ch.get("delta") or {}).get("content") or ""
                         if ch.get("finish_reason"):
                             r["finish"] = ch["finish_reason"]
+                        for tc in (ch.get("delta") or {}).get("tool_calls") or []:   # pieces, merged by index
+                            cur = calls.setdefault(tc.get("index", len(calls)), ["", ""])
+                            fn = tc.get("function") or {}
+                            cur[0] += fn.get("name") or ""
+                            cur[1] += fn.get("arguments") or ""
                         if piece:
                             if "t_first" not in r:
                                 r["t_first"] = now() - t0
@@ -471,6 +481,7 @@ class Req:
             conn.close()
             r["t_end"] = now() - t0
             r["text"] = text
+            r["tool_calls"] = [calls[i] for i in sorted(calls)] or None
             r["chunk_times"] = times
             r["completion_tokens"] = usage.get("completion_tokens")
             r["prompt_tokens"] = usage.get("prompt_tokens")
@@ -732,8 +743,8 @@ class Run:
                     r = Req(srv.url, it[1], it[2], it[0]).start().wait()
                     if not ok_answer(r):
                         raise RuntimeError(f"reference {it[0]} failed: {brief(r)}")
-                    self.refs[keys[it[0]]] = {k: r.get(k) for k in ("text", "completion_tokens", "prompt_tokens",
-                                                                     "cached_tokens", "finish")}
+                    self.refs[keys[it[0]]] = {k: r.get(k) for k in ("text", "tool_calls", "completion_tokens",
+                                                                     "prompt_tokens", "cached_tokens", "finish")}
                     say(f"  ref {it[0]}: {r['prompt_tokens']} prompt ({r['cached_tokens']} cached), "
                         f"{r['completion_tokens']} tokens, {r['t_end']:.1f} s")
                 self.save()
@@ -742,7 +753,8 @@ class Run:
     def same(self, ref: dict, got: dict, allow_empty: bool = False) -> dict:
         """allow_empty: an empty answer (the end token first) counts when both are empty and the ref completed."""
         a, b = ref.get("text") or "", got.get("text") or ""
-        eq = (bool(a) or allow_empty) and a == b and ref.get("completion_tokens") == got.get("completion_tokens")
+        eq = ((bool(a) or bool(ref.get("tool_calls")) or allow_empty) and a == b and
+              ref.get("tool_calls") == got.get("tool_calls") and ref.get("completion_tokens") == got.get("completion_tokens"))
         d = {"equal": eq, "tokens": [ref.get("completion_tokens"), got.get("completion_tokens")]}
         if not eq:
             k = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
@@ -1229,9 +1241,10 @@ def agent_messages(p: Prompts, system: dict, client: int, turn: int, history: li
 
 
 def completed(r: dict) -> bool:
-    """A request that ended normally (an empty greedy answer included: the parity check says if it is right)."""
+    """A request that ended normally: text, tool calls (the agent prompts draw some) or an empty greedy answer (the
+    parity check says if it is right)."""
     return (r.get("status") == 200 and not r.get("exception") and not r.get("error_event") and not r.get("error")
-            and r.get("finish") in ("stop", "length"))
+            and r.get("finish") in ("stop", "length", "tool_calls"))
 
 
 def conversation_refs(run: Run, stage: str, convs: list) -> dict:
@@ -1255,8 +1268,8 @@ def conversation_refs(run: Run, stage: str, convs: list) -> dict:
                     r = Req(srv.url, msgs, mt, name).start().wait()
                     if not completed(r):
                         raise RuntimeError(f"reference {name} failed: {brief(r)}")
-                    run.refs[keys[name]] = {k: r.get(k) for k in ("text", "completion_tokens", "prompt_tokens",
-                                                                   "cached_tokens", "finish")}
+                    run.refs[keys[name]] = {k: r.get(k) for k in ("text", "tool_calls", "completion_tokens",
+                                                                   "prompt_tokens", "cached_tokens", "finish")}
                 say(f"  alone: {conv[0][0].rsplit('t', 1)[0]} replayed ({len(conv)} turns)")
             run.save()
     return {name: run.refs[keys[name]] for conv in convs for name, _, _ in conv}
@@ -1303,6 +1316,7 @@ def stage_agent(run: Run) -> None:
             toks = sum(r.get("completion_tokens") or 0 for r in vals)
             fails = [brief(r) for r in vals if not completed(r)]
             data[name] = {"wall_s": round(wall, 1), "requests": len(vals), "tokens": toks,
+                          "finish": dict(collections.Counter(r.get("finish") for r in vals)),
                           "total_tok_s": round(toks / wall, 1), "prompt_tokens": prompt, "reused_tokens": cached,
                           "read_tokens": prompt - cached, "engine_prompt_read_s": round(fig["prompt_read_ms"] / 1000, 1),
                           "batch_decode_tok_s": fig["batch_decode_tok_s"], "batch_s": round(fig["batch_ms"] / 1000, 1),
@@ -1311,7 +1325,7 @@ def stage_agent(run: Run) -> None:
                           "windows": {s: {k: w[k] for k in ("n", "ms_median", "agg_tok_s")}
                                       for s, w in fig["batch_windows"].items()},
                           "mem": srv.mem_between(t0, now())}
-            answers[n] = {f"c{c}t{t}": r.get("text") for (c, t), r in res.items()}
+            answers[n] = {f"c{c}t{t}": [r.get("text"), r.get("tool_calls")] for (c, t), r in res.items()}
             sent[n] = (dict(msgs_of), dict(res))
             say(f"  {name}: {len(vals)} requests, {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s; prompt "
                 f"{prompt} tokens: {cached} reused, {prompt - cached} read ({fig['prompt_read_ms'] / 1000:.1f} s)")
