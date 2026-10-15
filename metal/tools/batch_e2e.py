@@ -40,6 +40,13 @@ Stages:
   drafts      The solo path's answers do not depend on its MTP drafts: a two-turn conversation (the agent stage's
               conversation 7, whose second turn rejects drafts across QSA block boundaries) on --batch 0 with MTP
               equals the same turns decoded in --batch 8 slots (STRATA_METAL_SOLO_AGAIN=0, a companion beside them).
+  convcache   The conversation cache (#2502 CC): run it with the config LocalLane runs; the stage adds
+              --conversation-cache-mib 8192 --conversation-cache-slots 4 (and STRATA_SNAPSHOT_VERIFY=1).  Two
+              three-turn conversations (no system prompt, ~1,500 new tokens a turn), A1 B1 A2 B2 A3 B3 one at a time on
+              --batch 0 (MTP): each start parks the other conversation, each later turn restores its own.  Then on
+              --batch 8: A1, B1 alone, a long companion, A2 + B2 together (restored from the cache, decoded in slots),
+              A3 + B3.  Every turn must equal the same conversation replayed alone without the cache on --batch 0, read
+              from the same points (cached_tokens, which must be where the cache restored it), with the same MTP drafts.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -1526,16 +1533,202 @@ def stage_drafts(run: Run) -> None:
     run.stage_result(st, data)
 
 
+CC_ARGS = ["--conversation-cache-mib", "8192", "--conversation-cache-slots", "4"]
+CC_CONVS = (11, 13)        # Lima, November: two conversations whose first content tokens differ
+CC_TOKENS = 200
+RX_CC_PARK = re.compile(r"conversation cache: parked (\d+) tokens in ([0-9.]+) ms; .*snapshot_bytes=(\d+) "
+                        r"reused_kv_bytes=(\d+)")
+RX_CC_RESTORE = re.compile(r"conversation cache: restored (\d+) tokens \((live|checkpoint)\) in ([0-9.]+) ms")
+RX_CC_BAD = re.compile(r"conversation cache: (skipped|discard|allocation failed|skip parking \((?!\d+ tokens, below))"
+                       r"|ERR |restoring slot \d+ failed")
+
+
+def cc_messages(p: Prompts, conv: int, turn: int, history: list) -> list:
+    """The convcache stage's conversation `conv`, turn `turn`: no system prompt, each turn a user message of ~1,500 new
+    tokens that starts with the conversation's opener (so two conversations share only the chat header)."""
+    msg = {"role": "user", "content": f"{OPENERS[conv]} file, part {turn + 1}. Below is the next part of a document: "
+           "say what it adds to the parts before it, and what you would ask its author.\n\n"
+           f"{p.text(8100 + 31 * conv + turn, 1500)}"}
+    return history + [msg]
+
+
+def cc_log(lines: list[str]) -> dict:
+    """The conversation cache's lines in a span of the engine log: parks, restores, SNAPSHOT_VERIFY, failures."""
+    parks = [{"tokens": int(m.group(1)), "ms": float(m.group(2)), "snapshot_bytes": int(m.group(3)),
+              "reused_kv_bytes": int(m.group(4))} for m in map(RX_CC_PARK.search, lines) if m]
+    restores = [{"tokens": int(m.group(1)), "from": m.group(2), "ms": float(m.group(3))}
+                for m in map(RX_CC_RESTORE.search, lines) if m]
+    return {"parked": parks, "restored": restores, "verify": sum("SNAPSHOT_VERIFY draft=" in ln for ln in lines),
+            "bad": [ln for ln in lines if RX_CC_BAD.search(ln)][:10]}
+
+
+def stage_convcache(run: Run) -> None:
+    """The conversation cache on Metal (#2502 CC, spec 3.11): a conversation parked when another one starts and
+    restored for its next turn (its running state, checkpoints, the window's K/V and the draft layer's K/V) must answer
+    as the same turn computed without the cache, solo with MTP and in batch slots.  Run it with the config LocalLane
+    runs (its arguments); the stage adds CC_ARGS and STRATA_SNAPSHOT_VERIFY=1 (each restore reads the draft layer's K/V
+    back and compares it with the image)."""
+    st = "convcache"
+    p = run.prompts
+    tag = {c: OPENERS[c][0] for c in CC_CONVS}
+    env = {"STRATA_SNAPSHOT_VERIFY": "1"}
+    data: dict = {"cache_args": CC_ARGS, "config_args": run.cfg["args"]}
+    sent: dict = {}         # phase -> {(conv, turn): [messages, result, solo legs of the request(, cache log)]}
+
+    def note(got, c, t, m, r, legs=None):
+        got[(c, t)] = [m, r, legs]
+        if not completed(r):
+            raise RuntimeError(f"{tag[c]}{t + 1} failed: {brief(r)}")
+        return m + [{"role": "assistant", "content": r.get("text") or ""}]
+
+    # 1. --batch 0 (the solo path, MTP), the cache on: A1 B1 A2 B2 A3 B3, one at a time.  Each start parks the
+    # conversation the session holds and every turn after the first restores its own.
+    with Server(run, "cc-solo", 0, engine_env=env, extra_args=CC_ARGS) as srv:
+        srv.throwaway()
+        em0 = srv.elog.mark()
+        hist = {c: [] for c in CC_CONVS}
+        got: dict = {}
+        for t in range(3):
+            for c in CC_CONVS:
+                m = cc_messages(p, c, t, hist[c])
+                em = srv.elog.mark()
+                r = Req(srv.url, m, CC_TOKENS, f"{tag[c]}{t + 1}").start().wait()
+                lines = srv.elog.since(em)
+                got[(c, t)] = [m, r, [x for x in engine_figures(lines)["legs"] if x["generated"] > 1], cc_log(lines)]
+                if not completed(r):
+                    raise RuntimeError(f"{tag[c]}{t + 1} failed: {brief(r)}")
+                hist[c] = m + [{"role": "assistant", "content": r.get("text") or ""}]
+        data["solo"] = {"log": cc_log(srv.elog.since(em0))}
+        sent["solo"] = got
+
+    # 2. --batch 8, the cache on: A1 and B1 alone (the solo path; B1's start parks A), a long companion (its start
+    # parks B), then A2 + B2 together - each restored from the cache on sequence 0, read, and decoded in a slot beside
+    # the companion - then A3 + B3 together (their slots hold their last turn: the slot cache, after a restore).
+    with Server(run, "cc-b8", 8, engine_env=env, extra_args=CC_ARGS) as srv:
+        srv.throwaway()
+        em0 = srv.elog.mark()
+        hist = {c: [] for c in CC_CONVS}
+        got = {}
+        for c in CC_CONVS:
+            m = cc_messages(p, c, 0, [])
+            hist[c] = note(got, c, 0, m, Req(srv.url, m, CC_TOKENS, f"{tag[c]}1").start().wait())
+        comp = Req(srv.url, p.user(3000, 4242, "Golf"), 2400, "companion").start()
+        comp.wait_tokens(5, 120)
+        on, marks = [], {}
+        for t in (1, 2):
+            reqs = {}
+            marks[t] = srv.elog.mark()
+            for c in CC_CONVS:
+                m = cc_messages(p, c, t, hist[c])
+                reqs[c] = (m, Req(srv.url, m, CC_TOKENS, f"{tag[c]}{t + 1}").start())
+                time.sleep(0.3)
+            for c, (m, q) in reqs.items():
+                hist[c] = note(got, c, t, m, q.wait())
+            on.append(not comp.done.is_set())
+        rc = comp.wait()
+        lines = srv.elog.since(em0)
+        legs = engine_figures(lines)["legs"]
+        for v in got.values():
+            v[2] = [x for x in legs if x["generated"] > 1 and x["prompt"] == v[1].get("prompt_tokens")]
+        fig = engine_figures(srv.elog.since(marks[1]))
+        data["b8"] = {"log": cc_log(lines), "turn2_log": cc_log(srv.elog.since(marks[1], marks[2])),
+                      "companion_on_after": {"turn 2": on[0], "turn 3": on[1]},
+                      "companion_tokens": rc.get("completion_tokens"), "batch_rows": fig["batch_rows"],
+                      "batch_windows": {s: w["n"] for s, w in fig["batch_windows"].items()}}
+        sent["b8"] = got
+
+    # 3. each distinct conversation replayed alone on --batch 0 without the cache (a throwaway first, its turns in
+    # order): the same turns computed fresh, from the reuse points the session itself gives them
+    chains: dict = {}
+    for got in sent.values():
+        for c in CC_CONVS:
+            chain = [got[(c, t)][0] for t in range(3)]
+            chains.setdefault(json.dumps(chain[-1], sort_keys=True), chain)
+    refs: dict = {}
+    with Server(run, "cc-alone", 0) as srv:
+        srv.throwaway()
+        for chain in chains.values():
+            for t, m in enumerate(chain):
+                em = srv.elog.mark()
+                r = Req(srv.url, m, CC_TOKENS, f"alone{t + 1}").start().wait()
+                if not completed(r):
+                    raise RuntimeError(f"replay turn {t + 1} failed: {brief(r)}")
+                refs[json.dumps(m, sort_keys=True)] = (r, [x for x in engine_figures(srv.elog.since(em))["legs"]
+                                                           if x["generated"] > 1])
+    data["replayed_conversations"] = len(chains)
+
+    for phase, got in sent.items():
+        turns = {}
+        for c in CC_CONVS:
+            same_so_far = True
+            for t in range(3):
+                m, r, legs = got[(c, t)][:3]
+                ref, ref_legs = refs[json.dumps(m, sort_keys=True)]
+                e = run.same(ref, r, allow_empty=True)
+                reuse = [ref.get("cached_tokens"), r.get("cached_tokens")]
+                same_so_far = same_so_far and reuse[0] == reuse[1]
+                turns[f"{tag[c]}{t + 1}"] = {
+                    "equal": e["equal"], "comparable": same_so_far, "reuse_fresh_cache": reuse,
+                    "prompt_tokens": r.get("prompt_tokens"), "tokens": e["tokens"],
+                    "drafts_fresh_cache": [[x["drafts"] for x in ref_legs], [x["drafts"] for x in legs or []]],
+                    "solo_legs": len(legs or []),
+                    **({k: e[k] for k in ("parts_at_char", "ref_at", "got_at")} if not e["equal"] else {})}
+        data[phase]["turns"] = turns
+    run.stage_result(st, data)
+
+    # the checks
+    solo, b8 = data["solo"], data["b8"]
+    lg = solo["log"]
+    per_turn = {f"{tag[c]}{t + 1}": sent["solo"][(c, t)][3] for c in CC_CONVS for t in range(3)}
+    later = {k: v for k, v in solo["turns"].items() if not k.endswith("1")}
+    run.check(st, "--batch 0: each turn after the first restored its conversation from the cache, at the point the "
+                  "server reported (cached_tokens > 0); every switch parked; the draft K/V read back equal; no failed "
+                  "park or restore",
+              all(len(per_turn[k]["restored"]) == 1 and v["reuse_fresh_cache"][1] and
+                  per_turn[k]["restored"][0]["tokens"] == v["reuse_fresh_cache"][1] for k, v in later.items()) and
+              len(lg["restored"]) == 4 and len(lg["parked"]) >= 5 and lg["verify"] == len(lg["restored"]) and
+              not lg["bad"],
+              {"restored": lg["restored"], "parked": lg["parked"], "verify": lg["verify"], "bad": lg["bad"],
+               "cached": {k: v["reuse_fresh_cache"] for k, v in solo["turns"].items()}})
+    run.check(st, "--batch 0: a park after a restore reused the K/V it had restored (reused_kv_bytes > 0)",
+              any(x["reused_kv_bytes"] > 0 for x in lg["parked"]), [x["reused_kv_bytes"] for x in lg["parked"]])
+    run.check(st, "--batch 0 (MTP) with the cache: every turn equals the same turn computed fresh (the conversation "
+                  "alone, no cache), read from the same points",
+              all(v["comparable"] and v["equal"] for v in solo["turns"].values()),
+              {k: {x: v[x] for x in ("equal", "comparable", "reuse_fresh_cache", "tokens")}
+               for k, v in solo["turns"].items()})
+    run.check(st, "--batch 0: every turn's MTP drafts (accepted, drafted) equal the fresh turn's: the restored draft "
+                  "layer K/V is the conversation's own",
+              all(v["drafts_fresh_cache"][0] == v["drafts_fresh_cache"][1] and v["drafts_fresh_cache"][0]
+                  for v in solo["turns"].values()),
+              {k: v["drafts_fresh_cache"] for k, v in solo["turns"].items()})
+    t2 = {k: v for k, v in b8["turns"].items() if k.endswith("2")}
+    run.check(st, "--batch 8: the second turns (two conversations at once) restored from the cache at the reported "
+                  "point and decoded in batch slots (no solo leg) beside the companion; no failed park or restore",
+              sorted(x["tokens"] for x in b8["turn2_log"]["restored"]) ==
+              sorted(v["reuse_fresh_cache"][1] for v in t2.values()) and
+              all(v["reuse_fresh_cache"][1] and v["solo_legs"] == 0 for v in t2.values()) and
+              b8["companion_on_after"]["turn 2"] and not b8["log"]["bad"] and b8["batch_rows"] > 0,
+              {"restored": b8["turn2_log"]["restored"], "cached": {k: v["reuse_fresh_cache"] for k, v in t2.items()},
+               "solo_legs": {k: v["solo_legs"] for k, v in b8["turns"].items()},
+               **{k: b8[k] for k in ("companion_on_after", "companion_tokens", "batch_rows", "batch_windows")},
+               "bad": b8["log"]["bad"]})
+    run.check(st, "--batch 8 with the cache: every turn equals the same turn computed fresh, read from the same points",
+              all(v["comparable"] and v["equal"] for v in b8["turns"].values()),
+              {k: {x: v[x] for x in ("equal", "comparable", "reuse_fresh_cache", "tokens")}
+               for k, v in b8["turns"].items()})
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
-          "drafts": stage_drafts}
+          "drafts": stage_drafts, "convcache": stage_convcache}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
-          "solospeed": 240, "tputshort": 90, "drafts": 120}
+          "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 420}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
