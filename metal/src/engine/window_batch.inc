@@ -127,6 +127,15 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
                       f.foot_cap / gb);
         terms += buf;
     }
+    if (f.avail > 0) {   // what macOS can give now, less what it keeps (a co-resident program is counted here)
+        const double ns = slots_b + f.ple + f.arena_min + f.margin;
+        std::snprintf(buf, sizeof buf, "; RAM %d x %.3f + n-gram %.1f%s + margin %.1f = %.1f %s available %.1f - keep %.1f = %.1f GB",
+                      want, per / gb, f.ple / gb, f.arena_min > 0 ? " + arena 2.0" : "", f.margin / gb, ns / gb,
+                      ns <= f.avail - f.keep ? "<=" : ">", f.avail / gb, f.keep / gb, (f.avail - f.keep) / gb);
+        terms += buf;
+    } else {
+        terms += "; RAM: no reading (not applied)";
+    }
     std::string note;
     if (forced) note = " (forced: STRATA_METAL_SLOTS_FORCE=1)";
     else if (fit == 1) note = " (the rule allows 1; fewer than 2: none)";

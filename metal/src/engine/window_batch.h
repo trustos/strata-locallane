@@ -52,7 +52,10 @@ uint64_t window_seq_bytes(int64_t max_cells);
 ///      allocated + n*per + n-gram reserve + 1 GB <= resident_cap, and
 ///      max(process footprint, allocated - wrapped packs) + n*per + n-gram reserve + 1 GB <= footprint_cap;
 ///  - the model streamed: footprint_base + n*per + n-gram reserve + 2 GB (the least arena worth running) + 1 GB <=
-///    footprint_cap (the prompt buffers live in the arena, which is planned after the slots and counts them).
+///    footprint_cap (the prompt buffers live in the arena, which is planned after the slots and counts them);
+///  - and in both, what macOS can give now (arena_avail; a co-resident program counted): n*per + n-gram reserve
+///    (+ 2 GB streamed) + 1 GB <= available - keep (arena_keep, as the arena's own RAM term); an unknown reading
+///    (0) skips this term.
 /// The n-gram reserve is arena_ple_reserve: the mapped table's bytes with --ple-io mmap|ram, else 0.5 GB.
 /// STRATA_METAL_SLOTS_FORCE=1 skips the rule.  Fewer than 2 fit: nothing is allocated, no owner is kept, and it
 /// returns 0 (the driver then turns --batch off).  New sequences are zeroed; each owner's ple_prev = {-1, -1},

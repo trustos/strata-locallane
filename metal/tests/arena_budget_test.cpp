@@ -216,6 +216,47 @@ int main() {
         k.keep_gb = 89.3;
         check(slots_fit(k, false, wq2, per65, 8).n == 1, "(d) KEEP_FREE_GB=89.3: 1 fits (fewer than 2: init_slots allocates none)", 1 * per65);
     }
+    // (e) the caps pass, what macOS can give does not: a second engine resident beside this one (the caps are shares of
+    // the RAM and never see it).  The user's shape, keep = 15% of 128 GiB = 20.6 GB; n is the largest n with
+    // n x 1.055 + 0.5 + 1 <= available - 20.6.
+    {
+        const double keep = arena_keep(us);
+        auto closed_e = [&](double avail) {
+            return std::max(0, std::min(8, (int) std::floor((avail - keep - 0.5 * kGB - 1.0 * kGB) / per65)));
+        };
+        ArenaMem e = us;
+        e.available = 51.9 * kGB;   // E1's reading with sf stopped: all 8 (8.44 + 1.5 = 9.9 <= 31.3)
+        SlotFit f1 = slots_fit(e, false, wq2, per65, 8);
+        check(f1.n == 8 && f1.avail == 51.9 * kGB && std::fabs(f1.keep - keep) < 1, "(e) available 51.9 GB (sf stopped): all 8", f1.avail);
+        e.available = 25.0 * kGB;   // a co-resident engine: 25 - 20.6 - 1.5 = 2.9 GB, 2 slots
+        SlotFit f2 = slots_fit(e, false, wq2, per65, 8);
+        check(fa.n == 8 && f2.n == closed_e(25.0 * kGB) && f2.n == 2,
+              "(e) available 25 GB: the caps allow 8, the RAM term 2 = floor((25 - 20.6 - 1.5) / 1.055)", f2.n * per65);
+        check(f2.res_base + 8 * per65 + 1.5 * kGB <= f2.res_cap && f2.foot_base + 8 * per65 + 1.5 * kGB <= f2.foot_cap &&
+                  2 * per65 + 1.5 * kGB <= f2.avail - f2.keep && 3 * per65 + 1.5 * kGB > f2.avail - f2.keep,
+              "(e) the closed form: both caps hold 8; 2 fit under available - keep, 3 do not", 2 * per65 + 1.5 * kGB);
+        e.available = 22.0 * kGB;   // 22 - 20.6 = 1.4 GB: not even the reserve and the margin
+        check(slots_fit(e, false, wq2, per65, 8).n == 0, "(e) available 22 GB: 0 (the reserve and margin do not fit)", 22.0 * kGB);
+        bool mono = true;
+        int prev = -1;
+        for (int g = 0; g <= 60; ++g) {   // n never shrinks as available grows; 0 is no reading (the term skipped)
+            ArenaMem x = us;
+            x.available = (g == 0 ? 0.0 : 15.0 + g) * kGB;
+            const int n = slots_fit(x, false, wq2, per65, 8).n;
+            if (g == 0) mono = mono && n == 8;
+            else mono = mono && n >= prev && n == closed_e(x.available);
+            prev = g == 0 ? -1 : n;
+        }
+        check(mono, "(e) n = the closed form for available 16..75 GB, never shrinking; no reading (0): the term skipped", 0);
+        // streamed: the 2 GB arena floor counts in the RAM term too (the arena itself shrinks to what is left later)
+        ArenaMem t = s32;
+        t.available = 14.0 * kGB;   // keep 7 GB (the floor on 32 GiB): 14 - 7 - 0.5 - 2 - 1 = 3.5 GB, 5 slots of 0.59
+        const int nt = slots_fit(t, true, 0, per32, 8).n;
+        const int nt_closed = (int) std::floor((14.0 * kGB - arena_keep(t) - 3.5 * kGB) / per32);
+        check(nt == std::min(nt_closed, fc2.n) && nt_closed == 5, "(e) streamed 32 GiB, available 14 GB: floor((14 - 7 - 3.5) / 0.59) = 5", nt * per32);
+        t.available = 11.0 * kGB;   // 11 - 7 - 3.5 = 0.5 GB: none (the footprint cap alone allows 5)
+        check(slots_fit(t, true, 0, per32, 8).n == 0, "(e) streamed 32 GiB, available 11 GB: 0 (the footprint cap alone allows 5)", 11.0 * kGB);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
