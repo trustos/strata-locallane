@@ -140,7 +140,8 @@ void session_release(SessionState& s) {
 #if defined(STRATA_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
-void window_reset();   // metal/src/engine/window.cpp: the decode window's running state back to a new sequence's
+bool window_reset();   // metal/src/engine/window.cpp: the decode window's running state back to a new sequence's
+                       // (false: refused, a batch window is not committed)
 }  // namespace strata::metal_engine
 // EN2: window_seq_of / window_seq_reset (a batch slot's session has its own sequence in the window)
 #include "../../metal/src/engine/window_batch.h"
@@ -164,8 +165,12 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
                 std::fflush(stderr);
                 std::abort();
             }
-        } else {
-            strata::metal_engine::window_reset();
+        } else if (!strata::metal_engine::window_reset()) {
+            // the same refusal for sequence 0: the window kept the old sequence's state, and going on would reset
+            // only the session's half (ple_prev, ple_token) over it
+            std::fprintf(stderr, "strata metal: sequence 0 reset refused: a batch window is not committed\n");
+            std::fflush(stderr);
+            std::abort();
         }
     }
     s.ple_prev[0] = -1;

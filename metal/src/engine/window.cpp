@@ -2661,8 +2661,13 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
     static const bool logpos = std::getenv("STRATA_LOGPOS") != nullptr;
     return ((Window*) w)->run(T, tokens, pos0, head || logpos, out, err);
 }
-void window_reset() {
-    if (g_the_window != nullptr && g_the_window->ready()) g_the_window->reset();
+bool window_reset() {
+    // false: refused, a batch window is not committed (session_zero aborts rather than go on with the session's own
+    // state reset and the window's not); the window not up yet is nothing to reset
+    if (g_the_window == nullptr || !g_the_window->ready()) return true;
+    if (g_the_window->batch_pending()) return false;
+    g_the_window->reset();
+    return true;
 }
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }

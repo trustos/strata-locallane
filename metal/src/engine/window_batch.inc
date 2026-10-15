@@ -1155,11 +1155,12 @@ int Window::selftest() {
         g = refused(seq_checkpoint_save(1, cc, e)) && g;
         g = refused(seq_checkpoint_restore(1, cs, e)) && g;
         reset();   // logs and does nothing
+        const bool hook = g_the_window == this && !window_reset();   // session_zero's hook reports it (and aborts)
         const bool pend = window_batch_pending(this);
         bpending_ = false;
-        ok(g && pend && state_hash(0) == h0 && state_hash(1) == h1,
+        ok(g && hook && pend && state_hash(0) == h0 && state_hash(1) == h1,
            "M: while pending, run, prompt, prompt_chunk, mtp_prefill, mtp_draft, checkpoint_save/restore and the seq_* calls "
-           "refuse, reset logs, nothing changes");
+           "refuse, reset logs, window_reset (session_zero's hook) reports the refusal, nothing changes");
     }
     // N. the prompt pieces
     {
