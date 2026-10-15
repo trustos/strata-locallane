@@ -33,6 +33,8 @@ Stages:
   agent       Agent-like load: 8 clients, each a 4-turn conversation (a shared 2.6K system prompt, ~1,500 new tokens a
               turn, ~300 tokens asked), staggered starts, on --batch 8, --batch 4 and --batch 0 (one at a time): wall
               time, tokens written, prompt tokens read vs reused.
+  solospeed   One request at a time on --batch 8 (no slot active) and on --batch 0, the servers interleaved, the same
+              prompts: the solo path's decode tok/s with --batch 8 within 2% of --batch 0, and the same answers.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -260,6 +262,8 @@ def slot_caps(lines: list[str]) -> dict:
     for ln in lines:
         if "strata metal: batch slots:" not in ln:
             continue
+        if "before the measurement" in ln:
+            out["prompt_buffers_before"] = ln.split("batch slots: ", 1)[1]
         m = re.search(r"(\d+) of (\d+) fit", ln)
         if m:
             out["fit"], out["asked"] = int(m.group(1)), int(m.group(2))
@@ -451,8 +455,11 @@ class Req:
                             self.n += 1
                     if self.cancel_after is not None and self.n >= self.cancel_after:
                         r["cancelled"] = True
+                        sk = conn.sock or getattr(getattr(resp.fp, "raw", None), "_sock", None)
                         try:
-                            conn.sock.shutdown(socket.SHUT_RDWR)
+                            if sk is not None:
+                                sk.shutdown(socket.SHUT_RDWR)
+                            resp.close()
                         except OSError:
                             pass
                         break
@@ -524,8 +531,11 @@ class Server:
         cfg["log"] = str(self.dir / "engine.log")
         cfg["port"] = self.port
         if self.vision:
-            me = str(Path(__file__).resolve())
-            cfg["vision"] = {"exe": me, "mmproj": me, "model": me}
+            me = str(Path(__file__).resolve())       # the synthetic encoder: this script, with this interpreter
+            enc = self.dir / "fake-vision.sh"
+            enc.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{me}" "$@"\n')
+            enc.chmod(0o755)
+            cfg["vision"] = {"exe": str(enc), "mmproj": me, "model": me}
         (self.dir / "strata.json").write_text(json.dumps(cfg, indent=1))
         env = dict(os.environ)
         env.update(self.server_env)
@@ -701,15 +711,21 @@ class Run:
 
     def ensure_refs(self, stage: str, items: list, vision: bool = False) -> dict:
         """items: (name, messages, max_tokens[, after_name]) in the order they are sent alone; returns name -> ref.
-        Any missing: a --batch 0 server sends all of them again, in order (a chained item follows its first turn)."""
+        Any missing: a --batch 0 server sends the missing ones, in order (a chained item right after its first turn)."""
         keys = {}
         for it in items:
             after = keys.get(it[3]) if len(it) > 3 and it[3] else None
             keys[it[0]] = self.ref_key(it[1], it[2], vision, after)
-        if not all(k in self.refs for k in keys.values()):
+        todo = [it for it in items if keys[it[0]] not in self.refs]
+        for it in list(todo):           # a chained item's first turn goes right before it
+            if len(it) > 3 and it[3]:
+                first = next(x for x in items if x[0] == it[3])
+                todo = [x for x in todo if x[0] != first[0]]
+                todo.insert(todo.index(it), first)
+        if todo:
             with Server(self, f"{stage}-ref", 0, vision=vision) as srv:
                 srv.throwaway()
-                for it in items:
+                for it in todo:
                     r = Req(srv.url, it[1], it[2], it[0]).start().wait()
                     if not ok_answer(r):
                         raise RuntimeError(f"reference {it[0]} failed: {brief(r)}")
@@ -745,10 +761,18 @@ def parity_items(run: Run) -> list:
     return items
 
 
+def wave_items(run: Run, n: int) -> list:
+    """n prompts of 300-1200 tokens: read in a few seconds, so all n decode together (S = n windows)."""
+    p = run.prompts
+    return [(f"w{n}-{i}", p.user(300 + (900 * i) // max(1, n - 1), 140 + 10 * n + i, OPENERS[(i + 8) % 25]), 256)
+            for i in range(n)]
+
+
 def stage_parity(run: Run) -> None:
     st = "parity"
     items = parity_items(run)
-    refs = run.ensure_refs(st, items)
+    waves = {n: wave_items(run, n) for n in run.a.parity_n}
+    refs = run.ensure_refs(st, items + [it for n in run.a.parity_n for it in waves[n]])
     for it in items:   # the lengths are what they say
         n = int(it[0][1:])
         run.check(st, f"{it[0]} renders to {n} tokens", refs[it[0]]["prompt_tokens"] == n,
@@ -771,18 +795,26 @@ def stage_parity(run: Run) -> None:
             caps = slot_caps(srv.elog.since(0))
             toks = sum(r.get("completion_tokens") or 0 for r in res.values())
             eq = {k: run.same(refs[k], v) for k, v in res.items()}
-            run.check(st, f"--batch {n}: every answer equals its --batch 0 reference",
-                      all(e["equal"] for e in eq.values()), {k: v for k, v in eq.items() if not v["equal"]} or
-                      f"{len(eq)} of {len(eq)} equal")
+            run.check(st, f"--batch {n}: the eight spec prompts (50 .. 20000 tokens, 0.25 s apart): every answer equals "
+                      "its --batch 0 reference", all(e["equal"] for e in eq.values()),
+                      {k: v for k, v in eq.items() if not v["equal"]} or f"{len(eq)} of {len(eq)} equal")
             smax = max((int(s) for s in fig["batch_windows"]), default=0)
-            run.check(st, f"--batch {n}: batch windows ran (S up to {n})", smax == n and fig["batch_rows"] > 0,
-                      {"S_max": smax, "windows": {s: w["n"] for s, w in fig["batch_windows"].items()}})
             data[f"b{n}"] = {"wall_s": round(wall, 1), "tokens": toks, "total_tok_s": round(toks / wall, 1),
-                             "engine": {k: v for k, v in fig.items() if k != "legs"}, "caps": caps,
+                             "S_max": smax, "engine": {k: v for k, v in fig.items() if k != "legs"}, "caps": caps,
                              "mem": srv.mem_between(t0, now()), "answers": {k: brief(v) for k, v in res.items()}}
             say(f"  --batch {n}: {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s; batch windows "
-                f"{fig['batch_decode_tok_s']} tok/s; prompt reads {fig['prompt_read_tokens']} tokens in "
-                f"{fig['prompt_read_ms'] / 1000:.1f} s")
+                f"{fig['batch_decode_tok_s']} tok/s (S up to {smax}: the short answers end while the long prompts are "
+                f"read); prompt reads {fig['prompt_read_tokens']} tokens in {fig['prompt_read_ms'] / 1000:.1f} s")
+            # wave B: n prompts read in a few seconds, then all n decode together (S = n windows)
+            res, wall, fig, mem = run_clients(srv, [(it[0], it[1], it[2]) for it in waves[n]])
+            eq = {k: run.same(refs[k], v) for k, v in res.items()}
+            smax = max((int(s) for s in fig["batch_windows"]), default=0)
+            wn = (fig["batch_windows"].get(str(n)) or {}).get("n", 0)
+            run.check(st, f"--batch {n}: {n} prompts decoding together (S = {n} windows): every answer equals its "
+                      "--batch 0 reference", all(e["equal"] for e in eq.values()) and smax == n and wn >= 100,
+                      {"S_max": smax, f"S{n}_windows": wn,
+                       **({k: v for k, v in eq.items() if not v["equal"]} or {"equal": f"{len(eq)} of {len(eq)}"})})
+            data[f"b{n}-together"] = tput_row(f"b{n}", n, res, wall, fig, mem)
     run.stage_result(st, data)
 
 
@@ -1069,18 +1101,19 @@ def stage_throughput(run: Run) -> None:
     p = run.prompts
     rows = []
     data = {"rows": rows}
+    b8_answers = {}
     with Server(run, "tput-b8", 8) as srv:
         srv.throwaway()
+        em0 = srv.elog.mark()
         for n in (1, 2, 4, 8):
             res, wall, fig, mem = run_clients(srv, short_set(p, n, 1000 + 10 * n))
             rows.append({"context": "short", **tput_row("b8", n, res, wall, fig, mem)})
+            b8_answers[n] = res
+        allw = engine_figures(srv.elog.since(em0))["batch_windows"]
         data["caps_short"] = slot_caps(srv.elog.since(0))
-    # windows per S over the short runs, against spec 1.7
-    allw = {}
-    for r in rows:
-        for s, w in r["windows"].items():
-            allw.setdefault(int(s), []).extend([w["ms_median"]] * w["n"])
-    data["short_window_ms"] = {s: round(stats.median(v), 2) for s, v in sorted(allw.items())}
+    # the windows of each S over the short runs (positions under 1.5K), against spec 1.7
+    data["short_window_ms"] = {int(s): w["ms_median"] for s, w in allw.items()}
+    data["short_windows"] = allw
     for s, target in SPEC_WINDOW_MS.items():
         got = data["short_window_ms"].get(s)
         run.check(st, f"short contexts: the S={s} window within +10% of spec 1.7 ({target} ms -> {target * 1.1:.1f})",
@@ -1099,7 +1132,8 @@ def stage_throughput(run: Run) -> None:
         run.check(st, "the footprint after the first 20K prompt stays under the cap init_slots printed",
                   ok_answer(r20) and fp20 is not None and cap is not None and fp20 <= cap,
                   {"footprint_gb": round(fp20 or 0, 2), "anonymous_cap_gb": cap,
-                   "rule_sum_gb": (caps.get("anonymous") or {}).get("sum")})
+                   "rule_sum_gb": (caps.get("anonymous") or {}).get("sum"),
+                   "prompt_buffers_before": caps.get("prompt_buffers_before")})
         for n in (1, 2, 4, 8):
             reqs = [(f"l{n}-{i}", [sys_msg, {"role": "user", "content":
                                              f"{OPENERS[i]} question.\n\n{p.text(4100 + 10 * n + i, 300)}\n\nHow does "
@@ -1120,6 +1154,10 @@ def stage_throughput(run: Run) -> None:
         for n in (1, 8):
             res, wall, fig, mem = run_clients(srv, short_set(p, n, 1000 + 10 * n))
             rows.append({"context": "short", **tput_row("b0", n, res, wall, fig, mem)})
+            eq = {k: run.same(v, b8_answers[n][k]) for k, v in res.items()}
+            run.check(st, f"{n} short clients: the --batch 8 answers equal --batch 0's",
+                      all(e["equal"] for e in eq.values()),
+                      {k: v for k, v in eq.items() if not v["equal"]} or f"{len(eq)} of {len(eq)} equal")
     run.stage_result(st, data)
 
 
@@ -1305,9 +1343,41 @@ def stage_soak(run: Run, seconds: int) -> None:
     run.stage_result(st, data)
 
 
+def stage_solospeed(run: Run) -> None:
+    """Solo speed (spec 5.3 paths, last item): one request at a time on --batch 8 (no slot active) and on --batch 0,
+    the same prompts, the servers interleaved: the engine's decode tok/s of each answer and the wall time."""
+    st = "solospeed"
+    p = run.prompts
+    prompts = [p.user(n, 600 + i, OPENERS[i]) for i, n in enumerate((300, 900, 2100))]
+    data = {"0": [], "8": []}
+    texts: dict = {}
+    for rep in range(run.a.solo_reps):
+        for n in (0, 8):
+            with Server(run, f"solo-b{n}-{rep}", n) as srv:
+                srv.throwaway()
+                for i, m in enumerate(prompts):
+                    em = srv.elog.mark()
+                    r = Req(srv.url, m, 256, f"solo{i}").start().wait()
+                    legs = [x for x in engine_figures(srv.elog.since(em))["legs"] if x["generated"] > 1]
+                    gen = sum(x["generated"] for x in legs)
+                    ms = sum(x["gen_ms"] for x in legs)
+                    data[str(n)].append({"prompt": i, "rep": rep, "decode_tok_s": round(gen * 1000 / ms, 2) if ms else None,
+                                         "wall_s": round(r["t_end"], 2), "tokens": r.get("completion_tokens"),
+                                         "legs": len(legs)})
+                    texts.setdefault(i, set()).add(r.get("text"))
+    mean = {k: round(stats.mean(x["decode_tok_s"] for x in v if x["decode_tok_s"]), 2) for k, v in data.items()}
+    data["mean_decode_tok_s"] = mean
+    data["ratio"] = round(mean["8"] / mean["0"], 4)
+    run.check(st, "solo with --batch 8 (no slot active) within 2% of --batch 0, and the same answers",
+              data["ratio"] >= 0.98 and all(len(v) == 1 for v in texts.values()),
+              {"mean_decode_tok_s": mean, "ratio": data["ratio"], "same_answers": all(len(v) == 1 for v in texts.values())})
+    run.stage_result(st, data)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
-          "soloagain": stage_soloagain, "agent": stage_agent}
-NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 900}
+          "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed}
+NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 900,
+          "solospeed": 240}
 
 
 def main() -> None:
@@ -1325,6 +1395,7 @@ def main() -> None:
     ap.add_argument("--agent-n", type=int, nargs="+", default=[8, 4, 0])
     ap.add_argument("--agent-stagger", type=float, default=2.0)
     ap.add_argument("--sa-reps", type=int, default=2)
+    ap.add_argument("--solo-reps", type=int, default=2)
     a = ap.parse_args()
     run = Run(a)
 
