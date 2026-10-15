@@ -8016,11 +8016,24 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         // EN2: the window allocated as many slot sequences as its memory rule allows (window_init_slots; fewer than 2:
         // none, and the verifier keeps no slot).  The shells no sequence owns go; with fewer than 2, --batch is off.
-        if (o.batch > 0 && ver.n_slots() < o.batch) {
-            std::fprintf(stderr, "strata serve: --batch %d: %d slot sequences fit in memory%s\n", o.batch, ver.n_slots(),
-                         ver.n_slots() < 2 ? "; --batch is off" : "");
-            o.batch = ver.n_slots() < 2 ? 0 : ver.n_slots();
-            if (o.batch == 0) bslot_ss.clear(); else bslot_ss[0].resize((size_t) o.batch);
+        // The count is the window's own as well as the verifier's: a verifier that kept slots the window has no
+        // sequences for (the hooks not built: window_slots() 0) must not admit a request, which would end at its
+        // first token when the slot copy fails.  Its shells stay (no buffers) so it keeps no dangling pointer.
+        if (o.batch > 0) {
+            const int got = std::min(ver.n_slots(), strata::metal_engine::window_slots());
+            if (got < o.batch) {
+                if (ver.n_slots() > got)
+                    std::fprintf(stderr, "strata serve: --batch %d: the Metal window holds %d slot sequences (the verifier "
+                                         "%d: batch slots not built in this engine)%s\n", o.batch, got, ver.n_slots(),
+                                 got < 2 ? "; --batch is off" : "");
+                else
+                    std::fprintf(stderr, "strata serve: --batch %d: %d slot sequences fit in memory%s\n", o.batch, got,
+                                 got < 2 ? "; --batch is off" : "");
+                o.batch = got < 2 ? 0 : got;
+                if (ver.n_slots() <= got) {
+                    if (o.batch == 0) bslot_ss.clear(); else bslot_ss[0].resize((size_t) o.batch);
+                }
+            }
         }
 #endif
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
