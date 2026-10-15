@@ -9987,6 +9987,12 @@ int main(int argc, char** argv) {
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
 #if defined(STRATA_GPU_METAL)
+            // CC: sequence 0's cells are rewritten here, so K/V retained from a parked conversation restored into it
+            // earlier (conversations.retain) no longer matches them: the next park must not reuse it.  Normally that
+            // park has already taken it (park_current runs first); a request that skipped its park (the live session
+            // not continuable) would otherwise leave it for the next one, which would park the slot's conversation
+            // with the restored one's cells.
+            conversations.limit_reuse(0);
             // EN2: slot b is the window's sequence b + 1.  With a checkpoint: its GDN/PLE/tail/dead state (and ple_prev)
             // into the main session (sequence 0), then the slot's K/V up to it
             if (at != nullptr) {
