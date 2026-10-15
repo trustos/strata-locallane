@@ -733,6 +733,10 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
                     std::to_string(tokout_.as<int32_t>()[s]);
         std::fprintf(stderr, "strata metal: batch window S=%d [%s] %.2f ms (GPU %.2f ms, %d dispatches%s)\n", S, rows.c_str(), bms_,
                      last_gpu_ms_, last_n_disp_, sel ? ", selecting" : "");
+        if (trace_rows())
+            for (int s = 0; s < S; ++s)
+                std::fprintf(stderr, "strata metal: row seq %d pos %d token %d -> %d (%s) window S=%d\n", (int) sq[s], (int) ps[s], (int) tk[s],
+                             tokout_.as<int32_t>()[s], row_logits(lm_.as<float>() + (size_t) s * n_vocab_, n_vocab_).c_str(), S);
     }
     return true;
 }

@@ -62,6 +62,29 @@ struct MoeArgs {
 };
 struct GdnArgs { uint32_t h_k, h_v, channels, commit; float eps; uint32_t plane; };
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
+
+// STRATA_METAL_TRACE_ROWS=1 (test tooling, with STRATA_METAL_TRACE): every row of a window, a solo window's rows past
+// the first and each batch window row, is logged with its pick, the runner-up and an FNV-1a hash of its whole logits
+// row, so a row can be compared bit for bit with the same position decoded another way (a batch slot against the solo
+// path, a verify row against a one-token window).  It reads n_vocab floats per row on the host.
+bool trace_rows() {
+    static const bool on = std::getenv("STRATA_METAL_TRACE_ROWS") != nullptr && std::getenv("STRATA_METAL_TRACE_ROWS")[0] != '0';
+    return on;
+}
+std::string row_logits(const float* lg, int n) {
+    int i1 = -1, i2 = -1;
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* b = (const uint8_t*) lg;
+    for (size_t k = 0; k < (size_t) n * 4; ++k) h = (h ^ b[k]) * 1099511628211ull;
+    for (int i = 0; i < n; ++i) {
+        if (i1 < 0 || lg[i] > lg[i1]) { i2 = i1; i1 = i; }
+        else if (i2 < 0 || lg[i] > lg[i2]) i2 = i;
+    }
+    char s[160];
+    std::snprintf(s, sizeof s, "top %d %.4f, 2nd %d %.4f, margin %.4f, logits %016llx", i1, lg[i1], i2, lg[i2], lg[i1] - lg[i2],
+                  (unsigned long long) h);
+    return s;
+}
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
@@ -1436,6 +1459,10 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
         }
         std::fprintf(stderr, "strata metal: window pos %lld token %d -> %d (top %d %.4f, 2nd %d %.4f, margin %.4f) %.2f ms (GPU %.2f ms, %d dispatches)\n",
                      (long long) pos0, tokens[0], out[0], i1, lg[i1], i2, lg[i2], lg[i1] - lg[i2], now_ms() - t0, last_gpu_ms_, last_n_disp_);
+        if (trace_rows())
+            for (int t = 0; t < Tn; ++t)
+                std::fprintf(stderr, "strata metal: row seq 0 pos %lld token %d -> %d (%s) window T=%d\n", (long long) (pos0 + t),
+                             tokens[t], out[t], row_logits(lg + (size_t) t * n_vocab_, n_vocab_).c_str(), Tn);
     }
     return true;
 }
