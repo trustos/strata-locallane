@@ -130,6 +130,92 @@ int main() {
           "inactive file cache counts", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 14.1 * kGB));
     check(std::fabs(arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB) - 8.37 * kGB) < 1e6,
           "inactive anonymous memory does not (only 2 GB file-backed)", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB));
+
+    // ---- EN2: the batch slots' memory rule (slots_fit; window_batch.inc's init_slots)
+    // (a) the user's shape: M5 Max 128 GiB, working set 0.75 x RAM, Q2_0 wrapped (37.6 GB), 45 GB of Metal buffers, the
+    // process holding 12 GB, --ple-io direct (0.5 GB reserve), 1.055 GB a slot (65,536 cells), 8 asked
+    const double phys128 = 128.0 * 1073741824.0;
+    ArenaMem us;
+    us.phys = phys128;
+    us.working_set = 0.75 * phys128;
+    us.allocated = 45.0 * kGB;
+    us.proc_footprint = 12.0 * kGB;
+    const double wq2 = 37.6 * kGB, per65 = 1.055 * kGB;
+    SlotFit fa = slots_fit(us, false, wq2, per65, 8);
+    check(fa.n == 8, "(a) the user's shape: all 8 slots fit", fa.n * fa.per);
+    check(std::fabs(fa.res_cap - resident_cap(us)) < 1 && std::fabs(fa.foot_cap - footprint_cap(us)) < 1 &&
+              std::fabs(fa.res_cap - 0.70 * phys128) < 1e6 && std::fabs(fa.foot_cap - 0.60 * phys128) < 1e6,
+          "(a) caps: resident 70% of the RAM (96.2 GB), anonymous 60% (82.5 GB)", fa.res_cap);
+    check(fa.res_base == 45.0 * kGB && fa.foot_base == 12.0 * kGB && fa.ple == 0.5 * kGB && fa.margin == 1.0 * kGB &&
+              fa.arena_min == 0 && fa.per == per65,
+          "(a) terms: resident base = the buffers, anonymous base = the footprint, 0.5 + 1 GB", fa.foot_base);
+    check(fa.res_base + 8 * per65 + 1.5 * kGB <= fa.res_cap && fa.foot_base + 8 * per65 + 1.5 * kGB <= fa.foot_cap,
+          "(a) the closed form: 45 + 8 x 1.055 + 1.5 = 54.9 <= 96.2; 12 + 9.9 <= 82.5", fa.res_base + 8 * per65 + 1.5 * kGB);
+    // (b) a 50 GB n-gram table mapped whole (--ple-io ram|mmap): 45 + 50 + 1 = 96.0 GB leaves 0.2 GB under the
+    // resident cap, less than a slot: none (the anonymous rule alone would allow 18)
+    ArenaMem usr = us;
+    usr.ple_mapped = 50.0 * kGB;
+    SlotFit fb = slots_fit(usr, false, wq2, per65, 8);
+    check(fb.n == 0 && fb.ple == 50.0 * kGB, "(b) a 50 GB mapped n-gram table: 0 slots (the resident rule binds)", fb.ple);
+    check(fb.res_base + fb.ple + fb.margin <= fb.res_cap && fb.res_base + per65 + fb.ple + fb.margin > fb.res_cap &&
+              fb.foot_base + 8 * per65 + fb.ple + fb.margin <= fb.foot_cap,
+          "(b) the closed form: 96.0 <= 96.2 < 97.1, and the anonymous sum fits all 8", fb.res_base + fb.ple + fb.margin);
+    // (c) streamed, a 32 GiB Mac (the M4's 26.8 GB working set binds the cap), 0.59 GB a slot (32,768 cells), the
+    // process holding 20 GB (the host weight copies are purged only later, by stream_arena): the footprint rule with the
+    // 2 GB arena floor binds.  n is the largest n with base + n x per + 0.5 + 2 + 1 <= cap.
+    ArenaMem s32;
+    s32.phys = 32.0 * 1073741824.0;
+    s32.working_set = 26.8 * kGB;
+    s32.allocated = 3.3 * kGB;
+    s32.proc_footprint = 20.0 * kGB;
+    const double per32 = 0.59 * kGB;
+    SlotFit fc2 = slots_fit(s32, true, 0, per32, 8);
+    const int closed = std::max(0, std::min(8, (int) std::floor((footprint_cap(s32) - footprint_base(s32) - 0.5 * kGB - 2.0 * kGB -
+                                                                  1.0 * kGB) / per32)));
+    check(fc2.n == closed && closed == 5, "(c) streamed 32 GiB: n = floor((26.8 - 20 - 0.5 - 2 - 1) / 0.59) = 5", fc2.n * per32);
+    check(fc2.foot_base + 5 * per32 + 3.5 * kGB <= fc2.foot_cap && fc2.foot_base + 6 * per32 + 3.5 * kGB > fc2.foot_cap &&
+              fc2.arena_min == 2.0 * kGB && fc2.res_cap == 0 && fc2.foot_cap == 26.8 * kGB,
+          "(c) 5 fit, 6 do not; the arena floor is 2 GB; no resident term", fc2.foot_base + 5 * per32 + 3.5 * kGB);
+    check(slots_fit(s32, true, 0, per32, 4).n == 4, "(c) 4 asked: 4", 4 * per32);
+    {   // without the 2 GB floor all 8 would fit: the floor is what binds
+        const double no_floor = footprint_base(s32) + 8 * per32 + 1.5 * kGB;
+        check(no_floor <= footprint_cap(s32), "(c) without the arena floor the 8 would fit (it binds)", no_floor);
+    }
+    // (d) edge cases
+    check(slots_fit(us, false, wq2, per65, 0).n == 0, "(d) none asked: 0", 0);
+    check(slots_fit(us, false, wq2, per65, -3).n == 0, "(d) a negative ask: 0", 0);
+    check(slots_fit(us, false, wq2, per65, 3).n == 3 && slots_fit(us, false, wq2, per65, 1).n == 1,
+          "(d) n never exceeds what is asked (3 -> 3, 1 -> 1)", 3 * per65);
+    check(slots_fit(us, false, wq2, 1000.0 * kGB, 8).n == 0, "(d) a slot larger than the Mac: 0", 1000.0 * kGB);
+    {   // n never grows as the mapped table grows (0 .. 60 GB), and ends at 0
+        int prev = 1 << 30;
+        bool mono = true;
+        for (int g = 0; g <= 60; ++g) {
+            ArenaMem x = us;
+            x.ple_mapped = g * kGB;
+            const int n = slots_fit(x, false, wq2, per65, 8).n;
+            mono = mono && n <= prev && n >= 0 && n <= 8;
+            prev = n;
+        }
+        check(mono && prev == 0, "(d) n does not grow as ple_mapped grows from 0 to 60 GB (8 .. 0)", 60 * kGB);
+    }
+    {   // a sum exactly at the cap fits (<=): 10 + 33 x 0.5 + 0.5 + 1 + 2 = 30 GB = min(30 working set, 40 - 7)
+        ArenaMem e;
+        e.phys = 40.0 * kGB;
+        e.working_set = 30.0 * kGB;
+        e.allocated = 10.0 * kGB;
+        check(slots_fit(e, true, 0, 0.5 * kGB, 40).n == 33, "(d) a sum exactly at the cap fits: 33", 30.0 * kGB);
+    }
+    {   // wrapped with a small process count: the anonymous base is the buffers less the pack
+        ArenaMem w = us;
+        w.proc_footprint = 0;
+        check(slots_fit(w, false, wq2, per65, 8).foot_base == 45.0 * kGB - wq2, "(d) wrapped, footprint unknown: anonymous base = 45 - 37.6", 45.0 * kGB - wq2);
+    }
+    {   // STRATA_METAL_KEEP_FREE_GB raised on the user's shape until one slot fits (init_slots then makes none)
+        ArenaMem k = us;
+        k.keep_gb = 89.3;
+        check(slots_fit(k, false, wq2, per65, 8).n == 1, "(d) KEEP_FREE_GB=89.3: 1 fits (fewer than 2: init_slots allocates none)", 1 * per65);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
