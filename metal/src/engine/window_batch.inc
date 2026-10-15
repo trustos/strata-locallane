@@ -14,15 +14,20 @@ namespace {
 constexpr const char* kBatchPending = "metal window: a batch window is not committed";
 constexpr const char* kWindowNotUp = "metal window: not up";
 constexpr const char* kBatchWindowW2 = "metal window: the batch window is not built yet (step W2)";
+// Step W2 builds the batch window (window_run_batch, window_commit_batch; stubs that fail until then) and sets this.
+// Until it is set, init_slots makes no slots (returns 0, so the driver turns --batch off) unless the W1 self-test asks
+// for them: slots without a batch window would let the server accept batch requests whose first window fails.
+constexpr bool kBatchWindowBuilt = false;
 
-// window_seq_bytes's arithmetic: the state Window::init allocates per sequence (36 GDN layers: gst_, ghist_[0..1];
-// 12 QSA layers: kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_; pleHist_), at the cell count init rounds max_cells to
-constexpr uint64_t slot_seq_bytes(int64_t max_cells) {
-    const uint64_t maxc = (uint64_t) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), mb = maxc / 4 + 2;
+// The state Window::init allocates per sequence at maxc cells (window_cells of the max_cells asked): 36 GDN layers
+// (gst_, ghist_[0..1]); 12 QSA layers (kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_); pleHist_.  The one formula behind
+// window_seq_bytes, the slot rule and the self-test's check against the buffers a slot holds.
+constexpr uint64_t seq_bytes_at(int64_t maxc) {
+    const uint64_t c = (uint64_t) maxc, mb = c / 4 + 2;
     return 36ull * (4ull * 128 * 48 * 128 + 2ull * 4 * 10240 * 3) +
-           12ull * (2 * maxc * 512 + 2 * maxc * 16 + 4ull * 4 * 128 + 4ull * 128 + 4 * mb * 128) + 4ull * 9 * 10240;
+           12ull * (2 * c * 512 + 2 * c * 16 + 4ull * 4 * 128 + 4ull * 128 + 4 * mb * 128) + 4ull * 9 * 10240;
 }
-static_assert(slot_seq_bytes(65536) == 1055459328ull, "window_batch.h: 1,055,459,328 B per slot at 65,536 cells");
+static_assert(seq_bytes_at(window_cells(65536)) == 1055459328ull, "window_batch.h: 1,055,459,328 B per slot at 65,536 cells");
 static_assert(kBatchMaxRows == MAXT, "window_batch.h: kBatchMaxRows is the window's MAXT");
 
 // the per-sequence buffer sizes (Window::init)
@@ -69,52 +74,12 @@ struct CopyJobs {
 
 }  // namespace
 
-uint64_t Window::seq_bytes_maxc(int64_t maxc) {
-    const uint64_t MB = (uint64_t) maxc / 4 + 2;
-    return 36ull * (4ull * 128 * 48 * 128 + 2ull * 4 * 10240 * 3) +
-           12ull * (2ull * maxc * 512 + 2ull * maxc * 16 + 4 * 4 * 128 + 4 * 128 + 4 * MB * 128) + 4ull * 9 * 10240;
-}
-
 Window::SeqView Window::view(int q) {
     if (q == 0)
         return SeqView{&gst_, {&ghist_[0], &ghist_[1]}, &kq_, &vq_, &ksc_, &vsc_, &tail_, &dead_, &pooled_, &pleHist_, &hp_, ss_};
     Seq& s = *seqs_[(size_t) q - 1];
     return SeqView{&s.gst, {&s.ghist[0], &s.ghist[1]}, &s.kq, &s.vq, &s.ksc, &s.vsc, &s.tail, &s.dead, &s.pooled,
                    &s.pleHist, &s.hp, s.owner};
-}
-
-// = stream_arena's reading (phys, working set, allocated, the process footprint, the file-cache floor, what macOS can
-// give now, the mapped n-gram table, the KEEP_FREE_GB / ARENA_GB / LEAVE_SHARE env), without its purge of the host
-// code's weight copies
-ArenaMem Window::mem_reading() {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    ArenaMem am;
-    am.phys = (double) phys;
-    am.working_set = (double) cx_->recommended_working_set();
-    am.allocated = (double) cx_->allocated();
-    am.proc_footprint = proc_mem().footprint;
-    {
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
-    }
-    vm_statistics64_data_t vs;
-    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
-        const double pg = (double) vm_page_size;
-        am.available = arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
-                                   vs.external_page_count * pg);
-    } else {
-        am.available = (double) phys - am.allocated;
-    }
-    if (ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
-        am.ple_mapped = (double) ss_->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
-    if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
-    if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
-    if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
-    return am;
 }
 
 int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
@@ -126,9 +91,15 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
             if (slots[j] == slots[i]) { err = "metal window: a batch slot's session is given twice"; return -1; }
     }
     slots_asked_ = true;
+    const bool selftest_on = std::getenv("STRATA_METAL_BATCH_SELFTEST") && !env_is("STRATA_METAL_BATCH_SELFTEST", "0");
+    if (!kBatchWindowBuilt && !selftest_on) {   // 0. no batch window yet (kBatchWindowBuilt): nothing is made
+        std::fprintf(stderr, "strata metal: batch slots: the batch window is not built (step W2): none allocated "
+                             "(STRATA_METAL_BATCH_SELFTEST=1 runs the W1 self-test)\n");
+        return 0;
+    }
     const double gb = 1e9;
     const int want = (int) std::min<size_t>(slots.size(), (size_t) MAXT);
-    const uint64_t per = seq_bytes_maxc(max_cells_);
+    const uint64_t per = seq_bytes_at(max_cells_);
     // 1. the prompt buffers first (wrapped): made once at the full chunk, so the measurement counts them and no later
     // prompt grows them (pc_setup re-allocates without freeing when it grows).  Streamed, they live in the arena.
     if (!stream_ && !env_is("STRATA_METAL_PROMPT", "window")) {
@@ -173,9 +144,12 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
                          "%.2f GB, wrapped %.2f GB, RAM %.1f GB, GPU working set %.1f GB, available %.1f GB]\n",
                  made, want, per / gb, (long long) max_cells_, note.c_str(), terms.c_str(), stream_ ? "streamed" : "wrapped",
                  am.allocated / gb, am.proc_footprint / gb, wrapped / gb, am.phys / gb, am.working_set / gb, am.available / gb);
-    // 4. fewer than 2: nothing allocated, no owner kept
+    // 4. fewer than 2: nothing allocated, no owner kept (the Metal buffers measured again against the reading)
     if (fit < 2) {
-        std::fprintf(stderr, "strata metal: batch slots: none allocated (%.3f GB allocated, unchanged)\n", (double) cx_->allocated() / gb);
+        const double a1 = (double) cx_->allocated();
+        char moved[64] = "unchanged";
+        if (a1 != am.allocated) std::snprintf(moved, sizeof moved, "%+.0f B since the reading", a1 - am.allocated);
+        std::fprintf(stderr, "strata metal: batch slots: none allocated (%.3f GB allocated, %s)\n", a1 / gb, moved);
         return 0;
     }
     const double t0 = now_ms();
@@ -230,7 +204,7 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     }
     std::fprintf(stderr, "strata metal: batch slots: %d sequences made (%.2f GB, %.2f GB allocated now) in %.0f ms\n", (int) seqs_.size(),
                  ((double) cx_->allocated() - a0) / gb, (double) cx_->allocated() / gb, now_ms() - t0);
-    if (std::getenv("STRATA_METAL_BATCH_SELFTEST") && !env_is("STRATA_METAL_BATCH_SELFTEST", "0")) {
+    if (selftest_on) {
         const int rc = selftest();
         std::fflush(nullptr);
         std::_Exit(rc);
@@ -404,8 +378,23 @@ int Window::selftest() {
     };
     std::string err;
     const int n = n_slots();
-    std::fprintf(stderr, "strata metal: self-test (W1): %d slots, %lld cells, %s, hp_ %d\n", n, (long long) max_cells_,
-                 stream_ ? "streamed" : "wrapped", hp_);
+    // A no-head window's commit leaves its fold pending only with the lazy fold on and STRATA_METAL_PARTIAL off: with
+    // STRATA_METAL_LAZY_FOLD=0 commit folds at once, and a partial window commits every row in its step (commit: nf 0).
+    // Then the checks that a fold is pending are skipped (logged); every other check holds in each mode.  (W2: the same
+    // for the batch part's pending-fold checks.)
+    const bool lazy = !env_is("STRATA_METAL_LAZY_FOLD", "0");
+    const bool pends = lazy && !partial_;
+    const std::string fold_mode = std::string(lazy ? "lazy fold" : "fold at commit (STRATA_METAL_LAZY_FOLD=0)") +
+                                  (partial_ ? ", partial windows (STRATA_METAL_PARTIAL=1)" : "");
+    int skipped = 0;
+    auto pending = [&](bool cond, const std::string& what) {
+        if (pends) return ok(cond && pend_fold_ > 0, what + " (" + std::to_string(pend_fold_) + " rows)");
+        ++skipped;
+        std::fprintf(stderr, "strata metal: self-test: skip \"%s\": %s leaves no fold pending\n", what.c_str(), fold_mode.c_str());
+        return ok(cond && pend_fold_ == 0, what.substr(0, what.find(':') + 1) + " the step ran, no fold pending (" + fold_mode + ")");
+    };
+    std::fprintf(stderr, "strata metal: self-test (W1): %d slots, %lld cells, %s, %s, hp_ %d\n", n, (long long) max_cells_,
+                 stream_ ? "streamed" : "wrapped", fold_mode.c_str(), hp_);
     if (n < 2) { ok(false, "at least 2 slots"); return 3; }
     const int64_t L = 2040;   // the prompt: a decode from it crosses the 2051-cell selection threshold
     const int ND = 16;
@@ -508,25 +497,28 @@ int Window::selftest() {
         if (!c) ok(false, std::string(what) + ": " + err);
         return c;
     };
-    // window_seq_bytes against the buffers slot 1 really holds
+    // window_seq_bytes (the driver's figure, from the max_cells asked) and the slot rule's figure (at the cells init
+    // made) against the buffers slot 1 really holds
     {
         const Seq& s = *seqs_[0];
         uint64_t sum = s.pleHist.bytes;
         for (int h = 0; h < 2; ++h) for (const auto& b : s.ghist[h]) sum += b.bytes;
         for (const auto* v : {&s.gst, &s.kq, &s.vq, &s.ksc, &s.vsc, &s.tail, &s.dead, &s.pooled})
             for (const auto& b : *v) sum += b.bytes;
-        ok(sum == seq_bytes_maxc(max_cells_) && s.gst.size() == 36 && s.kq.size() == 12,
-           "a slot holds seq_bytes_maxc(" + std::to_string(max_cells_) + ") = " + std::to_string(sum) + " B (36 GDN, 12 QSA layers)");
+        ok(sum == window_seq_bytes(cells_in_) && sum == seq_bytes_at(max_cells_) && window_cells(cells_in_) == max_cells_ &&
+               s.gst.size() == 36 && s.kq.size() == 12,
+           "a slot holds window_seq_bytes(" + std::to_string(cells_in_) + ") = seq_bytes_at(" + std::to_string(max_cells_) + ") = " +
+               std::to_string(sum) + " B (36 GDN, 12 QSA layers)");
     }
     const double t_all = now_ms();
     // A. the prompt into sequence 0 (reset first), a lazy fold left pending
     if (!step_ok(seq_reset(0, err), "seq_reset(0)") || !step_ok(read(P), "prompt read")) return 3;
-    ok(pend_fold_ > 0, "A: the prompt read leaves a lazy fold pending (" + std::to_string(pend_fold_) + " rows)");
+    pending(true, "A: the prompt read leaves a lazy fold pending");
     // B. sequence 0 -> slot 1: the fold is applied first, then the bytes equal
     double t0 = now_ms();
     if (!step_ok(seq_copy(0, 1, L, true, err), "seq_copy(0, 1)")) return 3;
     const double copy_ms = now_ms() - t0;
-    ok(pend_fold_ == 0, "B: seq_copy from 0 applied the pending fold");
+    ok(pend_fold_ == 0, pends ? "B: seq_copy from 0 applied the pending fold" : "B: no fold pending after seq_copy from 0");
     std::string d = diff(0, 1, L, true);
     ok(d.empty(), "B: seq_copy(0 -> 1, " + std::to_string(L) + " cells) byte-equal" + (d.empty() ? "" : ": " + d + " differs"));
     ok(seqs_[0]->hp == 0 && seqs_[0]->owner->ple_token == -1, "B: the slot keeps its parity (0), ple_token -1");
@@ -587,10 +579,11 @@ int Window::selftest() {
         if (hp_ != hpF && !step_ok(run(1, two, L + ND, false, out, err) && commit(1, err), "parity step")) return 3;
         if (!step_ok(run(2, two, L + ND + 1, false, out, err) && commit(2, err), "T=2 window")) return 3;
     }
-    ok(pend_fold_ > 0, "H: a T=2 window's commit leaves a fold pending");
+    pending(true, "H: a T=2 window's commit leaves a fold pending");
     const int hpH = hp_;
     if (!step_ok(seq_copy(2, 0, L, true, err), "seq_copy(2, 0) over a pending fold")) return 3;
-    ok(pend_fold_ == 0 && last_T_ == 0 && !commit(1, err), "H: the pending fold is dropped and a solo commit fails");
+    ok(pend_fold_ == 0 && last_T_ == 0 && !commit(1, err),
+       pends ? "H: the pending fold is dropped and a solo commit fails" : "H: nothing pending and a solo commit fails");
     d = diff(2, 0, L, true);
     ok(d.empty() && hpH != hpF, "H: seq_copy(2 -> 0) byte-equal at the other parity (hp_ " + std::to_string(hpH) + ")" +
                                     (d.empty() ? "" : ": " + d + " differs"));
@@ -602,9 +595,9 @@ int Window::selftest() {
         int32_t out[MAXT], two[2] = {x0, ref.tok[0]};
         strata::core::ConversationCheckpoint ca, cb;
         bool g = seq_copy(2, 0, L, true, err) && run(2, two, L, false, out, err) && commit(2, err);
-        ok(g && pend_fold_ > 0, "I: a fold pending in sequence 0 (T=2 window from the prompt)");
+        pending(g, "I: a fold pending in sequence 0 (T=2 window from the prompt)");
         g = g && seq_copy(0, 1, L + 2, false, err);
-        ok(g && pend_fold_ == 0, "I: seq_copy_kv(0 -> 1) applied it");
+        ok(g && pend_fold_ == 0, pends ? "I: seq_copy_kv(0 -> 1) applied it" : "I: seq_copy_kv(0 -> 1) ran (nothing pending)");
         d = g ? diff(0, 1, L + 2, false) : "failed: " + err;
         ok(d.empty(), "I: seq_copy_kv(0 -> 1, " + std::to_string(L + 2) + " cells) byte-equal" + (d.empty() ? "" : ": " + d));
         g = g && checkpoint_save(ca, err) && seq_copy(2, 0, L, true, err) && run(2, two, L, false, out, err) && commit(2, err) &&
@@ -688,8 +681,10 @@ int Window::selftest() {
                (stream_ ? " (streamed)" : " (wrapped: 2048 and 32 by default)"));
     }
     std::fprintf(stderr, "strata metal: self-test: a copy of %lld cells %.1f ms, of %lld cells (%.2f GB) %.1f ms; all %.1f s\n",
-                 (long long) L, copy_ms, (long long) (max_cells_ - 1), seq_bytes_maxc(max_cells_) / gb, full_ms, (now_ms() - t_all) / 1000.0);
-    std::fprintf(stderr, "strata metal: batch self-test (W1): %s (%d checks, %d failed)\n", fails ? "FAIL" : "PASS", checks, fails);
+                 (long long) L, copy_ms, (long long) (max_cells_ - 1), seq_bytes_at(max_cells_) / gb, full_ms, (now_ms() - t_all) / 1000.0);
+    const std::string skips = skipped ? ": " + std::to_string(skipped) + " pending-fold checks skipped" : "";
+    std::fprintf(stderr, "strata metal: batch self-test (W1): %s (%d checks, %d failed; %s%s)\n", fails ? "FAIL" : "PASS", checks,
+                 fails, fold_mode.c_str(), skips.c_str());
     return fails ? 3 : 0;
 }
 
@@ -698,7 +693,7 @@ namespace {
 bool window_up() { return g_the_window != nullptr && g_the_window->ready(); }
 }  // namespace
 
-uint64_t window_seq_bytes(int64_t max_cells) { return slot_seq_bytes(max_cells); }
+uint64_t window_seq_bytes(int64_t max_cells) { return seq_bytes_at(window_cells(max_cells)); }
 
 int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (w == nullptr) { err = kWindowNotUp; return -1; }

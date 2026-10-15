@@ -300,11 +300,14 @@ private:
     int brows_ = 0;
     int bseq_[MAXT] = {};
     int32_t btok_[MAXT] = {};
+    int64_t cells_in_ = 0;                     // the max_cells init was given (max_cells_ is window_cells of it)
     SeqView view(int q);
     void flush_fold();
-    ArenaMem mem_reading();
-    static uint64_t seq_bytes_maxc(int64_t maxc);
     int selftest();
+    // the memory reading stream_arena's arena rule and init_slots' slot rule both start from (rss: the resident size
+    // of the same process reading); mem_avail: what macOS can give now
+    ArenaMem mem_reading(double* rss = nullptr);
+    double mem_avail(double phys);
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
     bool stream_ = false, st_pred_ = false;
@@ -453,6 +456,9 @@ long repack_pid_running(const std::string& model_file) {
 }
 }  // namespace
 
+// the K/V cells Window::init allocates for a context of max_cells (window_seq_bytes rounds the same way)
+constexpr int64_t window_cells(int64_t max_cells) { return std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64); }
+
 bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1,
                   int max_t, int64_t max_cells, std::string& err) {
     ss_ = &ss;
@@ -490,8 +496,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     lsmp_ = cx_->compile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
     lple_ = cx_->compile({std::string(STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
 
-    const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
+    const int MAXC = (int) window_cells(max_cells), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
+    cells_in_ = max_cells;
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * 10240); z_ = A(4 * MAXT * 6144);
@@ -1168,50 +1175,62 @@ void stream_atexit() {
 }
 }  // namespace
 
+// What macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
+// programs' inactive memory, freed only by compressing or swapping it).
+double Window::mem_avail(double phys) {
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
+        const double pg = (double) vm_page_size;
+        return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
+                           vs.external_page_count * pg);
+    }
+    return phys - (double) cx_->allocated();
+}
+
+// The memory reading of arena_budget.h's rules: the arena's (stream_arena) and the batch slots' (init_slots,
+// window_batch.inc), so that the two always count the same way.
+ArenaMem Window::mem_reading(double* rss) {
+    uint64_t phys = 0;
+    size_t len = sizeof phys;
+    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    ArenaMem am;   // arena_budget.h: the rule, testable
+    am.phys = (double) phys;
+    am.working_set = (double) cx_->recommended_working_set();
+    am.allocated = (double) cx_->allocated();
+    const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
+    am.proc_footprint = pm0.footprint;
+    if (rss) *rss = pm0.rss;
+    {   // the file cache macOS keeps before it compresses anonymous memory (a 4-byte count of pages, read into a zeroed 8)
+        unsigned long long pages = 0;
+        size_t pl = sizeof pages;
+        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
+    }
+    am.available = mem_avail(am.phys);
+    if (ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
+        am.ple_mapped = (double) ss_->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
+    if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
+    if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
+    if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
+    return am;
+}
+
 // The arena, once the rest is allocated (the MTP layer loads after init): what the GPU working set and the RAM leave
 // with STRATA_METAL_KEEP_FREE_GB kept for macOS (default: 7 GB, or 15% of the RAM when that is more - the M5 Max
 // froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; arena_budget.h);
 // STRATA_METAL_ARENA_GB sets it.
 bool Window::stream_arena(std::string& err) {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
     const double gb = 1e9;
     if (!(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
         const uint64_t g = strata::gpu::purge_device_allocations(32u << 20);
         std::fprintf(stderr, "strata metal stream: %.2f GB of the host code's device weight copies given back (unused by the "
                              "Metal window)\n", g / 1e9);
     }
-    const double used = (double) cx_->allocated();
-    // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
-    // programs' inactive memory, freed only by compressing or swapping it)
-    auto avail_now = [&]() -> double {
-        vm_statistics64_data_t vs;
-        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
-            const double pg = (double) vm_page_size;
-            return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
-                               vs.external_page_count * pg);
-        }
-        return (double) phys - (double) cx_->allocated();
-    };
-    ArenaMem am;   // arena_budget.h: the rule, testable
-    am.phys = (double) phys;
-    am.working_set = (double) cx_->recommended_working_set();
-    am.allocated = used;
-    const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
-    am.proc_footprint = pm0.footprint;
-    {   // the file cache macOS keeps before it compresses anonymous memory (a 4-byte count of pages, read into a zeroed 8)
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
-    }
-    am.available = avail_now();
-    if (ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
-        am.ple_mapped = (double) ss_->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
-    if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
-    if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
-    if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
+    ProcMem pm0;   // the process's own count, as mem_reading read it
+    const ArenaMem am = mem_reading(&pm0.rss);
+    pm0.footprint = am.proc_footprint;
+    const double phys = am.phys, used = am.allocated;
+    auto avail_now = [&]() -> double { return mem_avail(phys); };
     const double keep = arena_keep(am);
     const double avail = am.available;
     double budget = arena_budget(am);
