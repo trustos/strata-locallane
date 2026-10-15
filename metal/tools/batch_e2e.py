@@ -32,7 +32,9 @@ Stages:
               with STRATA_METAL_SOLO_AGAIN=1 (back to the solo path with MTP) and =0 (stays in its slot).
   agent       Agent-like load: 8 clients, each a 4-turn conversation (a shared 2.6K system prompt, ~1,500 new tokens a
               turn, ~300 tokens asked), staggered starts, on --batch 8, --batch 4 and --batch 0 (one at a time): wall
-              time, tokens written, prompt tokens read vs reused.
+              time, tokens written, prompt tokens read vs reused.  Each conversation as a server saw it is then
+              replayed alone on a --batch 0 server (a throwaway first, its turns in order): every --batch 8 and 4 turn
+              must equal its replay (the --batch 0 load's agreement with its replay is recorded).
   solospeed   One request at a time on --batch 8 (no slot active) and on --batch 0, the servers interleaved, the same
               prompts: the solo path's decode tok/s with --batch 8 within 2% of --batch 0, and the same answers.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
@@ -737,9 +739,10 @@ class Run:
                 self.save()
         return {name: self.refs[k] for name, k in keys.items()}
 
-    def same(self, ref: dict, got: dict) -> dict:
+    def same(self, ref: dict, got: dict, allow_empty: bool = False) -> dict:
+        """allow_empty: an empty answer (the end token first) counts when both are empty and the ref completed."""
         a, b = ref.get("text") or "", got.get("text") or ""
-        eq = bool(a) and a == b and ref.get("completion_tokens") == got.get("completion_tokens")
+        eq = (bool(a) or allow_empty) and a == b and ref.get("completion_tokens") == got.get("completion_tokens")
         d = {"equal": eq, "tokens": [ref.get("completion_tokens"), got.get("completion_tokens")]}
         if not eq:
             k = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
@@ -1225,6 +1228,40 @@ def agent_messages(p: Prompts, system: dict, client: int, turn: int, history: li
     return [system] + history + [msg]
 
 
+def completed(r: dict) -> bool:
+    """A request that ended normally (an empty greedy answer included: the parity check says if it is right)."""
+    return (r.get("status") == 200 and not r.get("exception") and not r.get("error_event") and not r.get("error")
+            and r.get("finish") in ("stop", "length"))
+
+
+def conversation_refs(run: Run, stage: str, convs: list) -> dict:
+    """convs: lists of (name, messages, max_tokens), each one conversation's turns in order.  Returns name -> ref, each
+    conversation replayed alone on a --batch 0 server (a throwaway first, then its turns in order, one conversation after
+    another).  A conversation with any turn missing from the refs file is replayed whole: a turn's answer depends on
+    where its prompt read starts (the turn before it in the cache)."""
+    keys: dict = {}
+    todo = []
+    for conv in convs:
+        prev = ""
+        for name, msgs, mt in conv:
+            prev = keys[name] = run.ref_key(msgs, mt, False, "conversation:" + prev)
+        if any(keys[name] not in run.refs for name, _, _ in conv):
+            todo.append(conv)
+    if todo:
+        with Server(run, f"{stage}-alone", 0) as srv:
+            srv.throwaway()
+            for conv in todo:
+                for name, msgs, mt in conv:
+                    r = Req(srv.url, msgs, mt, name).start().wait()
+                    if not completed(r):
+                        raise RuntimeError(f"reference {name} failed: {brief(r)}")
+                    run.refs[keys[name]] = {k: r.get(k) for k in ("text", "completion_tokens", "prompt_tokens",
+                                                                   "cached_tokens", "finish")}
+                say(f"  alone: {conv[0][0].rsplit('t', 1)[0]} replayed ({len(conv)} turns)")
+            run.save()
+    return {name: run.refs[keys[name]] for conv in convs for name, _, _ in conv}
+
+
 def stage_agent(run: Run) -> None:
     st = "agent"
     p = run.prompts
@@ -1233,22 +1270,24 @@ def stage_agent(run: Run) -> None:
                                           p.text(6000, k) + pad}])[0]
     data = {}
     answers = {}
+    sent: dict = {}
     for n in run.a.agent_n:
         name = f"agent-b{n}"
         with Server(run, name, n) as srv:
             srv.throwaway()
             em, t0 = srv.elog.mark(), now()
-            turns: dict = {c: [] for c in range(8)}
             res: dict = {}
+            msgs_of: dict = {}
 
             def client(c):
                 time.sleep(c * run.a.agent_stagger)
                 hist = []
                 for t in range(4):
                     msgs = agent_messages(p, system, c, t, hist)
+                    msgs_of[(c, t)] = msgs
                     r = Req(srv.url, msgs, 300, f"c{c}t{t}").start().wait()
                     res[(c, t)] = r
-                    if not ok_answer(r):
+                    if not completed(r):
                         return
                     hist = msgs[1:] + [{"role": "assistant", "content": r["text"]}]
             th = [threading.Thread(target=client, args=(c,), daemon=True) for c in range(8)]
@@ -1262,7 +1301,7 @@ def stage_agent(run: Run) -> None:
             prompt = sum(r.get("prompt_tokens") or 0 for r in vals)
             cached = sum(r.get("cached_tokens") or 0 for r in vals)
             toks = sum(r.get("completion_tokens") or 0 for r in vals)
-            fails = [brief(r) for r in vals if not ok_answer(r)]
+            fails = [brief(r) for r in vals if not completed(r)]
             data[name] = {"wall_s": round(wall, 1), "requests": len(vals), "tokens": toks,
                           "total_tok_s": round(toks / wall, 1), "prompt_tokens": prompt, "reused_tokens": cached,
                           "read_tokens": prompt - cached, "engine_prompt_read_s": round(fig["prompt_read_ms"] / 1000, 1),
@@ -1273,13 +1312,30 @@ def stage_agent(run: Run) -> None:
                                       for s, w in fig["batch_windows"].items()},
                           "mem": srv.mem_between(t0, now())}
             answers[n] = {f"c{c}t{t}": r.get("text") for (c, t), r in res.items()}
+            sent[n] = (dict(msgs_of), dict(res))
             say(f"  {name}: {len(vals)} requests, {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s; prompt "
                 f"{prompt} tokens: {cached} reused, {prompt - cached} read ({fig['prompt_read_ms'] / 1000:.1f} s)")
-            run.check(st, f"--batch {n}: all 32 turns answered", len(vals) == 32 and not fails, fails[:3] or None)
+            run.check(st, f"--batch {n}: all 32 turns completed (200, no error)", len(vals) == 32 and not fails,
+                      fails[:3] or None)
     if len(answers) > 1:
         base = answers.get(0) or next(iter(answers.values()))
         data["same_answers_as_b0"] = {f"b{n}": sum(1 for k, v in a.items() if base.get(k) == v)
                                       for n, a in answers.items()}
+    # every conversation as each server saw it, replayed alone on --batch 0: the batch turns must equal it
+    for n, (msgs_of, res) in sent.items():
+        convs = [[(f"b{n}-c{c}t{t}", msgs_of[(c, t)], 300) for t in range(4) if (c, t) in res] for c in range(8)]
+        refs = conversation_refs(run, st, [cv for cv in convs if cv])
+        eq = {f"c{c}t{t}": run.same(refs[f"b{n}-c{c}t{t}"], r, allow_empty=True) for (c, t), r in sorted(res.items())}
+        bad = {k: v for k, v in eq.items() if not v["equal"]}
+        data[f"agent-b{n}"]["alone"] = {"equal": len(eq) - len(bad), "of": len(eq),
+                                        "cached": {k: [refs[f"b{n}-{k}"].get("cached_tokens"),
+                                                       res[(int(k[1]), int(k[3]))].get("cached_tokens")] for k in eq}}
+        say(f"  agent-b{n}: {len(eq) - len(bad)} of {len(eq)} turns equal the conversation replayed alone on --batch 0")
+        if n > 0:
+            run.check(st, f"--batch {n}: every turn equals its conversation replayed alone on --batch 0",
+                      len(eq) == 32 and not bad, {k: v for k, v in list(bad.items())[:3]} or f"{len(eq)} of {len(eq)} equal")
+        else:
+            data["b0_load_vs_alone"] = {k: v for k, v in list(bad.items())[:4]}
     run.stage_result(st, data)
 
 
@@ -1386,7 +1442,7 @@ def stage_solospeed(run: Run) -> None:
 
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort}
-NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 900,
+NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
           "solospeed": 240, "tputshort": 90}
 
 
