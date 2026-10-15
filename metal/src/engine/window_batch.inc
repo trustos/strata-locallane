@@ -7,17 +7,13 @@
 // command buffers do not retain what they bind).
 //
 // Step W1: the sequences, their memory rule, copies, resets and checkpoints, the pending guard and the prompt-piece
-// hooks.  The batch window itself (window_run_batch, window_commit_batch, window_copy_logits_batch) is step W2.
+// hooks.  Step W2: the batch window itself (run_batch, commit_batch, copy_logits_batch: window_run_batch ...), its
+// dispatch list per S (bcache_), and the batch part of the self-test.
 
 namespace {
 
 constexpr const char* kBatchPending = "metal window: a batch window is not committed";
 constexpr const char* kWindowNotUp = "metal window: not up";
-constexpr const char* kBatchWindowW2 = "metal window: the batch window is not built yet (step W2)";
-// Step W2 builds the batch window (window_run_batch, window_commit_batch; stubs that fail until then) and sets this.
-// Until it is set, init_slots makes no slots (returns 0, so the driver turns --batch off) unless the W1 self-test asks
-// for them: slots without a batch window would let the server accept batch requests whose first window fails.
-constexpr bool kBatchWindowBuilt = false;
 
 // The state Window::init allocates per sequence at maxc cells (window_cells of the max_cells asked): 36 GDN layers
 // (gst_, ghist_[0..1]); 12 QSA layers (kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_); pleHist_.  The one formula behind
@@ -92,11 +88,6 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     }
     slots_asked_ = true;
     const bool selftest_on = std::getenv("STRATA_METAL_BATCH_SELFTEST") && !env_is("STRATA_METAL_BATCH_SELFTEST", "0");
-    if (!kBatchWindowBuilt && !selftest_on) {   // 0. no batch window yet (kBatchWindowBuilt): nothing is made
-        std::fprintf(stderr, "strata metal: batch slots: the batch window is not built (step W2): none allocated "
-                             "(STRATA_METAL_BATCH_SELFTEST=1 runs the W1 self-test)\n");
-        return 0;
-    }
     const double gb = 1e9;
     const int want = (int) std::min<size_t>(slots.size(), (size_t) MAXT);
     const uint64_t per = seq_bytes_at(max_cells_);
@@ -364,8 +355,388 @@ int64_t Window::prompt_piece_min() const {
     return em ? (int64_t) std::atoll(em) : (int64_t) 64;
 }
 
+// ================================================================================================ the batch window
+// docs/METAL_BATCH_SPEC.md 1.2: a window of S rows, row s one token of sequence seqs[s] at its own cell.  Each row's
+// arithmetic is the solo one-token window's: the row-independent work (the embedding, the PLE projections and norms,
+// every gemv, the hyper-connection reads, the MoE, the head, the argmax) runs once over the S rows (the weights read
+// once); the work on per-sequence state (gdn_step, the QSA chain, ple_conv_add) runs as one-token dispatches per row,
+// reading the row's scratch through offsets (row s uses the bytes solo row s would) and its sequence's state through
+// rb_[s].  Each such stage's row 0 sits behind the barrier, rows 1.. beside it: the barriers are the solo window's.
+
+namespace {
+// the per-row scratch strides in bytes (one token of the solo window's buffers)
+constexpr size_t kRowQkv = 10240 * 4, kRowAB = 48 * 4, kRowZ = 6144 * 4, kRowQfull = 12288 * 4, kRow512 = 512 * 4,
+                 kRowIkr = 128 * 4, kRowQcur = 24 * 256 * 4, kRowQidx = 4 * 128 * 4, kRowQids = 2051 * 4,
+                 kRowPart = (size_t) 33 * 24 * 258 * 4, kRowHcd = (size_t) HC * N * 4;
+}  // namespace
+
+// one layer of the batch window (layer()'s dispatch plan with per-row state dispatches); the QsaArgs positions are
+// patched by run_batch on every run (kinds as the solo window's rec_: 0 prep/top-k/attn, 1 merge, 2 score)
+void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_), XA_, false, S);
+    if (l % 4 != 3) {
+        const int gi = l - l / 4;
+        const size_t g = (size_t) gi;
+        const size_t o_qkv = g * MAXT * 10240 * 4, o_ab = g * MAXT * 48 * 4, o_z = g * MAXT * 6144 * 4;
+        gemv(ds, T(b + "attn_qkv.weight"), XA_, qkvL_, 10240, S, o_qkv);
+        nb_ = true;
+        gemv(ds, T(b + "attn_gate.weight"), XA_, zL_, 6144, S, o_z);
+        nb_ = true;
+        gemv(ds, T(b + "ssm_alpha.weight"), XA_, alL_, 48, S, o_ab);
+        nb_ = true;
+        gemv(ds, T(b + "ssm_beta.weight"), XA_, beL_, 48, S, o_ab);
+        // one token, committed in the step (the solo one-token window's cm = 1); the history ping-pong turns per
+        // sequence after the window (run_batch)
+        const GdnArgs a{16, 48, 10240, 1u, eps_, fuse_ ? (uint32_t) (MAXT * 6144) : 0u};
+        for (int s = 0; s < S; ++s) {
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            if (s == 0) {
+                d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, 1), "gdn_step#1");   // the solo window's pipeline
+            } else {
+                // GDN_ROW0 = s (function constant 25): its output rows start at row s.  Unchecked in the kernel: row
+                // base + tokens must stay within the MAXT rows of a plane
+                if (s < 1 || s >= MAXT) { std::fprintf(stderr, "strata metal: gdn_step row base %d\n", s); std::abort(); }
+                d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, 1).i(25, s), "gdn_step#1#r" + std::to_string(s));
+            }
+            d.args = {mtl::Arg::B(rb_[s].gst[g]), mtl::Arg::B(rb_[s].gin[g]), mtl::Arg::B(qkvL_, o_qkv + r * kRowQkv),
+                      mtl::Arg::B(alL_, o_ab + r * kRowAB), mtl::Arg::B(beL_, o_ab + r * kRowAB), mtl::Arg::B(zL_, o_z + r * kRowZ),
+                      mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset),
+                      mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, T(b + "ssm_a").offset),
+                      mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset), mtl::Arg::B(fuse_ ? XY_.b : yg_), mtl::Arg::V(a),
+                      mtl::Arg::B(rb_[s].gout[g])};
+            d.grid[0] = 48;
+            d.tg[0] = 512;
+            nb_ = s > 0;
+            push(ds, d);
+        }
+        if (!fuse_) xprep(ds, yg_, XY_, 6144);
+        gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, S);
+    } else {
+        const size_t qi = (size_t) (l / 4);
+        gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, 12288, S);
+        nb_ = true;
+        gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, 512, S);
+        nb_ = true;
+        gemv(ds, T(b + "attn_v.weight"), XA_, vcur_, 512, S);
+        nb_ = true;
+        gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, 512, S);
+        nb_ = true;
+        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, S);
+        const QsaArgs a{0, 0, (uint32_t) max_cells_, 1, eps_};   // pos0 patched per row
+        QsaArgs am = a;
+        am.n_tok = MAXT;   // the merge's plane stride
+        const size_t rowS = ((size_t) max_cells_ / 4 + 2) * 4;   // scores_: the kernels' t * (max_cells / 4 + 2)
+        auto rec = [&](int kind, int s) {
+            brec_->c.qsa.push_back({(int) ds.size() - 1, kind});
+            brec_->qrow.push_back(s);
+        };
+        // the stages row-major inside, stage-major outside: each stage's row 0 behind a barrier, rows 1.. beside it
+        for (int s = 0; s < S; ++s) {   // K/V cell pos[s], the tail, pooled and dead rows of the row's sequence
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            d.p = P(lqsa_, "qsa_prep", {}, "qsa_prep");   // plain RoPE: the batch rows are text-only
+            d.args = {mtl::Arg::B(qfull_, r * kRowQfull), mtl::Arg::B(kcur_, r * kRow512), mtl::Arg::B(vcur_, r * kRow512),
+                      mtl::Arg::B(iqr_, r * kRow512), mtl::Arg::B(ikr_, r * kRowIkr),
+                      mtl::Arg::B(W_, T(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(b + "attn_k_norm.weight").offset),
+                      mtl::Arg::B(W_, T(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, T(b + "indexer.k_norm.weight").offset),
+                      mtl::Arg::B(cs_), mtl::Arg::B(qcur_, r * kRowQcur), mtl::Arg::B(qidx_, r * kRowQidx),
+                      mtl::Arg::B(rb_[s].kq[qi]), mtl::Arg::B(rb_[s].vq[qi]), mtl::Arg::B(rb_[s].ksc[qi]), mtl::Arg::B(rb_[s].vsc[qi]),
+                      mtl::Arg::B(rb_[s].tail[qi]), mtl::Arg::B(rb_[s].dead[qi]), mtl::Arg::B(rb_[s].pooled[qi]), mtl::Arg::V(a),
+                      mtl::Arg::B(mrope_)};
+            d.grid[0] = 33;
+            d.grid[1] = 1;
+            d.tg[0] = 256;
+            nb_ = s > 0;
+            push(ds, d);
+            rec(0, s);
+        }
+        // the score and the top-k always (the solo fused window skips them up to 2051 cells and reads identity ids;
+        // qsa_topk2 writes the identity there: the same ids, bitwise)
+        for (int s = 0; s < S; ++s) {
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            d.p = P(lqsa_, "qsa_score", {}, "qsa_score");
+            d.args = {mtl::Arg::B(qidx_, r * kRowQidx), mtl::Arg::B(rb_[s].pooled[qi]), mtl::Arg::B(rb_[s].dead[qi]),
+                      mtl::Arg::B(scores_, r * rowS), mtl::Arg::V(a)};
+            d.grid[0] = 1;   // patched: ((pos + 1) / 4 + 1 + 7) / 8
+            d.grid[1] = 1;
+            d.tg[0] = 256;
+            nb_ = s > 0;
+            push(ds, d);
+            rec(2, s);
+        }
+        for (int s = 0; s < S; ++s) {
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            d.p = P(lqsa_, "qsa_topk2", {}, "qsa_topk");
+            d.args = {mtl::Arg::B(scores_, r * rowS), mtl::Arg::B(qids_, r * kRowQids), mtl::Arg::V(a)};
+            d.grid[0] = 1;
+            d.tg[0] = 1024;
+            nb_ = s > 0;
+            push(ds, d);
+            rec(0, s);
+        }
+        for (int s = 0; s < S; ++s) {
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            d.p = P(lqsa_, "qsa_attn", {}, "qsa_attn");
+            d.args = {mtl::Arg::B(qcur_, r * kRowQcur), mtl::Arg::B(rb_[s].kq[qi]), mtl::Arg::B(rb_[s].vq[qi]),
+                      mtl::Arg::B(rb_[s].ksc[qi]), mtl::Arg::B(rb_[s].vsc[qi]), mtl::Arg::B(qids_, r * kRowQids),
+                      mtl::Arg::B(part_, r * kRowPart), mtl::Arg::V(a)};
+            d.grid[0] = 33;
+            d.grid[1] = 2;
+            d.grid[2] = 1;
+            d.tg[0] = 256;
+            nb_ = s > 0;
+            push(ds, d);
+            rec(0, s);
+        }
+        for (int s = 0; s < S; ++s) {
+            const size_t r = (size_t) s;
+            mtl::Dispatch d;
+            if (s == 0) {
+                d.p = P(lqsa_, "qsa_merge", {}, "qsa_merge");   // the solo window's pipeline
+            } else {
+                // QSA_ROW0 = s (function constant 26), dispatched at grid.y = 1 with the plane stride MAXT: row base +
+                // tokens must stay within the plane (unchecked in the kernel)
+                if (s < 1 || s >= MAXT) { std::fprintf(stderr, "strata metal: qsa_merge row base %d\n", s); std::abort(); }
+                d.p = P(lqsa_, "qsa_merge", mtl::Constants().i(26, s), "qsa_merge#r" + std::to_string(s));
+            }
+            d.args = {mtl::Arg::B(part_, r * kRowPart), mtl::Arg::B(qfull_, r * kRowQfull), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
+            d.grid[0] = 24;
+            d.grid[1] = 1;
+            d.tg[0] = 256;
+            nb_ = s > 0;
+            push(ds, d);
+            rec(1, s);
+        }
+        gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, S);
+    }
+    moe_half(ds, l, S);   // row-independent; with SSD streaming it records the layer's cut (cuts_)
+}
+
+// the batch window's dispatch list for S rows (once per S; the rows' buffers come through rb_)
+void Window::build_batch(BCached& bc, int S) {
+    std::vector<mtl::Dispatch>& ds = bc.c.ds;
+    nb_ = false;
+    cur_inj_ = 0;
+    rec_ = nullptr;
+    cuts_ = stream_ ? &bc.c.cuts : nullptr;
+    brec_ = &bc;
+    if (ple_on_) {
+        xprep(ds, emb_, XE_, N);
+        gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, 10240, S);
+        nb_ = true;
+        gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, S);
+    }
+    batch_layer(ds, 0, S);
+    if (ple_on_) {
+        // run()'s PLE block over the S rows (keep the two in step), but ple_conv_add per row with its sequence's history
+        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
+        GrArgs a{N, HC, LR, (uint32_t) S, 1u, eps_};
+        mtl::Dispatch d1;
+        d1.p = P(lib_, "gr_norm", {}, "gr_norm");
+        d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
+                   mtl::Arg::V(a)};
+        d1.grid[0] = HC;
+        d1.grid[1] = S;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
+        auto off = [&](const char* nm) { return T(nm).offset; };
+        mtl::Dispatch g1, g2, g3;
+        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
+        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
+        g1.grid[0] = HC; g1.grid[1] = S; g1.tg[0] = 256;
+        push(ds, g1);
+        g2.p = g1.p;
+        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
+        g2.grid[0] = HC; g2.grid[1] = S; g2.tg[0] = 256;
+        nb_ = true;   // beside the key norm
+        push(ds, g2);
+        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
+        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+                   mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
+        g3.grid[0] = HC; g3.grid[1] = S; g3.tg[0] = 256;
+        push(ds, g3);
+        for (int s = 0; s < S; ++s) {   // the conv over row s's own history (token 0 of a one-row dispatch)
+            const size_t r = (size_t) s;
+            mtl::Dispatch g4;
+            g4.p = P(lple_, "ple_conv_add", {}, "ple_conv_add");
+            g4.args = {mtl::Arg::B(rb_[s].pleHist), mtl::Arg::B(normW_, r * kRowHcd), kw_arg(), mtl::Arg::B(gated_, r * kRowHcd),
+                       mtl::Arg::B(R_, r * kRowHcd), mtl::Arg::V(pa)};
+            g4.grid[0] = HC * N / 256; g4.grid[1] = 1; g4.tg[0] = 256;
+            nb_ = s > 0;
+            push(ds, g4);
+        }
+    }
+    for (int l = 1; l < 48; ++l) batch_layer(ds, l, S);
+    // ---- the final mixer, the head and the greedy pick over the S rows
+    gr_read(ds, "output_hc", true, XA_, true, S);
+    gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, S);
+    {
+        ArgArgs a{(uint32_t) n_vocab_, 120};
+        mtl::Dispatch d1, d2;
+        d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+        d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+        d1.grid[0] = 120;
+        d1.grid[1] = S;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+        d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+        d2.grid[0] = S;
+        d2.tg[0] = 256;
+        push(ds, d2);
+    }
+    brec_ = nullptr;
+    cuts_ = nullptr;
+}
+
+bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+    if (seqs_.empty()) { err = "metal window: no batch slots (window_init_slots)"; return false; }
+    if (bpending_) { err = "metal window: the last batch window is not committed"; return false; }
+    if (S < 1 || S > MAXT) { err = "metal window: a batch window of " + std::to_string(S) + " rows (1.." + std::to_string(MAXT) + ")"; return false; }
+    if (seqs == nullptr || tokens == nullptr || pos == nullptr || out == nullptr) { err = "metal window: run_batch without its rows"; return false; }
+    const gguf::Tensor& te = T("token_embd.weight");
+    const int64_t n_embd_rows = (int64_t) te.shape[1];
+    for (int s = 0; s < S; ++s) {
+        const int q = seqs[s];
+        if (q < 0 || q > n_slots()) { err = "metal window: batch row " + std::to_string(s) + ": no sequence " + std::to_string(q); return false; }
+        for (int j = 0; j < s; ++j)
+            if (seqs[j] == q) { err = "metal window: sequence " + std::to_string(q) + " is in the batch twice"; return false; }
+        if (pos[s] < 0 || pos[s] + 2 >= max_cells_) {   // as run(): pos0 + T + 1 < max_cells_
+            err = "metal window: batch row " + std::to_string(s) + " at cell " + std::to_string(pos[s]) + " runs past the context";
+            return false;
+        }
+        if (tokens[s] < 0 || tokens[s] >= n_embd_rows) { err = "metal window: batch row " + std::to_string(s) + ": token out of range"; return false; }
+        if (q == 0 && mrope_on()) { err = "metal window: sequence 0 reads pictures (M-RoPE): not batched"; return false; }
+    }
+    if (rb_[0].gst.size() != 36 || rb_[MAXT - 1].pooled.size() != 12) {   // sized once by init_slots, never resized
+        err = "metal window: the batch row bindings are not set";
+        return false;
+    }
+    if (stream_ && !st_->ready() && !stream_arena(err)) return false;
+    flush_fold();   // sequence 0's lazy fold reads the scratch rows this window overwrites
+    const double t0 = now_ms();
+    // ---- the embeddings (the token rows dequantized into R_, broadcast to the streams); text only
+    const size_t rbytes = ref::row_bytes(te.type, N);
+    for (int s = 0; s < S; ++s) {
+        float* r = R_.as<float>() + (size_t) s * HC * N;
+        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[s] * rbytes, r, N);
+        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+    }
+    // ---- the PLE rows: each row's n-grams from its own sequence's token window, the main session's table
+    if (ple_on_) {
+        uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
+        for (int s = 0; s < S; ++s) {
+            const SeqView v = view(seqs[s]);
+            int32_t prev[2] = {v.owner->ple_prev[0], v.owner->ple_prev[1]};
+            strata::kernels::ngram_rows(&tokens[s], prev, 1, ss_->ple.consts, rows + s * strata::kernels::PLE_N_HEADS);
+        }
+        if (!ss_->ple.table->gather_batch(rows, (size_t) S, emb_.as<float>(), err)) return false;
+    }
+    // ---- the rows' buffers (struct copies into the vectors the cached dispatches point at)
+    for (int s = 0; s < S; ++s) {
+        RowBind& r = rb_[s];
+        const SeqView v = view(seqs[s]);
+        const int h = *v.hp;
+        for (size_t i = 0; i < r.gst.size(); ++i) {
+            r.gst[i] = (*v.gst)[i];
+            r.gin[i] = (*v.ghist[h])[i];
+            r.gout[i] = (*v.ghist[1 - h])[i];
+        }
+        for (size_t j = 0; j < r.kq.size(); ++j) {
+            r.kq[j] = (*v.kq)[j];
+            r.vq[j] = (*v.vq)[j];
+            r.ksc[j] = (*v.ksc)[j];
+            r.vsc[j] = (*v.vsc)[j];
+            r.tail[j] = (*v.tail)[j];
+            r.dead[j] = (*v.dead)[j];
+            r.pooled[j] = (*v.pooled)[j];
+        }
+        r.pleHist = *v.pleHist;
+    }
+    qdirty_ = true;   // the top-k wrote qids_ rows: the next solo window without selection restores the identity
+    BCached& bc = bcache_[S];
+    if (bc.c.ds.empty()) build_batch(bc, S);
+    // the positions, every run (the first build too): the QsaArgs (the dispatch's last inline argument; qsa_prep has
+    // the M-RoPE table bound after it) and the score grid
+    for (size_t k = 0; k < bc.c.qsa.size(); ++k) {
+        const auto [i, kind] = bc.c.qsa[k];
+        const int row = bc.qrow[k];
+        mtl::Dispatch& d = bc.c.ds[(size_t) i];
+        const QsaArgs a{(uint32_t) pos[row], 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : 1), eps_};
+        mtl::Arg* qa = nullptr;
+        for (auto& g : d.args)
+            if (!g.bytes.empty()) qa = &g;
+        std::memcpy(qa->bytes.data(), &a, sizeof a);
+        if (kind == 2) d.grid[0] = (uint32_t) (((pos[row] + 1) / 4 + 1 + 7) / 8);
+    }
+    seg_T_ = S;
+    last_gpu_ms_ = 1000.0 * run_ds(bc.c);   // plain, or segmented at the layers' cuts (SSD streaming)
+    last_n_disp_ = (int) bc.c.ds.size();
+    for (int s = 0; s < S; ++s) {
+        const SeqView v = view(seqs[s]);
+        *v.hp = 1 - *v.hp;   // each row committed its token in the step: its sequence's conv history turned
+        out[s] = tokout_.as<int32_t>()[s];
+        bseq_[s] = seqs[s];
+        btok_[s] = tokens[s];
+    }
+    brows_ = S;
+    bpending_ = true;
+    last_T_ = 0;   // a solo commit now fails
+    bwin_ = solo_windows();
+    bms_ = now_ms() - t0;
+    static const bool trace = std::getenv("STRATA_METAL_TRACE") != nullptr;
+    if (trace) {
+        std::string rows;
+        for (int s = 0; s < S; ++s)
+            rows += (s ? ", " : "") + std::to_string(seqs[s]) + "@" + std::to_string(pos[s]) + " " + std::to_string(tokens[s]) +
+                    "->" + std::to_string(out[s]);
+        std::fprintf(stderr, "strata metal: batch window S=%d [%s] %.2f ms (GPU %.2f ms, %d dispatches)\n", S, rows.c_str(), bms_,
+                     last_gpu_ms_, last_n_disp_);
+    }
+    return true;
+}
+
+bool Window::commit_batch(const int* keep, std::string& err) {
+    if (!bpending_) { err = "metal window: commit_batch without a batch window"; return false; }
+    if (keep == nullptr) { err = "metal window: commit_batch without its keep counts"; return false; }
+    for (int t = 0; t < brows_; ++t)
+        if (keep[t] != 1) { err = "metal window: a batch row commits its one token (phase 1)"; return false; }
+    using namespace strata::kernels;
+    for (int t = 0; t < brows_; ++t) {
+        const SeqView v = view(bseq_[t]);
+        if (ple_on_) {   // commit()'s PLE history shift, row t into its sequence's history
+            const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
+            float* hist = v.pleHist->as<float>();
+            for (int c = 0; c < NG_HC_DIM; ++c) {
+                float* col = hist + (size_t) c * NG_HIST;
+                for (int r = 0; r + 1 < NG_HIST; ++r) col[r] = col[r + 1];
+                col[NG_HIST - 1] = norm[c];
+            }
+        }
+        // the token window advances here: on Metal the driver's commit_slot_prefixes does not (no PLE stage)
+        v.owner->ple_prev[0] = v.owner->ple_prev[1];
+        v.owner->ple_prev[1] = btok_[t];
+    }
+    bpending_ = false;
+    return true;
+}
+
+// row `row` of the last batch window's logits, until the next window: a solo window (win_n_ counts them in finish)
+// rewrites lm_; prompts, folds, copies and checkpoints leave it
+bool Window::copy_logits_batch(int row, float* host) const {
+    if (host == nullptr || row < 0 || row >= brows_ || bwin_ != solo_windows()) return false;
+    std::memcpy(host, lm_.as<float>() + (size_t) row * n_vocab_, (size_t) n_vocab_ * 4);
+    return true;
+}
+
 // ---- the batch self-test (STRATA_METAL_BATCH_SELFTEST=1, docs/METAL_BATCH_SPEC.md 5.2): run by init_slots on the
-// real weights, then the process exits (0 PASS, 3 FAIL).  W1's part: the sequence copies, resets and checkpoints,
+// real weights, then the process exits (0 PASS, 3 FAIL).  W1's part (A-N): the sequence copies, resets and checkpoints,
 // byte for byte and through solo decodes that must reproduce a reference, the pending guard and the prompt pieces.
 int Window::selftest() {
     const double gb = 1e9;
@@ -380,8 +751,8 @@ int Window::selftest() {
     const int n = n_slots();
     // A no-head window's commit leaves its fold pending only with the lazy fold on and STRATA_METAL_PARTIAL off: with
     // STRATA_METAL_LAZY_FOLD=0 commit folds at once, and a partial window commits every row in its step (commit: nf 0).
-    // Then the checks that a fold is pending are skipped (logged); every other check holds in each mode.  (W2: the same
-    // for the batch part's pending-fold checks.)
+    // Then the checks that a fold is pending are skipped (logged); every other check holds in each mode (the batch part's
+    // T=2 window has the head, so with STRATA_METAL_PARTIAL=1 its commit still leaves rows 1.. pending).
     const bool lazy = !env_is("STRATA_METAL_LAZY_FOLD", "0");
     const bool pends = lazy && !partial_;
     const std::string fold_mode = std::string(lazy ? "lazy fold" : "fold at commit (STRATA_METAL_LAZY_FOLD=0)") +
@@ -729,19 +1100,17 @@ bool window_seq_checkpoint_restore(int seq, const strata::core::ConversationChec
     return g_the_window->seq_checkpoint_restore(seq, c, err);
 }
 
-// step W2 (the batch window: Window::run_batch / commit_batch / copy_logits_batch)
-bool window_run_batch(void* /*w*/, const int* /*seqs*/, int /*S*/, const int32_t* /*tokens*/, const int64_t* /*pos*/,
-                      int32_t* /*out*/, std::string& err) {
-    err = kBatchWindowW2;
-    return false;
+bool window_run_batch(void* w, const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+    if (w == nullptr) { err = kWindowNotUp; return false; }
+    return ((Window*) w)->run_batch(seqs, S, tokens, pos, out, err);
 }
 
-bool window_commit_batch(void* /*w*/, const int* /*keep*/, std::string& err) {
-    err = kBatchWindowW2;
-    return false;
+bool window_commit_batch(void* w, const int* keep, std::string& err) {
+    if (w == nullptr) { err = kWindowNotUp; return false; }
+    return ((Window*) w)->commit_batch(keep, err);
 }
 
-bool window_copy_logits_batch(void* /*w*/, int /*row*/, float* /*host*/) { return false; }
+bool window_copy_logits_batch(void* w, int row, float* host) { return w != nullptr && ((Window*) w)->copy_logits_batch(row, host); }
 
 bool window_batch_pending(void* w) { return w != nullptr && ((Window*) w)->batch_pending(); }
 
