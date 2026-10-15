@@ -141,6 +141,39 @@ inline bool resident_fits(double phys, double working_set, double model_bytes, d
     return model_bytes + overhead <= resident_cap(m);
 }
 
+/// EN2 (Metal batch slots, window_batch.inc): how many of `want` slot sequences of `per` bytes fit beside what the
+/// engine holds now.  `wrapped`: the bytes of the mapped packs the window wraps (W_, Wm_; 0 when the model streams).
+/// Wrapped: the Metal buffers (pack included) + the slots + the n-gram reserve + 1 GB under resident_cap, AND the
+/// anonymous part (the process footprint, or the buffers less the pack when that is more) + the same under
+/// footprint_cap.  Streamed: footprint_base + the slots + the n-gram reserve + the least arena worth running (2 GB,
+/// where stream_arena warns of a low hit rate) + 1 GB under footprint_cap.
+struct SlotFit {
+    int n = 0;                                    // slot sequences that fit (0..want)
+    double per = 0, ple = 0, margin = 0, arena_min = 0;
+    double res_base = 0, res_cap = 0;             // wrapped only
+    double foot_base = 0, foot_cap = 0;
+};
+inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, double per, int want) {
+    SlotFit f;
+    f.per = per;
+    f.ple = arena_ple_reserve(m);
+    f.margin = 1.0 * kGB;
+    f.foot_cap = footprint_cap(m);
+    if (streamed) {
+        f.arena_min = 2.0 * kGB;
+        f.foot_base = footprint_base(m);
+    } else {
+        f.res_base = m.allocated;
+        f.res_cap = resident_cap(m);
+        f.foot_base = std::max(m.proc_footprint, m.allocated - wrapped);
+    }
+    for (int n = std::max(want, 0); n >= 0; --n) {
+        const double add = n * per + f.ple + f.margin;
+        if (f.foot_base + add + f.arena_min <= f.foot_cap && (streamed || f.res_base + add <= f.res_cap)) { f.n = n; break; }
+    }
+    return f;
+}
+
 /// Just before the arena is filled: the bytes it may still have when macOS can now give `available_now` (it shrinks,
 /// never grows; the explicit STRATA_METAL_ARENA_GB is kept as it is).
 inline double arena_shrink(const ArenaMem& m, double planned, double available_now) {

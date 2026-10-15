@@ -121,7 +121,7 @@ bool window_seq_checkpoint_restore(int seq, const strata::core::ConversationChec
 ///  - A solo window_commit fails until the next solo window; the members listed at the top refuse until
 ///    window_commit_batch.
 ///  - Logits rows are readable with window_copy_logits_batch.
-/// A failed precondition changes nothing.
+/// A failed precondition changes nothing.  out may be the tokens array: every input is read before out is written.
 bool window_run_batch(void* w, const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                       std::string& err);
 

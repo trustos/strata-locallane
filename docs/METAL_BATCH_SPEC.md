@@ -94,6 +94,10 @@ A single buffer offset cannot place both the plane rows (stride n) and the sum r
 Constants 25 and 26 are unused in every `.metal` file today; the used ones are 0-9, 20, 22, 23 and 24. An undefined constant is 0, which is what every existing pipeline gets:
 - Row 0 of a batch uses the existing solo pipelines (`"gdn_step#1"`, `"qsa_merge"`).
 - Rows s ≥ 1 use `"gdn_step#1#r<s>"` and `"qsa_merge#r<s>"`.
+- The row base has no bound in the kernels: row base + tokens must stay within the MAXT rows of a plane, or the
+  dispatch silently writes the next plane or the sums. So W2 builds them only as `Constants().i(2, 1).i(25, s)`
+  (key `"gdn_step#1#r<s>"`) and `Constants().i(26, s)` (key `"qsa_merge#r<s>"`, dispatched at grid.y = 1 with
+  `am.n_tok = MAXT`), with `assert(s >= 1 && s < MAXT)` where they are created.
 
 The unfused GDN path (`STRATA_METAL_FUSE=0`) also works unchanged: `gdn_step` writes raw rows `t+ROW0` of `yg_`, then the single `xprep` over MAXT rows (`:599-607`) prepares them.
 
@@ -134,9 +138,7 @@ The unfused GDN path (`STRATA_METAL_FUSE=0`) also works unchanged: `gdn_step` wr
   3. The `attn_output` gemv with ntok = S.
 - `moe_half(ds, l, S)`: the MoE half of `layer()` (`:760-885`), unchanged and row-independent. Streaming cuts are recorded by its existing `if (cuts_) cuts_->push_back(...)` at `:862`.
 
-**Score and top-k are always pushed per row.** For `n_kv <= 2051`, `qsa_topk2` writes the identity (`qsa2.metal:132-133`). The solo fused window instead skips both (`sel`, `:724`, `:977`) and reads `qids_` identity rows. Both give `qsa_attn` the same ids, so the result is bitwise the same. After every batch window `qdirty_ = true`, so the next solo `!sel` window rewrites the identity (`:979-983`).
-
-Optional micro-optimization: give score grid 0 when `pos+1 <= 2051`. topk2 cannot be skipped, because it writes the identity rows.
+**Score and top-k per window, as solo (W2 review; supersedes "always pushed per row").** The window selects when `!fuse_` or any row has `pos+1 > 2051`; then score and top-k run for every row, and a row with `n_kv <= 2051` gets the identity from `qsa_topk2` (`qsa2.metal:132-133`). Otherwise the window skips both, as the solo fused window does (`sel`, `:724`, `:977`), and its rows read `qids_` identity rows. Both give `qsa_attn` the same ids, so the result is bitwise the same. `qdirty_` follows `run()` (`:979-983`): a selecting window sets it; a window that skips restores the identity first if it is set. Skipping saves 2 x 12 x S dispatches and 24 barrier stages a window, so the barriers equal those of the solo one-token window at the same selection.
 
 **Window-level plan** (`build_batch(BCached& b, S)`):
 1. `nb_ = false; cur_inj_ = 0; rec_ = nullptr; cuts_ = stream_ ? &b.c.cuts : nullptr; brec_ = &b;`
@@ -149,7 +151,7 @@ Optional micro-optimization: give score grid 0 when `pos+1 <= 2051`. topk2 canno
 6. `gr_read("output_hc", true, XA_, true, S)`, the head gemv over S rows, `argmax_part` grid (120,S) and `argmax_final` grid S (`:1069-1084`).
 7. `brec_ = nullptr; cuts_ = nullptr;`
 
-**Batch dispatch cache.** `std::map<int, BCached> bcache_` is keyed by **S only**. It wraps the solo `Cached` (`:254-258`), so the existing `run_ds(Cached&)` (`:1096-1099`) runs it, plain or streamed with `at_cut`:
+**Batch dispatch cache.** `std::map<int, BCached> bcache_` is keyed by **S and the selection** (`S * 2 + sel`). It wraps the solo `Cached` (`:254-258`), so the existing `run_ds(Cached&)` (`:1096-1099`) runs it, plain or streamed with `at_cut`:
 
 ```cpp
 struct BCached { Cached c; std::vector<int> qrow; };   // c.qsa = (dispatch, kind) as solo; qrow[k] = the row of c.qsa[k]
@@ -338,7 +340,9 @@ After `:16` (`constant int GDN_NTOK [[function_constant(2)]];`) add:
 
 ```metal
 // GDN_ROW0 (function constant 25): the activation row this dispatch's token 0 writes - a batch window's row s runs
-// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window)
+// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window).
+// Valid only with GDN_ROW0 + GDN_NTOK <= MAXT (the rows of a plane): nothing checks it here, so a batch row base is
+// built only as GDN_NTOK = 1 with 1 <= s < MAXT ("gdn_step#1#r<s>"); past that it silently writes the next plane
 constant int GDN_ROW0 [[function_constant(25)]];
 constant int gdn_row0 = is_function_constant_defined(GDN_ROW0) ? GDN_ROW0 : 0;
 ```
@@ -356,7 +360,8 @@ After `:37` add:
 
 ```metal
 // QSA_ROW0 (function constant 26): the prepared-activation row qsa_merge's token 0 writes (a batch window's row s);
-// undefined = 0
+// undefined = 0.  Valid only with QSA_ROW0 + grid.y <= a.n_tok (the plane stride in rows): nothing checks it here, so
+// a batch row base is dispatched only at grid.y = 1 with a.n_tok = MAXT and 1 <= s < MAXT ("qsa_merge#r<s>")
 constant int QSA_ROW0 [[function_constant(26)]];
 constant uint qsa_row0 = is_function_constant_defined(QSA_ROW0) ? uint(QSA_ROW0) : 0u;
 ```
@@ -927,10 +932,11 @@ It needs no client and takes under 10 minutes. P = slots/2 prompts of determinis
 3. **Batch S = P**, rows in order, 48 steps. The token and row hash of every row at every step must equal the reference.
 4. **Interleave and lazy fold.** Copy twin P+1 into sequence 0. Run a T = 2 solo window (x0, ref token 0), then `commit(2)`, which leaves `pend_fold_` pending. Run one batch window on the other twins, then sequence 0 `run(1, ref token 1)`. Hashes must equal the reference. This also checks that T = 2 rows match T = 1.
 5. **Order and sequence 0.** Batch over the twins in reverse order with sequence 0 as a row. Everything equals the reference.
-6. **S = 1** on slot 1 for 8 more steps equals reference steps 48-55.
+6. **S = 1** on slot 1 for 8 more steps equals reference steps 48-55 (with 4 prompts; the check is relative to the step slot 1 starts from).
 7. **Checkpoint.** `seq_checkpoint_save(q)`, one step, `seq_checkpoint_restore(q)`, and the step again gives the same hash.
 8. **Pending guard.** After a `run_batch`, `run`, `prompt`, `checkpoint_save` and `seq_copy` each fail with the pending error, and `reset` logs and leaves state unchanged (hash check). `commit_batch` then clears it.
-9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1.
+8c. **S = 3, 5, 6, 7** (W2 review): 3 windows each over a rotation of every sequence with a reference, equal to the reference; an S larger than that count is logged and not run.
+9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1. Measured, not gated: other load moves them by 10-35%.
 
 ### 5.3 Real-weight end-to-end (new `metal/tools/batch_e2e.py`)
 
