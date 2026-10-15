@@ -8362,6 +8362,15 @@ int main(int argc, char** argv) {
                 err.clear();
             }
             estimate += stage_estimate;
+#if defined(STRATA_GPU_METAL)
+            // macOS: the parked conversations' 16 MiB segments that make_room and the admission loop below free stay
+            // in this process for reuse (measured: freeing 1 GiB of them left the free-memory reading where it was,
+            // 2 GiB gave back half), so the reading does not rise with an eviction.  The incoming snapshot is made of
+            // the same segments and reuses them first: only the rest is new memory asked of macOS.  The reading and
+            // the parked bytes before any eviction, so the admission can tell what was freed but not seen.
+            const auto cc_mem0 = strata::core::sample_host_memory();
+            const size_t cc_parked0 = conversations.bytes();
+#endif
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
             // way, and put()'s accounting still bounds the budget. The with-reuse
@@ -8390,11 +8399,29 @@ int main(int argc, char** argv) {
                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
+#if defined(STRATA_GPU_METAL)
+                // kept: the bytes the evictions freed that the reading does not show (freed, less what the reading
+                // rose by since before them).  They are still this process's and the snapshot reuses them, so only
+                // the rest of `additional` is asked of macOS.  Bounded by what was freed; a fall in the reading
+                // (another program) stays in the reading itself.
+                size_t kept = 0;
+                auto admit = [&] {
+                    mem = strata::core::sample_host_memory();
+                    const size_t parked = conversations.bytes();
+                    const uint64_t freed = cc_parked0 > parked ? cc_parked0 - parked : 0;
+                    const uint64_t rose = mem && cc_mem0 && mem->available > cc_mem0->available ? mem->available - cc_mem0->available : 0;
+                    kept = mem && cc_mem0 && freed > rose ? (size_t) (freed - rose) : 0;
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional > kept ? additional - kept : 0,
+                        floor);
+                };
+#else
                 auto admit = [&] {
                     mem = strata::core::sample_host_memory();
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
+#endif
                 while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
                        conversations.evict_oldest())
                     ++evicted;
@@ -8408,6 +8435,12 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
+#if defined(STRATA_GPU_METAL)
+                if (kept && !strata::core::conversation_memory_admit(mem->available, additional, floor))   // the credit decided it
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu MiB freed by evictions is still held by this "
+                                         "process for reuse; the snapshot reuses it, so %zu of its %zu MiB are asked of macOS\n",
+                                 kept >> 20, (additional > kept ? additional - kept : 0) >> 20, additional >> 20);
+#endif
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
                 if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft0, err,
