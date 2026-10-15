@@ -157,8 +157,13 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         const int q = strata::metal_engine::window_seq_of(&s);
         std::string e;
         if (q > 0) {
-            if (!strata::metal_engine::window_seq_reset(q, e))
+            // a refusal (only a batch window still uncommitted: q > 0 means the window is up and q valid) is fatal:
+            // session_zero cannot report it, and going on would read the next sequence over the old one's state
+            if (!strata::metal_engine::window_seq_reset(q, e)) {
                 std::fprintf(stderr, "strata metal: slot sequence %d reset refused: %s\n", q, e.c_str());
+                std::fflush(stderr);
+                std::abort();
+            }
         } else {
             strata::metal_engine::window_reset();
         }

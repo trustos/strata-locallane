@@ -2239,8 +2239,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(STRATA_GPU_METAL)
     (void) pool;
     (void) user;
-    last_batch_ = false;   // EN2: copy_logits reads this window's rows (window_copy_logits), not a batch window's
-    return strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
+    // EN2: copy_logits reads this window's rows (window_copy_logits), not a batch window's - but only once it ran: a
+    // refused window (e.g. a batch window still uncommitted) changed nothing, and commit_slots must still reach it
+    const bool ok = strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
+    if (ok) last_batch_ = false;
+    return ok;
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
@@ -2738,8 +2741,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 #if defined(STRATA_GPU_METAL)
     {
         // EN2: the slots' running state lives in the Metal window (slot b is its sequence b + 1); it allocates as many
-        // as its memory rule allows, 0 or 2..min(slots.size(), 8)
-        const int got = strata::metal_engine::window_init_slots(metal_, slots, err);
+        // as its memory rule allows, 0 or 2..min(slots.size(), 8) (kBatchMaxRows: run_slot_rows' row arrays hold 8)
+        const int got = std::min(strata::metal_engine::window_init_slots(metal_, slots, err),
+                                 strata::metal_engine::kBatchMaxRows);
         if (got < 0) return false;
         if (got < 2) {   // fewer than two fit: the window allocated nothing (and holds no owner); the driver turns --batch off
             slots_.clear();
@@ -2748,7 +2752,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return true;
         }
         slots_.assign(slots.begin(), slots.begin() + std::min<size_t>((size_t) got, slots.size()));
-        slot_sp_.assign(slots_.size(), sampling_);   // set_slot_sampling indexes it; the Metal batch windows decode greedily
+        slot_sp_.assign(slots_.size(), sampling_);   // set_slot_sampling indexes it; Metal windows (solo and batch) are greedy
         std::fprintf(stderr, "strata verify: Metal batch windows of up to %d sequences\n", (int) slots_.size());
         return true;
     }
@@ -3047,24 +3051,17 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // advances each row's sequence itself and picks greedily (no CPU pool: every expert is mapped on Metal)
     (void) pool;
     (void) user;
-    if (S < 1 || S > max_t_ || S > (int) slots_.size()) { err = "verify: batch window size out of range"; return false; }
-    int seqs[8];
+    if (S < 1 || S > max_t_ || S > strata::metal_engine::kBatchMaxRows || S > (int) slots_.size()) {
+        err = "verify: batch window size out of range";
+        return false;
+    }
+    int seqs[strata::metal_engine::kBatchMaxRows];
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= (int) slots_.size()) { err = "verify: a batch row's slot is out of range"; return false; }
         seqs[t] = rows[t] + 1;
     }
-    {
-        static bool noted = false;   // the batch windows pick greedily in phase 1; say so once if a slot asked otherwise
-        for (int t = 0; t < S && !noted; ++t) {
-            const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) rows[t]];
-            if (!sp.greedy && sp.temperature > 0.0f) {
-                noted = true;
-                std::fprintf(stderr, "strata verify: the Metal batch windows pick greedily (a slot's sampling is not "
-                                     "applied in phase 1)\n");
-            }
-        }
-    }
-    last_batch_ = false;
+    // a refused batch window changed nothing (window_batch.h): the last window's rows and last_batch_ stay valid, so an
+    // uncommitted batch window can still be committed through commit_slots
     if (!strata::metal_engine::window_run_batch(metal_, seqs, S, tokens, pos, out, err)) return false;
     last_batch_ = true;
     last_t_ = S;
@@ -3187,8 +3184,8 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     {
         // EN2: the window commits its batch window by row (phase 1: one kept token per row - commit_slots counts 1 per
         // slot); it advances each row's PLE history and owner ple_prev itself (ple_stage() is false on Metal: le_ = -1)
-        int krow[8];
-        for (int t = 0; t < last_t_ && t < 8; ++t) krow[t] = keep[last_rows_[t]];
+        int krow[strata::metal_engine::kBatchMaxRows];
+        for (int t = 0; t < last_t_ && t < strata::metal_engine::kBatchMaxRows; ++t) krow[t] = keep[last_rows_[t]];
         const Clock::time_point t0 = Clock::now();
         if (!strata::metal_engine::window_commit_batch(metal_, krow, err)) return false;
         ms_commit += ms_since(t0);
@@ -3398,9 +3395,11 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 
 bool Verifier::copy_logits(int t, float* host) const {
 #if defined(STRATA_GPU_METAL)
-    // EN2: after a batch window, row t of its logits (the window keeps them until its next window of any kind)
-    return last_batch_ ? strata::metal_engine::window_copy_logits_batch(metal_, t, host)
-                       : strata::metal_engine::window_copy_logits(metal_, t, host);
+    // EN2: after a batch window, row t of its logits.  The window keeps them only until its next window of any kind,
+    // and prompt reads and MTP rounds run windows the Verifier does not see (last_batch_ stays true): when the batch
+    // rows are gone, the solo window's rows (a batch window leaves those empty, so nothing stale comes back)
+    if (last_batch_ && strata::metal_engine::window_copy_logits_batch(metal_, t, host)) return true;
+    return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
