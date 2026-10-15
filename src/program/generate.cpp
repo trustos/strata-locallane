@@ -107,6 +107,8 @@
 #include <cuda_runtime.h>
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
+// the host memory the conversation cache may hold, which the Metal memory plan leaves room for (window.cpp)
+namespace strata::metal_engine { void set_host_reserve(uint64_t bytes); }
 #include "../../metal/src/engine/window_batch.h"   // EN2: the batch slots' sequences in the decode window
 #endif
 
@@ -2767,6 +2769,10 @@ int main(int argc, char** argv) {
     const char* isa_floor = strata::kernels::cpu::isa_floor_build();
 #if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
+    // the conversation cache's budget is counted in the engine's memory plan (the arena, the batch slots, a resident
+    // pack) before any of it is made, as if the process held it already; with the cache off nothing changes
+    if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0 && o.conversation_cache_mib > 0)
+        strata::metal_engine::set_host_reserve((uint64_t) o.conversation_cache_mib << 20);
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     if (false) {
 #else

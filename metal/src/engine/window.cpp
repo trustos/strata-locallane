@@ -51,6 +51,10 @@ namespace strata::metal_engine {
 
 namespace {
 
+// set_host_reserve: host memory the driver will hold later (the conversation cache's budget), which the memory plan
+// leaves room for (arena_budget.h: ArenaMem::host_reserve).  0: none.
+double g_host_reserve = 0;
+
 constexpr int N = 2560, HC = 4, LR = 320, NFF = 640, TOPK = 10, NEXP = 512, MAXT = 8, NVOCAB_MAX = 248320;
 constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
@@ -541,7 +545,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
-    stream_ = ExpertStream::wanted(f_, *cx_);
+    stream_ = ExpertStream::wanted(f_, *cx_, g_host_reserve);
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1282,6 +1286,7 @@ ArenaMem Window::mem_reading(double* rss) {
         if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
     }
     am.available = mem_avail(am.phys);
+    am.host_reserve = g_host_reserve;
     if (ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
         am.ple_mapped = (double) ss_->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
     if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
@@ -1324,10 +1329,12 @@ bool Window::stream_arena(std::string& err) {
     {   // the planned total: arena + the Metal buffers (or the process's own count when it is more) + the n-gram table's
         // reserve, against the cap (arena_budget.h: footprint_cap)
         const FootprintPlan fp = footprint_plan(am, budget);
+        char cc[96] = "";   // the conversation cache's budget, when it is on (the process does not hold it yet)
+        if (fp.reserve > 0) std::snprintf(cc, sizeof cc, " + %.1f for the conversation cache (--conversation-cache-mib)", fp.reserve / gb);
         std::fprintf(stderr, "strata metal stream: planned resident footprint %.1f GB = arena %.1f + %.1f held before it + %.1f "
-                             "reserved for the n-gram table; cap %.1f GB = the lesser of the GPU working set %.1f GB and the RAM "
+                             "reserved for the n-gram table%s; cap %.1f GB = the lesser of the GPU working set %.1f GB and the RAM "
                              "%.1f GB less %.1f GB left to macOS and its file cache%s\n",
-                     fp.total / gb, fp.arena / gb, fp.base / gb, fp.ple / gb, fp.cap / gb, cx_->recommended_working_set() / gb,
+                     fp.total / gb, fp.arena / gb, fp.base / gb, fp.ple / gb, cc, fp.cap / gb, cx_->recommended_working_set() / gb,
                      phys / gb, (am.phys - fp.cap) / gb,
                      am.arena_gb >= 0 && fp.over() ? " - STRATA_METAL_ARENA_GB is above the cap: kept as set (your choice), but "
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
@@ -1352,9 +1359,11 @@ bool Window::stream_arena(std::string& err) {
     {   // what the process really holds now, against the plan and the cap (a number that disagrees is a bug in the count)
         const ProcMem pm1 = proc_mem();
         const double cap = footprint_cap(am);
+        char cc[96] = "";
+        if (am.host_reserve > 0) std::snprintf(cc, sizeof cc, " (%.1f GB of it for the conversation cache, not held yet)", am.host_reserve / gb);
         std::fprintf(stderr, "strata metal stream: resident footprint after the fill: the process holds %.1f GB (%.1f GB resident), "
-                             "planned %.1f GB, cap %.1f GB%s\n", pm1.footprint / gb, pm1.rss / gb,
-                     footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cap / gb,
+                             "planned %.1f GB%s, cap %.1f GB%s\n", pm1.footprint / gb, pm1.rss / gb,
+                     footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cc, cap / gb,
                      pm1.footprint > cap ? " - OVER THE CAP" : "");
     }
     g_stream_window = this;
@@ -2628,6 +2637,7 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
+void set_host_reserve(uint64_t bytes) { g_host_reserve = (double) bytes; }
 
 // One decode window per process: the prompt path (Prefill::init) may bring it up before the Verifier does.
 namespace {

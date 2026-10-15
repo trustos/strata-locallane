@@ -112,18 +112,20 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     const double slots_b = want * (double) per;
     std::string terms;
     char buf[512];
+    char cc[64] = "";   // the conversation cache's budget (--conversation-cache-mib), when it is on
+    if (f.reserve > 0) std::snprintf(cc, sizeof cc, " + conversation cache %.1f", f.reserve / gb);
     if (!stream_) {
-        const double rs = f.res_base + slots_b + f.ple + f.margin;
-        std::snprintf(buf, sizeof buf, "resident %.1f + %d x %.3f + n-gram %.1f + margin %.1f = %.1f %s cap %.1f GB; ",
-                      f.res_base / gb, want, per / gb, f.ple / gb, f.margin / gb, rs / gb, rs <= f.res_cap ? "<=" : ">", f.res_cap / gb);
+        const double rs = f.res_base + slots_b + f.ple + f.margin + f.reserve;
+        std::snprintf(buf, sizeof buf, "resident %.1f + %d x %.3f + n-gram %.1f + margin %.1f%s = %.1f %s cap %.1f GB; ",
+                      f.res_base / gb, want, per / gb, f.ple / gb, f.margin / gb, cc, rs / gb, rs <= f.res_cap ? "<=" : ">", f.res_cap / gb);
         terms += buf;
     }
     {
-        const double as = f.foot_base + slots_b + f.ple + f.arena_min + f.margin;
+        const double as = f.foot_base + slots_b + f.ple + f.arena_min + f.margin + f.reserve;
         char arena[48] = "";
         if (stream_) std::snprintf(arena, sizeof arena, " + arena %.1f", f.arena_min / gb);
-        std::snprintf(buf, sizeof buf, "anonymous %.1f + %d x %.3f + n-gram %.1f%s + margin %.1f = %.1f %s cap %.1f GB",
-                      f.foot_base / gb, want, per / gb, f.ple / gb, arena, f.margin / gb, as / gb, as <= f.foot_cap ? "<=" : ">",
+        std::snprintf(buf, sizeof buf, "anonymous %.1f + %d x %.3f + n-gram %.1f%s + margin %.1f%s = %.1f %s cap %.1f GB",
+                      f.foot_base / gb, want, per / gb, f.ple / gb, arena, f.margin / gb, cc, as / gb, as <= f.foot_cap ? "<=" : ">",
                       f.foot_cap / gb);
         terms += buf;
     }

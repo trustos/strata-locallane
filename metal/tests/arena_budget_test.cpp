@@ -216,6 +216,63 @@ int main() {
         k.keep_gb = 89.3;
         check(slots_fit(k, false, wq2, per65, 8).n == 1, "(d) KEEP_FREE_GB=89.3: 1 fits (fewer than 2: init_slots allocates none)", 1 * per65);
     }
+
+    // ---- the conversation cache's budget (host_reserve, --conversation-cache-mib): every rule counts it as held
+    const double cc16 = 16384.0 * 1048576.0;   // 16 GiB = 17.18 GB, LocalLane's --conversation-cache-mib 16384
+    {   // 0 (the default: the cache off) gives the plan of before, bit for bit: the old arithmetic, written out
+        const ArenaMem& z = held;
+        const double gpu = z.working_set - footprint_base(z) - 1.0 * kGB;
+        const double ram = z.available - arena_keep(z) - arena_ple_reserve(z);
+        const double foot = footprint_cap(z) - footprint_base(z) - arena_ple_reserve(z);
+        const double before = std::max(1.0 * kGB, std::min(std::min(gpu, ram), foot));
+        bool same = z.host_reserve == 0 && arena_budget(z) == before &&
+                    footprint_plan(z, 50 * kGB).total == 50 * kGB + footprint_base(z) + arena_ple_reserve(z);
+        for (double a = 10 * kGB; a < 60 * kGB; a += 0.37 * kGB)
+            same = same && arena_grow(z, a, 1.5 * kGB) == (a - 1.5 * kGB >= arena_keep(z) + arena_ple_reserve(z));
+        for (double per = 0.1 * kGB; per < 4 * kGB; per += 0.013 * kGB) {
+            int n_old = 0;
+            for (int n = 8; n >= 0; --n)
+                if (footprint_base(s32) + (n * per + arena_ple_reserve(s32) + 1.0 * kGB) + 2.0 * kGB <= footprint_cap(s32)) { n_old = n; break; }
+            same = same && slots_fit(s32, true, 0, per, 8).n == n_old;
+        }
+        check(same, "(e) no conversation cache: the plan of before, bit for bit (arena, plan, fill, slots)", arena_budget(z));
+    }
+    {   // streamed (UD-Q6 on the M5 Max, the process holding 15.1 GB): the arena gives up the cache's 17.2 GB, and the
+        // planned total, the cache included, still ends at the cap
+        ArenaMem c = held;
+        c.host_reserve = cc16;
+        check(std::fabs(arena_budget(c) - (arena_budget(held) - cc16)) < 1e6, "(e) streamed: the arena gives up the cache's 17.2 GB", arena_budget(c));
+        const FootprintPlan p = footprint_plan(c, arena_budget(c));
+        check(!p.over() && std::fabs(p.total - p.cap) < 1e6 && p.reserve == cc16,
+              "(e) streamed: arena + held + n-gram + cache ends at the cap (82.4 GB), not 17.2 GB over it", p.total);
+        // memory taken by another program while it fills: the fill keeps the cache's room free too
+        check(!arena_grow(c, 20.61 * kGB + 0.5 * kGB + cc16 + 1.4 * kGB, 1.5 * kGB) &&
+                  arena_grow(c, 20.61 * kGB + 0.5 * kGB + cc16 + 1.6 * kGB, 1.5 * kGB),
+              "(e) the stepped fill stops where the next step would eat into the cache's room", cc16);
+        check(arena_shrink(c, arena_budget(held), 125 * kGB) <= arena_budget(c) + 1e6,
+              "(e) a plan made without the cache shrinks to the plan with it", arena_shrink(c, arena_budget(held), 125 * kGB));
+    }
+    {   // wrapped, the user's shape (Q2_0, 45 GB of buffers, 12 GB held): all 8 slots still fit beside the cache;
+        // resident 45 + 8 x 1.055 + 1.5 + 17.2 = 72.1 <= 96.2, anonymous 12 + 8.4 + 1.5 + 17.2 = 39.1 <= 82.5
+        ArenaMem c = us;
+        c.host_reserve = cc16;
+        const SlotFit f = slots_fit(c, false, wq2, per65, 8);
+        check(f.n == 8 && f.reserve == cc16, "(e) wrapped, the user's shape: all 8 slots fit beside the cache", f.n * f.per);
+        // a cache that leaves room for fewer: resident 45 + n x 1.055 + 1.5 + cache <= 96.2 binds (n = 3 with 46 GB)
+        c.host_reserve = 46.0 * kGB;
+        const SlotFit g = slots_fit(c, false, wq2, per65, 8);
+        check(g.n == 3, "(e) wrapped, a 46 GB cache: 3 slots (45 + 3 x 1.055 + 1.5 + 46 = 95.7 <= 96.2 < 96.7)", g.n * g.per);
+    }
+    {   // streamed slots (the 32 GiB case): the cache comes out of the slots' room
+        ArenaMem c = s32;
+        c.host_reserve = 2.0 * kGB;
+        check(slots_fit(c, true, 0, per32, 8).n == 2, "(e) streamed 32 GiB with a 2 GB cache: n = floor((26.8 - 20 - 0.5 - 2 - 1 - 2) / 0.59) = 2",
+              slots_fit(c, true, 0, per32, 8).n * per32);
+    }
+    // the resident-or-stream choice (stream.cpp: wanted): UD-Q4_K_XL stays resident alone, streams beside a 16 GiB cache;
+    // Q2_0 (the user's pack) stays resident with it
+    check(!resident_fits(137.4 * kGB, 115.4 * kGB, 82.5 * kGB, G12 + cc16), "(e) M5 Max: UD-Q4_K_XL + a 16 GiB cache streams (112.6 > 96.2)", 82.5 * kGB + G12 + cc16);
+    check(resident_fits(137.4 * kGB, 115.4 * kGB, 37.6 * kGB, G12 + cc16), "(e) M5 Max: Q2_0 + a 16 GiB cache stays resident (67.7 <= 96.2)", 37.6 * kGB + G12 + cc16);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
