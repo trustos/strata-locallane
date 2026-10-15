@@ -1132,3 +1132,16 @@ Seven findings, each checked against the code; six fixed in code or tests, one o
 5. **[minor] `session_zero` half-resets while a batch window is pending — VALID.** `window_reset` returns `bool`; `session_zero` aborts on the refusal (3.9, self-test M).
 6. **[minor] The streamed busy handling applies to CUDA engines too — VALID.** The 3.12 header is corrected, and `test_parallel` drives a CUDA-style engine that refuses a streamed request mid-stream.
 7. **[minor] The spec is wrong in places — VALID.** (a) `Verifier::run` clears `last_batch_` only on success (3.7 item 2); (b) `copy_logits` tries the batch rows first, then the solo rows (3.7 item 6, 1.3); (c) `session_zero`'s `q > 0` branch is dead on Metal (3.9); (d) `STRATA_METAL_SOLO_AGAIN` defaults to 1, as E1 measured (3.8 G7); (e) `STRATA_METAL_BATCH_SPLIT` / `run_graph_split`, `STRATA_METAL_KPROF_BATCH` and `STRATA_METAL_TRACE_ROWS` are described (3.5, 3.14).
+
+### The seven findings checked again in the code (2026-10-15, `mb-e1fix` at `7bfc43d`)
+
+Each finding above, in order, read in the code rather than the spec. All seven were already handled by `af80c95` to `7bfc43d`, so this round changed no code:
+1. Tail repair: `batch_layer` and `layer()` write the raw indexer keys at the same `qi * MAXT * 128` slice of `ikr_` (12 slices are allocated). A batch window still leaves `last_T_ = 0`. With `STRATA_METAL_TAIL_REPAIR=0` the solo path takes no snapshot and does no repair.
+2. `slots_fit` has the RAM term (`91b8fa7`). `arena_budget_test`, built with clang++ and run on the CPU, passes every case, (e) included.
+3. Every memory outcome in `init_slots` returns a count (`dcb6662`), and -1 is left only for programming errors. Left as is: `mtl::Context::alloc` exits the process (exit 4) when Metal refuses a buffer, so neither the slot loop's null check nor the `pc_setup` refusal can happen today.
+4. In `run_batch`, the PLE gather is the last step that can refuse, and it runs before `flush_fold` and the `R_` writes. `fold` reads the GDN inputs and state, not `emb_`, so this order is safe. `mtp_draft` and `mtp_prefill` refuse while `R_` holds batch rows. The driver never meets that refusal, for two reasons. First, both solo loops start with a T=1 window and draft only right after a window and its commit. Second, batch windows run only between prompt pieces, and those pieces name their own drafter rows (`mtp_src_`).
+5. `session_zero` aborts when `window_reset` refuses (`6526d41`). Without slots, `window_reset` resets and returns true, as before.
+6. The streamed busy handling stays on for every engine. At `17461ae`, a `GpuBusy` raised after the 200 fell through to `_json(503)`, which wrote a second HTTP response into the SSE stream on CUDA too. No answer changes. `serve/test_parallel.py` (fake engine, CPU): 43 tests pass.
+7. The spec's (a)-(e) match the code.
+
+`strata` builds (Release, nice 19, `-j 4`). The unifdef check against `17461ae` prints nothing for every changed file under `src/`. The files under `metal/` are not part of the CUDA/HIP build. Still to run on the real weights: the engine self-test (5.2: `7ae1c05` and `6526d41` changed its steps 8, 9 and M), and the `batch_e2e.py` stages parity, paths, soloagain, drafts, agent, solospeed and throughput.
