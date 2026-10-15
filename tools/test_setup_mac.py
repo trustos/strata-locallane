@@ -117,6 +117,47 @@ class Config(unittest.TestCase):
         self.assertTrue(cfg["exe"] and isinstance(cfg["args"], list))
 
 
+class Parallel(unittest.TestCase):
+    """EN2: --parallel N (alias --batch N) writes "parallel": N to the config, which serve/server.py's parallel_args
+    turns into the engine's --batch N; the default writes nothing (the batch slots stay opt-in)."""
+
+    def test_the_config_key(self):
+        self.assertEqual(M.apply_parallel({"exe": "x"}, 4), {"exe": "x", "parallel": 4})
+        self.assertEqual(M.apply_parallel({"exe": "x"}, None), {"exe": "x"})
+        self.assertEqual(M.apply_parallel({"exe": "x", "parallel": 4}, None), {"exe": "x", "parallel": 4})
+        self.assertEqual(M.apply_parallel({"exe": "x", "parallel": 4}, 1), {"exe": "x"})
+        self.assertEqual(M.apply_parallel({"exe": "x"}, 0), {"exe": "x"})
+
+    def test_the_server_passes_it_to_the_engine_as_batch(self):
+        sys.path.insert(0, str(ROOT / "serve"))
+        from serve import server
+        self.assertEqual(server.parallel_args(M.apply_parallel({}, 4), ["--pack", "p"]), ["--batch", "4"])
+        self.assertEqual(server.parallel_args(M.apply_parallel({}, None), ["--pack", "p"]), [])
+
+    def test_an_installed_setup_takes_it_on_the_quick_start(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-q2_0.json"
+            cfg.write_text(json.dumps({"exe": "x", "args": [], "port": 8080}), encoding="utf-8")
+            started = []
+            with mock.patch.object(M, "mac_configs", return_value=[cfg]), \
+                    mock.patch.object(M.S, "data_folder", return_value=(Path(d), [])), \
+                    mock.patch.object(M, "start", side_effect=lambda p, port, b=True: started.append(p) or 0), \
+                    mock.patch.object(M.S, "say"), mock.patch.object(M.S, "ok"):
+                self.assertEqual(M.main(["--no-browser"]), 0)
+                self.assertNotIn("parallel", json.loads(cfg.read_text()))       # the default writes nothing
+                self.assertEqual(M.main(["--parallel", "4"]), 0)
+                self.assertEqual(json.loads(cfg.read_text())["parallel"], 4)
+                self.assertEqual(M.main([]), 0)
+                self.assertEqual(json.loads(cfg.read_text())["parallel"], 4)    # kept when not given
+                self.assertEqual(M.main(["--batch", "3"]), 0)
+                self.assertEqual(json.loads(cfg.read_text())["parallel"], 3)
+                self.assertEqual(M.main(["--parallel", "1"]), 0)
+                self.assertNotIn("parallel", json.loads(cfg.read_text()))
+            self.assertEqual(started, [cfg] * 5)
+
+
 class Vision(unittest.TestCase):
     def test_the_projector_is_pinned_and_the_encoder_builds_with_metal(self):
         self.assertIn("mmproj-Qwen3.8-Flash-Next-BF16.gguf", M.VISION_SHA256)

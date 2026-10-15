@@ -942,6 +942,8 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.solo_waiting = 0                       # EN2: requests with pictures waiting for the slots to drain
+                                                        # (an engine whose slots take text only: INFO batch_vision=0)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -1458,13 +1460,23 @@ class StrataEngine:
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
+    # EN2: how long a request with pictures waits for text-only slots to drain before it is told to retry (503)
+    VISION_SOLO_WAIT_S = float(os.environ.get("STRATA_VISION_SOLO_WAIT_S") or 300)
+
+    def _vision_batched(self) -> bool:
+        """EN2: the engine's batch slots take requests with pictures (BGENI).  The Metal engine says batch_vision=0 on
+        an INFO line of its own (the INFO parser makes digits ints); engines that do not say it take them."""
+        return (self.info or {}).get("batch_vision") != 0
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
-        slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
+        slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot, and so does an engine that says solo_again=0
+        (EN2: the Metal engine's STRATA_METAL_SOLO_AGAIN=0).  Never while a request with pictures waits for the
+        slots to drain (it would then wait for the control lines too)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0" or
+                (self.info or {}).get("solo_again") == 0 or getattr(self, "solo_waiting", 0) > 0):
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
@@ -1503,6 +1515,11 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        # EN2: an engine whose slots take text only (INFO batch_vision=0, the Metal engine): a request with pictures
+        # runs alone on the solo path once no slot is busy, is never STOPped into a slot, and never sends BGENI.
+        # vwait: it is counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to the solo path)
+        vsolo = bool(embeddings) and not self._vision_batched()
+        vwait = False
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -1510,9 +1527,41 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                if vsolo:
+                    with self.slot_cv:
+                        busy = any(self.slot_busy)
+                        if busy and not vwait:
+                            vwait = True
+                            self.solo_waiting += 1
+                    if busy:
+                        # the slots take text only here: wait for them to drain WITHOUT the control lines (a read parked
+                        # by BYIELD holds a slot and needs them to go on; holding them here would deadlock)
+                        btrace("pictures: waiting for the slots to drain")
+                        self.ctl.release()
+                        holding = False
+                        since = beat = time.monotonic()
+                        while True:
+                            with self.slot_cv:
+                                if not any(self.slot_busy):
+                                    break
+                                self.slot_cv.wait(timeout=1.0)
+                            if cancel.is_set():
+                                return
+                            if time.monotonic() - since >= self.VISION_SOLO_WAIT_S:
+                                raise GpuBusy("the engine's batch slots take text only and are still busy; a request "
+                                              "with pictures runs alone - try again in a moment", retry_after=5)
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                        continue                                # take the control lines again and look again
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                if alone and left > 1:
+                    alone = not any(self.slot_busy) and (vsolo or (self.waiting == 0 and self.solo_waiting == 0))
+                if alone and (left > 1 or vsolo):
+                    if vwait:                               # it goes now: the slots may be claimed again
+                        with self.slot_cv:
+                            vwait = False
+                            self.solo_waiting = max(0, self.solo_waiting - 1)
+                            self.slot_cv.notify_all()
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
@@ -1534,7 +1583,9 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    # (a request with pictures beside text-only slots is never STOPped: it would come back as BGENI)
+                    for x in self._control(cancel, pending.append, stop_when=None if vsolo else others,
+                                           on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1558,6 +1609,8 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
+                        if vsolo:                           # never promoted to a slot (text-only slots)
+                            return
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
@@ -1567,6 +1620,8 @@ class StrataEngine:
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                elif vsolo:
+                    continue                                # a slot is busy again: wait for it (never BGENI)
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -1775,6 +1830,10 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+            if vwait:                                   # EN2: it no longer waits for the slots to drain
+                with self.slot_cv:
+                    self.solo_waiting = max(0, self.solo_waiting - 1)
+                    self.slot_cv.notify_all()
             if reserved is not None:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
@@ -1807,7 +1866,10 @@ class StrataEngine:
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
-        conversations other slots hold stay for their next turns.  None: every slot is busy."""
+        conversations other slots hold stay for their next turns.  None: every slot is busy - or a request with
+        pictures waits for the slots to drain (EN2: text-only slots), so no new one is claimed meanwhile."""
+        if getattr(self, "solo_waiting", 0) > 0:
+            return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
