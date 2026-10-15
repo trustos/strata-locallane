@@ -932,10 +932,11 @@ It needs no client and takes under 10 minutes. P = slots/2 prompts of determinis
 3. **Batch S = P**, rows in order, 48 steps. The token and row hash of every row at every step must equal the reference.
 4. **Interleave and lazy fold.** Copy twin P+1 into sequence 0. Run a T = 2 solo window (x0, ref token 0), then `commit(2)`, which leaves `pend_fold_` pending. Run one batch window on the other twins, then sequence 0 `run(1, ref token 1)`. Hashes must equal the reference. This also checks that T = 2 rows match T = 1.
 5. **Order and sequence 0.** Batch over the twins in reverse order with sequence 0 as a row. Everything equals the reference.
-6. **S = 1** on slot 1 for 8 more steps equals reference steps 48-55.
+6. **S = 1** on slot 1 for 8 more steps equals reference steps 48-55 (with 4 prompts; the check is relative to the step slot 1 starts from).
 7. **Checkpoint.** `seq_checkpoint_save(q)`, one step, `seq_checkpoint_restore(q)`, and the step again gives the same hash.
 8. **Pending guard.** After a `run_batch`, `run`, `prompt`, `checkpoint_save` and `seq_copy` each fail with the pending error, and `reset` logs and leaves state unchanged (hash check). `commit_batch` then clears it.
-9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1.
+8c. **S = 3, 5, 6, 7** (W2 review): 3 windows each over a rotation of every sequence with a reference, equal to the reference; an S larger than that count is logged and not run.
+9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1. Measured, not gated: other load moves them by 10-35%.
 
 ### 5.3 Real-weight end-to-end (new `metal/tools/batch_e2e.py`)
 

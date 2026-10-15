@@ -1082,7 +1082,7 @@ int Window::selftest() {
     // and its logits row (FNV-1a over the n_vocab floats) must equal the solo T=1 reference's at the same step.
     const double t_w2 = now_ms();
     const int Pn = n / 2;    // prompts: slot i + 1 holds prompt i, slot Pn + i + 1 its twin
-    const int NREF = 64;     // reference steps per prompt (5.2's 56, and 8 more for the S = n step)
+    const int NREF = 80;     // reference steps per prompt (5.2's 56, then the S = n and S = 3, 5, 6, 7 steps)
     const size_t vb = (size_t) n_vocab_ * 4;
     std::vector<std::vector<int32_t>> pr((size_t) Pn);
     std::vector<int64_t> plen((size_t) Pn);
@@ -1221,7 +1221,9 @@ int Window::selftest() {
         if (!g) return 3;
         std::vector<int> others;
         for (int i = 1; i < Pn; ++i) others.push_back(Pn + i + 1);
-        if (others.empty()) others.push_back(1);
+        // one prompt (2 or 3 slots): prompt 0's pristine twin, untouched since its copy into sequence 0 above (no
+        // later step tracks it at a fixed step)
+        if (others.empty()) others.push_back(Pn + 1);
         d = bstep(others, true);
         ok(d.empty() && pend_fold_ == 0, "4: a batch window [" + list(others) + "] between: the fold flushed first, its rows equal the reference" +
                                              (d.empty() ? "" : ": " + d));
@@ -1241,9 +1243,13 @@ int Window::selftest() {
         ok(d.empty(), "5: S=" + std::to_string(rows.size()) + " [" + list(rows) + "] (reversed twins, sequence 0 a row), 8 windows: equal the reference" +
                           (d.empty() ? "" : ": " + d));
     }
-    // 6. S = 1 on slot 1: reference steps 48-55
-    d = bsteps({1}, 8);
-    ok(d.empty() && ts[1] == 56, "6: S=1 [1], 8 windows: reference steps 48-55" + (d.empty() ? "" : ": " + d));
+    // 6. S = 1 on slot 1: 8 more reference steps (48-55 with 4 prompts)
+    {
+        const int k6 = ts[1];
+        d = bsteps({1}, 8);
+        ok(d.empty() && ts[1] == k6 + 8, "6: S=1 [1], 8 windows: reference steps " + std::to_string(k6) + "-" + std::to_string(k6 + 7) +
+                                             (d.empty() ? "" : ": " + d));
+    }
     // 7. checkpoints around a batch window (a slot and sequence 0 as its rows): save, a window, restore, the same window
     {
         const int q = Pn >= 2 ? 2 : 1;
@@ -1343,6 +1349,27 @@ int Window::selftest() {
         d = bsteps(rows, 4);
         ok(d.empty(), "8b: S=" + std::to_string(rows.size()) + " [" + list(rows) + "], 4 windows: equal the reference" + (d.empty() ? "" : ": " + d));
     }
+    // 8c. the other window sizes (S = 3, 5, 6, 7; 8b ran 8, the steps above 1, 2 and 4): every row-independent kernel
+    // is specialized by its row count (gemv#S, the hyper-connection reads, the router, the MoE plan), so each S is
+    // compared with solo T=1 on its own.  Rows: a rotation of every sequence with a reference (odd S reversed), so the
+    // sequences sit at other rows and mixed cells; 3 windows each (a build, then cache hits with patched positions).
+    {
+        std::vector<int> all;
+        for (int q = 0; q <= n; ++q)
+            if (tp[(size_t) q] >= 0) all.push_back(q);
+        const int m = (int) all.size();
+        for (int S : {3, 5, 6, 7}) {
+            if (S > m) {
+                std::fprintf(stderr, "strata metal: self-test: 8c: S=%d not run: %d sequences hold a reference\n", S, m);
+                continue;
+            }
+            std::vector<int> rows;
+            for (int j = 0; j < S; ++j) rows.push_back(all[(size_t) ((S + j) % m)]);
+            if (S % 2) std::reverse(rows.begin(), rows.end());
+            d = bsteps(rows, 3);
+            ok(d.empty(), "8c: S=" + std::to_string(S) + " [" + list(rows) + "], 3 windows: equal the reference" + (d.empty() ? "" : ": " + d));
+        }
+    }
     const double check_s = (now_ms() - t_w2) / 1000.0;
     // 9. timings at short contexts (under 2K cells): one sequence's state (prompt 3 of 777 tokens when there are 4)
     // copied into every sequence; windows of S = 1, 2, 4, 8 rows and solo T = 1, the median of 20 after 4 warm-ups
@@ -1375,8 +1402,7 @@ int Window::selftest() {
             tS[S] = med(ms);
             gS[S] = med(gp);
             char b[160];
-            std::snprintf(b, sizeof b, "%sS=%d %.2f / %.2f ms (%zu dispatches)", line.empty() ? "" : ", ", S, tS[S], gS[S],
-                          bcache_[S].c.ds.size());
+            std::snprintf(b, sizeof b, "%sS=%d %.2f / %.2f ms (%d dispatches)", line.empty() ? "" : ", ", S, tS[S], gS[S], last_n_disp_);
             line += b;
         }
         std::vector<double> ms, gp;
@@ -1406,8 +1432,9 @@ int Window::selftest() {
                           target[S]);
             verdict += b;
         }
-        std::fprintf(stderr, "strata metal: self-test: 9: batch window targets (host included, under 2K cells): %s; per row S=8 %.2f ms "
-                             "vs solo T=1 %.2f ms\n", verdict.c_str(), n >= 8 ? tS[8] / 8 : 0.0, t1);
+        // measured, not gated: other GPU or CPU load moves these by 10-35% (a quiet pause is the measurement)
+        std::fprintf(stderr, "strata metal: self-test: 9: batch window targets (host included, under 2K cells; measured, not gated): %s; "
+                             "per row S=8 %.2f ms vs solo T=1 %.2f ms\n", verdict.c_str(), n >= 8 ? tS[8] / 8 : 0.0, t1);
     }
     std::fprintf(stderr, "strata metal: self-test: the W2 checks %.1f s, all %.1f s\n", check_s, (now_ms() - t_w2) / 1000.0);
     const std::string skips = skipped ? ": " + std::to_string(skipped) + " pending-fold checks skipped" : "";
