@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, Service, StrataEngine, engine_args, parallel_args, serve
+from serve.server import ByteTokenizer, GpuBusy, Service, StrataEngine, engine_args, parallel_args, serve
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -30,15 +30,25 @@ groups = int(args[args.index("--says-groups") + 1]) if "--says-groups" in args e
 STEP = 0.02
 CH = 32
 lines, stop = queue.Queue(), threading.Event()
+log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
+loglock = threading.Lock()
+def logw(text):
+    if log:
+        with loglock:
+            log.write(text + "\n"); log.flush()
 def reader():
     for l in sys.stdin:
         l = l.strip()
         if l == "STOP":
+            if "--log-stop" in args:   # (EN2 tests: which requests were STOPped)
+                logw("STOP")
             stop.set()
         else:
             lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
+if "--metal-info" in args:   # EN2: the Metal engine's own INFO line (text-only slots; solo_again from its env)
+    print(f"INFO batch_vision=0 solo_again={int(args[args.index('--metal-info') + 1])}", flush=True)
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else ""), flush=True)
 print("READY 4096 stop", flush=True)
@@ -77,7 +87,6 @@ def window():        # one batch window: every active slot one token
             del active[b]
         else:
             active[b] = [left, max_new, produced]
-log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
 PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
 READF = "--readfield" in args   # DONE's 15th field: the prompt tokens the engine read (a continued prompt: the 1 it copies)
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
@@ -98,10 +107,10 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith(("GEN ", "BGEN ")):
+    if line.startswith(("GEN ", "BGEN ", "GENI ", "BGENI ")):   # GENI / BGENI: <file> before the ids (pictures)
         f = line.split()
-        slot = int(f[1]) if f[0] == "BGEN" else None
-        max_new = int(f[2] if f[0] == "BGEN" else f[1])
+        slot = int(f[1]) if f[0] in ("BGEN", "BGENI") else None
+        max_new = int(f[2] if slot is not None else f[1])
         ids = f[-1].split(",")
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
@@ -111,13 +120,11 @@ while True:
         if slot is not None and (b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
             fired.add("busyslot")
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
-            if log:
-                log.write(f"REFUSED {slot}\n"); log.flush()
+            logw(f"REFUSED {slot}")
             continue
-        if log:
-            log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
+        logw(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}")
         pb = bytes(int(x) & 255 for x in ids)
-        mark = b"NFSOLO" if f[0] == "GEN" else b"NFADMIT"
+        mark = b"NFSOLO" if slot is None else b"NFADMIT"
         if mark in pb and mark not in fired:
             fired.add(mark)
             print(f"DONE 0 {len(ids)} 5.0 0.0 nonfinite 0 0 0", flush=True)
@@ -154,8 +161,7 @@ while True:
             if active and (q // CH) % 4 == 0:     # the slots decode between the prompt's chunks (as the engine)
                 window()
         if given:
-            if log:
-                log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
+            logw(f"YIELD {given[0]} {given[1]}")
             print(f"YIELDED {given[0]} {given[1]}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
@@ -262,6 +268,67 @@ class PickSlot(unittest.TestCase):
         e.slot_groups, e.slot_group = 1, [0] * 4                   # without groups: any held prefix, as before
         e.slot_held[1] = [1, 2, 3]
         self.assertEqual(e.pick_slot([1, 2, 3, 4, 5]), 1)
+
+    def test_no_slot_while_pictures_wait_for_the_slots(self):
+        """EN2: while a request with pictures waits for text-only slots to drain, no new slot is claimed."""
+        e = self.engine(2)
+        e.solo_waiting = 1
+        self.assertIsNone(e.pick_slot([7, 8]))
+        e.solo_waiting = 0
+        self.assertEqual(e.pick_slot([7, 8]), 0)
+
+    def test_solo_again_follows_the_engine_and_the_waiting_pictures(self):
+        """EN2: _may_go_solo honours INFO solo_again=0 (the Metal engine's STRATA_METAL_SOLO_AGAIN=0) and never sends a
+        slot back to the solo path while a request with pictures waits; an engine that says neither key (CUDA) is
+        unchanged."""
+        e = self.engine(2)
+        e.slot_cv = threading.Condition()
+        e.waiting = 0
+        e.slot_busy = [True, False]
+        e.info = {"slot_cache": 1}                                  # a CUDA engine: neither key
+        self.assertTrue(e._may_go_solo(100, 0, None))
+        self.assertTrue(e._vision_batched())
+        e.info = {"slot_cache": 1, "batch_vision": 0, "solo_again": 1}
+        self.assertTrue(e._may_go_solo(100, 0, None))
+        self.assertFalse(e._vision_batched())
+        e.info = {"slot_cache": 1, "batch_vision": 0, "solo_again": 0}
+        self.assertFalse(e._may_go_solo(100, 0, None))
+        e.info = {"slot_cache": 1, "batch_vision": 0, "solo_again": 1}
+        e.solo_waiting = 1
+        self.assertFalse(e._may_go_solo(100, 0, None))
+
+    def test_vision_wait_comes_from_the_environment(self):
+        import os, subprocess
+        r = subprocess.run([sys.executable, "-c", "from serve.server import StrataEngine as E; print(E.VISION_SOLO_WAIT_S)"],
+                           capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent),
+                           env={**os.environ, "STRATA_VISION_SOLO_WAIT_S": "2"}, timeout=60)
+        self.assertEqual(r.stdout.strip(), "2.0", r.stderr)
+        env = {k: v for k, v in os.environ.items() if k != "STRATA_VISION_SOLO_WAIT_S"}
+        r = subprocess.run([sys.executable, "-c", "from serve.server import StrataEngine as E; print(E.VISION_SOLO_WAIT_S)"],
+                           capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent), env=env,
+                           timeout=60)
+        self.assertEqual(r.stdout.strip(), "300.0", r.stderr)   # the default: a busy slot's answer can take minutes
+
+    def test_a_bad_vision_wait_does_not_stop_the_server(self):
+        """An optional tuning variable that is not a number ("5m") leaves the default with one warning; the server
+        module still imports.  Below 1 s it is 1 s."""
+        import os, subprocess
+
+        def got(value):
+            r = subprocess.run([sys.executable, "-c",
+                                "from serve.server import StrataEngine as E; print('WAIT', E.VISION_SOLO_WAIT_S)"],
+                               capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent),
+                               env={**os.environ, "STRATA_VISION_SOLO_WAIT_S": value}, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [x for x in r.stdout.splitlines() if x.startswith("WAIT ")][0], r.stdout
+        for bad in ("5m", "nan", "inf", "five"):
+            line, out = got(bad)
+            self.assertEqual(line, "WAIT 300.0", out)
+            self.assertEqual(out.count("STRATA_VISION_SOLO_WAIT_S"), 1, out)   # said once
+        self.assertEqual(got("0")[0], "WAIT 1.0")
+        self.assertEqual(got("-5")[0], "WAIT 1.0")
+        self.assertEqual(got("  ")[0], "WAIT 300.0")
+        self.assertEqual(got("2.5")[0], "WAIT 2.5")
 
     def test_slots_view(self):
         e = self.engine(2)
@@ -804,6 +871,307 @@ class ParallelService(unittest.TestCase):
             e.slot_claims.discard(0)
             self.assertEqual(e._reap_orphan_slots(), [0])
             self.assertEqual(e.slot_busy, [False, True])
+
+    # ---- EN2: an engine whose slots take text only (the Metal engine: INFO batch_vision=0)
+    def log_lines(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def sent(self):
+        """The requests the fake engine was sent, in order (GEN / BGEN / GENI / BGENI), and STOP with --log-stop."""
+        return [x.split()[0] for x in self.log_lines() if x.split()[:1] and
+                x.split()[0] in ("GEN", "BGEN", "GENI", "BGENI", "STOP")]
+
+    def wait_until(self, cond, timeout=10.0, what="the condition"):
+        deadline = time.time() + timeout
+        while not cond():
+            if time.time() > deadline:
+                self.fail(f"timed out waiting for {what}")
+            time.sleep(0.02)
+
+    def picture_request(self, text="look at this picture", max_new=64):
+        """A request with pictures, straight to the engine (the Service needs an image encoder to make one): its tokens
+        and the exception it ended with (None)."""
+        toks = []
+        try:
+            for t in self.engine.generate(list(text.encode()), max_new, {}, threading.Event(),
+                                          embeddings="/nonexistent/pictures.f32"):
+                if t is not None:
+                    toks.append(t)
+        except Exception as e:      # noqa: BLE001 - the caller checks it
+            return toks, e
+        return toks, None
+
+    def test_pictures_wait_for_text_only_slots_without_the_control_lines(self):
+        """EN2: a request with pictures while a slot is busy (held as a read parked by BYIELD holds it) gives the
+        control lines back and waits; a text request arriving meanwhile gets no slot; once the slot is free the
+        picture runs alone (GENI, never STOPped, never BGENI), and the text request after it."""
+        self.start(2, more=["--metal-info", "1", "--log-stop"])
+        e = self.engine
+        self.assertEqual(e.info.get("batch_vision"), 0)
+        with e.slot_cv:
+            e.slot_busy[0] = True                         # as a parked read holds its slot: busy and owned
+            e.slot_claims.add(0)
+        pic, txt = {}, {}
+        tp = threading.Thread(target=lambda: pic.setdefault("r", self.picture_request()))
+        tp.start()
+        self.wait_until(lambda: e.solo_waiting == 1, what="the picture to wait for the slots")
+        self.assertTrue(e.ctl.acquire(timeout=2.0), "the request with pictures held the control lines while waiting")
+        e.ctl.release()
+        tt = threading.Thread(target=lambda: txt.setdefault("r", self.chat("a text request", max_tokens=16)))
+        tt.start()
+        time.sleep(0.8)
+        self.assertEqual(self.sent(), [])                 # nothing sent while the slot is busy
+        self.assertEqual(e.slot_busy, [True, False])      # the text request got no slot meanwhile
+        self.assertTrue(tp.is_alive() and tt.is_alive())
+        with e.slot_cv:                                   # the parked read is done: its slot is free
+            e.slot_busy[0] = False
+            e.slot_claims.discard(0)
+            e.slot_cv.notify_all()
+        tp.join(20)
+        tt.join(20)
+        self.assertFalse(tp.is_alive() or tt.is_alive(), "a request never finished")
+        toks, err = pic["r"]
+        self.assertIsNone(err)
+        self.assertEqual(bytes(t for t in toks if t < 256), b"ok, done.")
+        self.assertEqual(txt["r"]["choices"][0]["message"]["content"], "ok, done.")
+        sent = self.sent()
+        self.assertEqual(sent[0], "GENI", sent)           # the picture first, alone, on the solo path
+        self.assertEqual(sent.count("GENI"), 1, sent)
+        self.assertNotIn("BGENI", sent)
+        self.assertNotIn("STOP", sent)                    # the text request waiting did not STOP it
+        self.assertEqual(e.solo_waiting, 0)
+        self.wait_until(lambda: not any(e.slot_busy), what="the slots to be free")
+
+    def test_pictures_beside_a_parked_read_do_not_deadlock(self):
+        """EN2, the deadlock the control lines would make: a long read gives way (BYIELD) to a short request, and a
+        request with pictures arrives while the part read waits in its slot.  The parked read needs the control lines
+        to go on; the picture waits without them, so every request is answered, the picture last and alone."""
+        self.start(2, more=["--metal-info", "1", "--log-stop"])
+        e = self.engine
+        long_q, short_q = "long " * 600, "short LONGREPLY"
+        res, errs = {}, []
+
+        def go(k, fn):
+            try:
+                res[k] = fn()
+            except Exception as ex:     # noqa: BLE001 - reported below
+                errs.append((k, repr(ex)))
+        ta = threading.Thread(target=go, args=("long", lambda: self.chat(long_q, max_tokens=64)))
+        ta.start()
+        time.sleep(0.15)
+        tb = threading.Thread(target=go, args=("short", lambda: self.chat(short_q, max_tokens=64)))
+        tb.start()
+        self.wait_until(lambda: any(x.startswith("YIELD ") for x in self.log_lines()), what="the long read to give way")
+        tc = threading.Thread(target=go, args=("pic", self.picture_request))
+        tc.start()
+        for t in (ta, tb, tc):
+            t.join(45)
+        self.assertFalse(any(t.is_alive() for t in (ta, tb, tc)), "a request never finished (deadlock)")
+        self.assertEqual(errs, [])
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(res["short"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        toks, err = res["pic"]
+        self.assertIsNone(err)
+        self.assertEqual(bytes(t for t in toks if t < 256), b"ok, done.")
+        log = self.log_lines()
+        sent = self.sent()
+        self.assertNotIn("BGENI", sent)
+        self.assertEqual(sent.count("GENI"), 1, sent)
+        self.assertEqual(sent[-1], "GENI", sent)          # after the slots drained (the parked read went on first)
+        y = next(i for i, x in enumerate(log) if x.startswith("YIELD "))
+        self.assertTrue(any(x.startswith("BGEN ") and int(x.split()[2]) > 2600 for x in log[y:]), log)
+        self.assertNotIn("STOP", sent[sent.index("GENI"):])
+        self.assertEqual(sent.count("GEN"), 1, sent)      # no slot went back to the solo path while it waited
+        self.assertEqual(e.solo_waiting, 0)
+        self.wait_until(lambda: not any(e.slot_busy), what="the slots to be free")
+
+    def _record_sent(self):
+        """Every line the server writes to the engine, in order (BYIELD and BSTOP too, which the fake does not log), as
+        (line, the function that sent it), and at each GENI the DONE lines the control lines had read by then.  A STOP
+        from _control is one sent mid-request (stop_when: someone waits); one from generate_batched is the consumer's
+        own after the answer's last token (the chat handler stops reading at <|im_end|>)."""
+        e, lines, at_geni, dones = self.engine, [], [], []
+        orig, orig_done = e._send, e._parse_done
+
+        def send(line):
+            if line.startswith("GENI "):
+                at_geni.append(list(dones))
+            lines.append((line, sys._getframe(1).f_code.co_name))
+            return orig(line)
+
+        def parse_done(line):
+            dones.append(line.split())
+            return orig_done(line)
+        e._send, e._parse_done = send, parse_done
+        return lines, at_geni
+
+    def _picture_behind_a_solo_text_request(self, text, during):
+        """EN2: a text request runs alone on the solo path (no slot busy) and a request with pictures arrives during
+        its read (`during` "read") or its answer ("answer").  The slots take text only, so the picture never takes one:
+        the text request is not STOPped into a slot for it (it would then decode there without MTP, solo-again off,
+        and the picture would wait for that slot) and its read does not give way to it (BYIELD).  The picture waits
+        for the text request's DONE, then runs alone (GENI)."""
+        self.start(2, more=["--metal-info", "1", "--log-stop"])
+        e = self.engine
+        lines, at_geni = self._record_sent()
+        res, errs = {}, []
+
+        def go(k, fn):
+            try:
+                res[k] = fn()
+            except Exception as ex:     # noqa: BLE001 - reported below
+                errs.append((k, repr(ex)))
+        tt = threading.Thread(target=go, args=("text", lambda: self.chat(text, max_tokens=200)))
+        tt.start()
+        self.wait_until(lambda: "GEN" in self.sent(), what="the text request on the solo path")
+        if during == "answer":
+            time.sleep(0.3)                               # its read is one chunk: it is answering now
+        tp = threading.Thread(target=go, args=("pic", self.picture_request))
+        tp.start()
+        self.wait_until(lambda: e.waiting == 1, what="the picture to wait for the control lines")
+        with e.slot_cv:
+            waiting = (getattr(e, "vision_waiting", None), list(e.wait_lens))
+        self.assertTrue(tt.is_alive(), "the text request ended before the picture arrived")
+        time.sleep(0.3)                                   # (a STOP or BYIELD would go out now)
+        for t in (tt, tp):
+            t.join(30)
+        self.assertFalse(tt.is_alive() or tp.is_alive(), "a request never finished")
+        self.assertEqual(errs, [])
+        self.assertEqual(res["text"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual(res["text"]["choices"][0]["finish_reason"], "stop")
+        toks, err = res["pic"]
+        self.assertIsNone(err)
+        self.assertEqual(bytes(t for t in toks if t < 256), b"ok, done.")
+        heads = [x.split()[0] for x, by in lines if not (x == "STOP" and by == "generate_batched")]
+        self.assertEqual(heads, ["GEN", "GENI"], lines)   # no STOP, no BYIELD, no BGEN: the text request ran to its end
+        self.assertEqual(waiting, (1, []))                # counted as a picture waiter; no read gives way to it
+        self.assertEqual([x for x in self.sent() if x != "STOP"], ["GEN", "GENI"])
+        self.assertEqual(len(at_geni), 1)
+        done = at_geni[0][-1] if at_geni[0] else []             # GENI after the text request's DONE: its whole answer
+        self.assertEqual(done[1:2] + done[5:6], [str(len("ok, " + "la " * 15 + "done.") + 1), "stop"], at_geni)
+        self.assertEqual((e.waiting, e.vision_waiting, e.solo_waiting, e.wait_lens), (0, 0, 0, []))
+        self.assertEqual(e.slot_busy, [False, False])
+
+    def test_pictures_wait_for_a_solo_text_answer_instead_of_stopping_it(self):
+        self._picture_behind_a_solo_text_request("LONGREPLY please", during="answer")
+
+    def test_a_long_solo_read_does_not_give_way_to_pictures(self):
+        self._picture_behind_a_solo_text_request("LONGREPLY " + "long " * 600, during="read")
+
+    def test_pictures_get_a_retryable_503_when_the_slots_never_drain(self):
+        """EN2: the wait is bounded (STRATA_VISION_SOLO_WAIT_S): then GpuBusy with retry_after 5, nothing sent, and
+        the counters and the control lines left as they were."""
+        self.start(2, more=["--metal-info", "1"])
+        e = self.engine
+        with e.slot_cv:
+            e.slot_busy[0] = True                         # a slot that never drains
+            e.slot_claims.add(0)
+        with mock.patch.object(StrataEngine, "VISION_SOLO_WAIT_S", 2.0):
+            t0 = time.time()
+            toks, err = self.picture_request()
+            took = time.time() - t0
+        self.assertIsInstance(err, GpuBusy)
+        self.assertEqual(err.retry_after, 5)
+        self.assertEqual(toks, [])
+        self.assertGreaterEqual(took, 1.9)
+        self.assertLess(took, 10.0)
+        self.assertEqual(e.solo_waiting, 0)
+        self.assertEqual(self.sent(), [])
+        self.assertTrue(e.ctl.acquire(timeout=1.0))
+        e.ctl.release()
+        with e.slot_cv:
+            e.slot_busy[0] = False
+            e.slot_claims.discard(0)
+        self.assertEqual(self.chat("text again")["choices"][0]["message"]["content"], "ok, done.")
+
+    def test_a_busy_refusal_after_a_streamed_answer_began_carries_the_retry_hint(self):
+        """#1994 / EN2: GpuBusy raised once a streamed answer's 200 and SSE headers are out (a request with pictures
+        that waited STRATA_VISION_SOLO_WAIT_S; the batch slots taken) cannot be a 503 any more: the stream ends with an
+        error event that carries the hint (OpenAI: code server_busy, retry_after; Anthropic: overloaded_error;
+        Responses: response.failed), never a second HTTP response written into it.  Not streamed: 503 + Retry-After."""
+        self.start(2)
+
+        def busy(ids, max_new, sampling, cancel, embeddings=None):
+            yield None                                    # a heartbeat: the wait has begun
+            raise GpuBusy("the engine's batch slots take text only and are still busy; try again in a moment",
+                          retry_after=5)
+
+        def post(path, body, headers=()):
+            req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", **dict(headers)})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.status, dict(r.headers), r.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read().decode()
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(self.engine, "generate", busy):
+            code, _, body = post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "stream": True,
+                                                          "reasoning_effort": "none"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            events = [json.loads(x[6:]) for x in body.split("\n\n") if x.startswith("data: {")]
+            self.assertEqual(events[-1]["error"]["code"], "server_busy", body)
+            self.assertEqual(events[-1]["error"]["retry_after"], 5, body)
+            self.assertTrue(body.rstrip().endswith("data: [DONE]"), body)
+
+            code, _, body = post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 8, "stream": True},
+                                 {"anthropic-version": "2023-06-01"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            last = body.strip().split("\n\n")[-1].split("\n")
+            self.assertEqual(last[0], "event: error", body)
+            err = json.loads(last[1][6:])["error"]
+            self.assertEqual((err["type"], err["retry_after"]), ("overloaded_error", 5), body)
+
+            code, _, body = post("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 16,
+                                                   "stream": True})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            last = body.strip().split("\n\n")[-1].split("\n")
+            self.assertEqual(last[0], "event: response.failed", body)
+            self.assertIn("retry after 5 s", json.loads(last[1][6:])["response"]["error"]["message"], body)
+
+            code, headers, body = post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8,
+                                                                "reasoning_effort": "none"})
+            self.assertEqual(code, 503, body)
+            self.assertEqual(headers.get("Retry-After"), "5")
+        self.assertEqual(self.chat("text again")["choices"][0]["message"]["content"], "ok, done.")
+
+    def test_pictures_go_to_a_slot_when_the_engine_does_not_say_otherwise(self):
+        """An engine whose INFO has neither batch_vision nor solo_again (CUDA): a request with pictures beside a busy
+        slot is admitted to a free one as BGENI, as before."""
+        self.start(2)
+        e = self.engine
+        self.assertNotIn("batch_vision", e.info)
+        with e.slot_cv:
+            e.slot_busy[0] = True
+            e.slot_claims.add(0)
+        toks, err = self.picture_request()
+        self.assertIsNone(err)
+        self.assertEqual(bytes(t for t in toks if t < 256), b"ok, done.")
+        self.assertEqual(self.sent(), ["BGENI"])
+        self.assertEqual(e.solo_waiting, 0)
+        with e.slot_cv:
+            e.slot_busy[0] = False
+            e.slot_claims.discard(0)
+
+    def test_solo_again_off_keeps_a_request_in_its_slot(self):
+        """EN2: INFO solo_again=0 (STRATA_METAL_SOLO_AGAIN=0): a request left alone in its slot stays there (compare
+        test_left_alone_it_goes_back_to_the_solo_path)."""
+        self.start(2, slot_cache=True, more=["--metal-info", "0"])
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.05)
+        short = self.chat("short", max_tokens=200)
+        long.join(30)
+        self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        kinds = [x.split()[0] for x in self.log_lines()]
+        self.assertIn("BGEN", kinds)
+        self.assertEqual(kinds.count("GEN"), 1, kinds)    # only the first solo leg: never back to the solo path
+        self.wait_until(lambda: not any(self.engine.slot_busy), what="the slots to be free")
 
     def test_a_parallel_request_does_not_wait_for_the_fifo_on_a_loaded_engine(self):
         """#1603: parallel requests used to take the FIFO (held by an image encode, /v1/vram, load) just to find the

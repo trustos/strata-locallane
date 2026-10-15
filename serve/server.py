@@ -247,6 +247,22 @@ def _timeout_env(name: str, default: float) -> float | None:
     return None if v <= 0 else v
 
 
+def _seconds_env(name: str, default: float, least: float = 1.0) -> float:
+    """An optional tuning variable in seconds: unset or empty -> `default`; not a finite number (e.g. "5m") -> `default`
+    with one printed warning (the server still starts); otherwise at least `least`."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            raise ValueError(raw)
+    except ValueError:
+        print(f"[strata] {name}={raw!r} is not a number of seconds; using {default:g}", flush=True)
+        return default
+    return max(least, v)
+
+
 # #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
 # prompt chunk for minutes without a line.  But an engine that prints nothing for ENGINE_STALL_S and also uses no CPU time and
 # moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
@@ -942,6 +958,10 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.solo_waiting = 0                       # EN2: requests with pictures waiting for the slots to drain
+                                                        # (an engine whose slots take text only: INFO batch_vision=0)
+            self.vision_waiting = 0                     # EN2: ... those of `waiting` that are such requests (never
+                                                        # in wait_lens: they take no slot and no read gives way to them)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -1416,13 +1436,19 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, vision: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first.
+        `vision` (EN2): a request with pictures beside text-only slots.  It is counted in vision_waiting too and its
+        prompt length stays out of wait_lens: it never takes a slot, so a solo request is not STOPped into one for it
+        (`_text_waiting`) and no read gives way to it (`_shorter_waiting`); it waits for the solo request's DONE."""
         entry = [plen]
         with self.slot_cv:
             self.waiting += 1
-            self.wait_lens.append(entry)
+            if vision:
+                self.vision_waiting += 1
+            else:
+                self.wait_lens.append(entry)
         beat = time.monotonic()
         try:
             while True:
@@ -1449,7 +1475,9 @@ class StrataEngine:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
+                if vision:              # (its entry was never added: an equal one is another request's)
+                    self.vision_waiting = max(0, self.vision_waiting - 1)
+                elif entry in self.wait_lens:
                     self.wait_lens.remove(entry)
         with self.slot_cv:
             self.ctl_epoch += 1
@@ -1458,21 +1486,37 @@ class StrataEngine:
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
+    # EN2: how long a request with pictures waits for text-only slots to drain before it is told to retry (503)
+    VISION_SOLO_WAIT_S = _seconds_env("STRATA_VISION_SOLO_WAIT_S", 300.0)     # (at least 1 s; a bad value: 300)
+
+    def _vision_batched(self) -> bool:
+        """EN2: the engine's batch slots take requests with pictures (BGENI).  The Metal engine says batch_vision=0 on
+        an INFO line of its own (the INFO parser makes digits ints); engines that do not say it take them."""
+        return (self.info or {}).get("batch_vision") != 0
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
-        slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
+        slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot, and so does an engine that says solo_again=0
+        (EN2: the Metal engine's STRATA_METAL_SOLO_AGAIN=0).  Never while a request with pictures waits for the
+        slots to drain (it would then wait for the control lines too)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0" or
+                (self.info or {}).get("solo_again") == 0 or getattr(self, "solo_waiting", 0) > 0):
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
+        (EN2: a request with pictures beside text-only slots is not in wait_lens: it would not take the slot.)"""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _text_waiting(self) -> int:
+        """The requests waiting for the control lines that would take a batch slot (the caller holds slot_cv): all
+        of them but those with pictures beside text-only slots (EN2), which wait for a solo request's DONE instead."""
+        return self.waiting - getattr(self, "vision_waiting", 0)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1493,7 +1537,13 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt))
+        # EN2: an engine whose slots take text only (INFO batch_vision=0, the Metal engine): a request with pictures
+        # runs alone on the solo path once no slot is busy, is never STOPped into a slot, and never sends BGENI.  While
+        # it waits for the control lines it is a picture waiter (_take_control's `vision`): a solo text request is not
+        # STOPped into a slot for it, and no read gives way to it.
+        vsolo = bool(embeddings) and not self._vision_batched()
+        vwait = False       # ... counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to solo)
+        ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1506,22 +1556,56 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                if vsolo:
+                    with self.slot_cv:
+                        busy = any(self.slot_busy)
+                        if busy and not vwait:
+                            vwait = True
+                            self.solo_waiting += 1
+                    if busy:
+                        # the slots take text only here: wait for them to drain WITHOUT the control lines (a read parked
+                        # by BYIELD holds a slot and needs them to go on; holding them here would deadlock)
+                        btrace("pictures: waiting for the slots to drain")
+                        self.ctl.release()
+                        holding = False
+                        since = beat = time.monotonic()
+                        while True:
+                            with self.slot_cv:
+                                if not any(self.slot_busy):
+                                    break
+                                self.slot_cv.wait(timeout=1.0)
+                            if cancel.is_set():
+                                return
+                            if time.monotonic() - since >= self.VISION_SOLO_WAIT_S:
+                                raise GpuBusy("the engine's batch slots take text only and are still busy; a request "
+                                              "with pictures runs alone - try again in a moment", retry_after=5)
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                        continue                                # take the control lines again and look again
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                if alone and left > 1:
+                    # (EN2: a request with pictures waiting for the control lines takes no slot: not a reason to go
+                    # to one; it waits for this request's DONE)
+                    alone = not any(self.slot_busy) and (vsolo or (self._text_waiting() == 0 and self.solo_waiting == 0))
+                if alone and (left > 1 or vsolo):
+                    if vwait:                               # it goes now: the slots may be claimed again
+                        with self.slot_cv:
+                            vwait = False
+                            self.solo_waiting = max(0, self.solo_waiting - 1)
+                            self.slot_cv.notify_all()
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
-                    def others():
+                    def others():     # (EN2: not for a request with pictures beside text-only slots: _text_waiting)
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return self._text_waiting() > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
@@ -1534,7 +1618,9 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    # (a request with pictures beside text-only slots is never STOPped: it would come back as BGENI)
+                    for x in self._control(cancel, pending.append, stop_when=None if vsolo else others,
+                                           on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1558,6 +1644,8 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
+                        if vsolo:                           # never promoted to a slot (text-only slots)
+                            return
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
@@ -1567,6 +1655,8 @@ class StrataEngine:
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                elif vsolo:
+                    continue                                # a slot is busy again: wait for it (never BGENI)
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -1775,6 +1865,10 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+            if vwait:                                   # EN2: it no longer waits for the slots to drain
+                with self.slot_cv:
+                    self.solo_waiting = max(0, self.solo_waiting - 1)
+                    self.slot_cv.notify_all()
             if reserved is not None:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
@@ -1807,7 +1901,10 @@ class StrataEngine:
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
-        conversations other slots hold stay for their next turns.  None: every slot is busy."""
+        conversations other slots hold stay for their next turns.  None: every slot is busy - or a request with
+        pictures waits for the slots to drain (EN2: text-only slots), so no new one is claimed meanwhile."""
+        if getattr(self, "solo_waiting", 0) > 0:
+            return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
@@ -5756,6 +5853,18 @@ def make_handler(svc: Service):
                   if shared else "[strata] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
+        def _busy_error(self, e) -> dict:
+            """#1994 / EN2: a refusal worth retrying (GpuBusy: the batch slots are busy; a request with pictures that
+            waited STRATA_VISION_SOLO_WAIT_S for text-only slots) raised after a streamed answer's 200 and SSE headers
+            went out: no 503 and no Retry-After header can be sent any more, so the error event carries the hint
+            (`retry_after`, seconds) instead of a second HTTP response written into the stream."""
+            ra = getattr(e, "retry_after", None)
+            err = {"type": "server_error", "code": "server_busy", "message": str(e)}
+            if ra:
+                err["retry_after"] = int(ra)
+            self._note(error=err)
+            return err
+
         def _sse(self):
             self._note(http_status=200)
             self.send_response(200)
@@ -5869,6 +5978,9 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: the hint in the error event
+                err = {"error": self._busy_error(e)}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
@@ -5968,6 +6080,10 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: response.failed says so
+                ra = getattr(e, "retry_after", None)
+                self._responses_failed(asm, str(e) + (f" (retry after {int(ra)} s)" if ra else ""), "server_error",
+                                       send)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -6088,6 +6204,10 @@ def make_handler(svc: Service):
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: Anthropic's overloaded_error
+                err = {"type": "error", "error": {**self._busy_error(e), "type": "overloaded_error"}}
+                err["error"].pop("code", None)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler

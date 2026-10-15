@@ -107,6 +107,7 @@
 #include <cuda_runtime.h>
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
+#include "../../metal/src/engine/window_batch.h"   // EN2: the batch slots' sequences in the decode window
 #endif
 
 #include <array>
@@ -4496,6 +4497,9 @@ int main(int argc, char** argv) {
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
+#if defined(STRATA_GPU_METAL)   // EN2 phase 1: a Metal batch row is one token of its slot (no draft rows yet)
+        if (why == nullptr) why = "the Metal batch windows run without slot drafts (phase 1)";
+#endif
         // the groups it would run with (the default gives way to it: one group; a number or auto given pipelines)
         if (why == nullptr && !stages.empty() && batch_groups_for(true).groups > 1)
             why = batch_groups_for(true).mtp_dropped
@@ -4555,6 +4559,28 @@ int main(int argc, char** argv) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
         uint64_t bytes0 = 0;
+#if defined(STRATA_GPU_METAL)
+        // EN2: the decode window holds every slot's state (its sequences 1..n, window_init_slots once the window is up),
+        // so a slot's session is a shell carved like the main one (Verifier::init_slots compares the carve): no buffers,
+        // no session_init, and no session_zero (on Metal that resets the window's own sequence, the main session's)
+        (void) bytes0;
+        for (int b = 0; b < fit; ++b) {
+            auto u = std::make_unique<strata::core::SessionState>();
+            u->max_cells = ss.max_cells;
+            u->k = ss.k;
+            u->layer_lo = ss.layer_lo;
+            u->layer_hi = ss.layer_hi;
+            u->qsa_ord0 = ss.qsa_ord0;   // qsa_alloc / gdn_alloc stay 0: it owns no state of its own
+            u->gdn_ord0 = ss.gdn_ord0;
+            bslot_ss[0].push_back(std::move(u));
+        }
+        {
+            const int64_t cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+            std::fprintf(stderr, "strata generate: --batch: %d slot sequences asked of the Metal window (%.2f GiB each at "
+                                 "%lld cells; how many fit is decided when the window is up)\n", fit,
+                         (double) strata::metal_engine::window_seq_bytes(cells) / 1073741824.0, (long long) cells);
+        }
+#else
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -4585,6 +4611,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
+#endif
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
@@ -4595,10 +4622,12 @@ int main(int argc, char** argv) {
             o.batch = fit;
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
+#if !defined(STRATA_GPU_METAL)   // (Metal: the window's slot sequences, said by window_init_slots)
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
             std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
                                  "expert cache would otherwise hold\n", o.batch,
                          (double) bytes0 * o.batch / 1073741824.0);
+#endif
         }
     }
 
@@ -7984,6 +8013,29 @@ int main(int argc, char** argv) {
                 }
             }
         }
+#if defined(STRATA_GPU_METAL)
+        // EN2: the window allocated as many slot sequences as its memory rule allows (window_init_slots; fewer than 2:
+        // none, and the verifier keeps no slot).  The shells no sequence owns go; with fewer than 2, --batch is off.
+        // The count is the window's own as well as the verifier's: a verifier that kept slots the window has no
+        // sequences for (the hooks not built: window_slots() 0) must not admit a request, which would end at its
+        // first token when the slot copy fails.  Its shells stay (no buffers) so it keeps no dangling pointer.
+        if (o.batch > 0) {
+            const int got = std::min(ver.n_slots(), strata::metal_engine::window_slots());
+            if (got < o.batch) {
+                if (ver.n_slots() > got)
+                    std::fprintf(stderr, "strata serve: --batch %d: the Metal window holds %d slot sequences (the verifier "
+                                         "%d: batch slots not built in this engine)%s\n", o.batch, got, ver.n_slots(),
+                                 got < 2 ? "; --batch is off" : "");
+                else
+                    std::fprintf(stderr, "strata serve: --batch %d: %d slot sequences fit in memory%s\n", o.batch, got,
+                                 got < 2 ? "; --batch is off" : "");
+                o.batch = got < 2 ? 0 : got;
+                if (ver.n_slots() <= got) {
+                    if (o.batch == 0) bslot_ss.clear(); else bslot_ss[0].resize((size_t) o.batch);
+                }
+            }
+        }
+#endif
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
             if (st > 0) {
@@ -8671,6 +8723,14 @@ int main(int argc, char** argv) {
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+#if defined(STRATA_GPU_METAL)
+        // EN2 (spec G8): the window computes every expert from the mapped GGUF, so the batch windows never run the
+        // adaptive VRAM tier (batch_step's adapt and --adapt-async tick are compiled out on Metal); said once
+        if (o.batch > 0)
+            std::fprintf(stderr, "strata serve: Metal --batch: drive.d.usage is %s (%zu entries; the adaptive VRAM tier %s); "
+                                 "the batch windows do not run it\n", drive.d.usage.empty() ? "empty" : "not empty",
+                         drive.d.usage.size(), drive.d.usage.empty() ? "is off" : "runs on the solo path only");
+#endif
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -9593,6 +9653,14 @@ int main(int argc, char** argv) {
                     slots_all += remote_experts[(size_t) r].resident();
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
+#if defined(STRATA_GPU_METAL)
+            if (o.batch > 0) {   // EN2: the server merges every "INFO " line before READY (server.py; digits -> int)
+                // batch_vision=0: the slots take text only (a request with pictures runs alone, after they drain);
+                // solo_again: a request left alone in a slot may go back to the solo path (STRATA_METAL_SOLO_AGAIN=0: no)
+                const char* sa = std::getenv("STRATA_METAL_SOLO_AGAIN");
+                std::printf("INFO batch_vision=0 solo_again=%d\n", sa != nullptr && sa[0] != '\0' && std::atoi(sa) == 0 ? 0 : 1);
+            }
+#endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
@@ -9869,6 +9937,10 @@ int main(int argc, char** argv) {
         };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+#if defined(STRATA_GPU_METAL)
+            // EN2: the main session is the window's sequence 0 and slot b its sequence b + 1 (no --batch-mtp on Metal)
+            return strata::metal_engine::window_seq_copy(0, b + 1, (int64_t) ids.size(), e);
+#endif
             const int64_t upto = (int64_t) ids.size();
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
@@ -9912,6 +9984,15 @@ int main(int argc, char** argv) {
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+#if defined(STRATA_GPU_METAL)
+            // EN2: slot b is the window's sequence b + 1.  With a checkpoint: its GDN/PLE/tail/dead state (and ple_prev)
+            // into the main session (sequence 0), then the slot's K/V up to it
+            if (at != nullptr) {
+                if (!strata::core::conversation_checkpoint_restore(*at, ss, g, e)) return false;
+                return strata::metal_engine::window_seq_copy_kv(b + 1, 0, upto, e);
+            }
+            return strata::metal_engine::window_seq_copy(b + 1, 0, upto, e);
+#endif
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
@@ -9992,6 +10073,7 @@ int main(int argc, char** argv) {
             drive.d.experts = 0;
             drive.d.failed = false;
             apply_pending(false);
+#if !defined(STRATA_GPU_METAL)   // EN2 (spec G8): no adaptive tier in the Metal batch windows
             // --adapt-async: the round in flight moves on a step when its job and copies are done (or a due round starts).
             // Never between a prompt's chunks (its loan of cache slots and its chunks read the tables); a request drains
             // the round before its prompt starts (adapt_tick(true) where the request begins).  The main thread's part is
@@ -10004,6 +10086,7 @@ int main(int argc, char** argv) {
                 }
                 bt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             }
+#endif
             if (bt_windows == 0) {
                 bt_start = Clock::now();
                 bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
@@ -10034,8 +10117,12 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
+#if !defined(STRATA_GPU_METAL)   // EN2 (spec G8): no adaptive tier in the Metal batch windows
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+#else
+            (void) ba_window;
+#endif
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -10354,6 +10441,16 @@ int main(int argc, char** argv) {
             admit_slot = -1;
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
+#if defined(STRATA_GPU_METAL)
+                // EN2 phase 1: the slot sequences have no M-RoPE table of their own (INFO batch_vision=0).  "BGENI:", not
+                // "BGEN:", so the server does not take it for a slot that is not free
+                if (bimg) {
+                    std::printf("ERR BGENI: the Metal batch slots take text only (a request with pictures runs on the solo "
+                                "path)\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+#endif
                 char* e1 = nullptr;
                 const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
@@ -11586,7 +11683,14 @@ int main(int argc, char** argv) {
                 const int64_t piece = strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C, yield_chunks);
                 if (piece <= 0) return sp.run(ids.data() + a0, b0 - a0, a0, e);
                 for (int64_t q = a0; q < b0;) {
+#if defined(STRATA_GPU_METAL)
+                    int64_t r = std::min(b0, q + piece);
+                    // EN2: no last piece shorter than the window's prompt path takes (it would run as decode windows:
+                    // other kernels than the same rows read in one call without --batch)
+                    if (r < b0 && b0 - r < strata::metal_engine::window_prompt_min_rows()) r = b0;
+#else
                     const int64_t r = std::min(b0, q + piece);
+#endif
                     const auto tq = Clock::now();
                     if (!sp.run(ids.data() + q, r - q, q, e)) return false;
                     q = r;

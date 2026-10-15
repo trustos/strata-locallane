@@ -264,21 +264,21 @@ With `--ple-io ram|mmap` and a 50 GB table, `ple` is 50 GB and the resident rule
 
 With `--batch > 0`, `read_part` (`generate.cpp:11579-11660`) splits every prompt read into pieces of `sp.chunk()`. `batch_read_piece` returns the chunk whenever batch is on and there is no layer split (`batch_read.hpp:22-28`), which on Metal is always, even with no slot active. Between pieces the slots decode for `decode_share` (0.5) of the piece's time.
 
-Today `Prefill::chunk()` (`prefill.cpp:1379`, its only caller is `generate.cpp:11585`) returns `impl_->T = o.prefill_chunk`, which is 8192 with `--prefill auto` (`prefill.cpp:1089`; `generate.cpp:541`, `:2041-2049`). That causes two problems:
-- **(a) Long stalls.** A Metal piece of 8192 rows stops every decoding slot for many seconds.
-- **(b) Different kernels for a short tail.** A last piece shorter than 32 rows runs through `prompt_run_rows`' window path (`run()+commit()` in T ≤ 8 windows). With `--batch 0` the same rows run as `pc_chunk` inside one `Window::prompt` call. Outputs can then differ for lengths 8192k+1..31.
+Today `Prefill::chunk()` (`prefill.cpp:1379`, its only caller is `generate.cpp:11585`) returns `impl_->T = o.prefill_chunk`. With `--prefill auto` that is 8192 on CUDA (`prefill.cpp:1089`; `generate.cpp:541`, `:2041-2049`), but **1024 on Metal**: the Metal expert cache (64 slots) has nothing to lend the prompt path, so `generate.cpp:7512` (`o.prefill_chunk = 1024;   // nothing lendable`) sets it; the engine log says "the prompt path allocates its own buffers (too few cache slots to borrow)". (Corrected after the G1/P1 review: the first version said 8192 for Metal.) That causes two problems:
+- **(a) Pieces off the prompt path's own boundaries.** `Window::prompt` reads in 2048-row chunks; 1024-row pieces cut every read at other boundaries, so a read runs a different `pc_chunk` sequence with and without `--batch`.
+- **(b) Different kernels for a short tail.** A last piece shorter than 32 rows runs through `prompt_run_rows`' window path (`run()+commit()` in T ≤ 8 windows). With `--batch 0` the same rows run as `pc_chunk` inside one `Window::prompt` call. Outputs can then differ for lengths 1024k+1..31 (8192k+1..31 at CUDA's chunk).
 
 Fix (G1; Metal-only):
 - `Prefill::chunk()` returns `window_prompt_chunk()` when it is > 0:
   - non-streamed: 2048, `Window::prompt`'s own chunk;
   - streamed: `pg_->MT`, 4096 on a Mac with 96 GiB or more.
   
-  Pieces then start at the same `a0` and fall on the prompt path's own chunk boundaries, and each stall is 4x shorter.
+  Pieces then start at the same `a0` and fall on the prompt path's own chunk boundaries. Each stall is about 2x longer than with today's 1024-row pieces (the first version said 4x shorter, against 8192 rows that Metal never used); E1 measures the slots' tok/s during a long read.
 - `read_part` merges a last piece shorter than `window_prompt_min_rows()` into the previous one. That is 32 non-streamed (`STRATA_METAL_PROMPT_MIN`) and 64 streamed (`STRATA_METAL_PROMPT_GEMM_MIN`).
 - With both, a read's `pc_chunk` (or `prompt_chunk`) sequence is identical with and without `--batch`. Example: 8208 tokens are read as pieces 2048, 2048, 2048, 2064, and `prompt()` splits the last into 2048 + 16, exactly as the single `--batch 0` call does.
 - A BYIELD stops at a piece boundary `a0 + k*C`, and the resumed read continues from it, so boundaries stay aligned.
 - Batch windows between pieces touch no sequence-0 state.
-- With `STRATA_METAL_PROMPT=window`, or streamed with `STRATA_METAL_PROMPT_GEMM=0`, both hooks return 0. `Prefill::chunk()` then keeps `impl_->T`, a multiple of 8, so the T ≤ 8 windows stay aligned, and no tail rule applies.
+- With `STRATA_METAL_PROMPT=window`, or streamed with `STRATA_METAL_PROMPT_GEMM=0`, both hooks return 0. `Prefill::chunk()` then keeps `impl_->T` (1024 on Metal), a multiple of 8, so the T ≤ 8 windows stay aligned, and no tail rule applies.
 
 ### 1.7 Expected speed (acceptance targets, short contexts of 2K or less)
 
@@ -674,13 +674,18 @@ Not changed:
 - **G3, after the `init_slots` block** (`:7975-7987`), under the guard:
 
 ```cpp
-        if (o.batch > 0 && ver.n_slots() < o.batch) {   // EN2: as many slot sequences as fit (window_init_slots)
-            std::fprintf(stderr, "strata serve: --batch %d: %d slot sequences fit in memory%s\n", o.batch, ver.n_slots(),
-                         ver.n_slots() < 2 ? "; --batch is off" : "");
-            o.batch = ver.n_slots() < 2 ? 0 : ver.n_slots();
-            if (o.batch == 0) bslot_ss.clear(); else bslot_ss[0].resize((size_t) o.batch);
+        if (o.batch > 0) {   // EN2: as many slot sequences as fit (window_init_slots) - the window's count too
+            const int got = std::min(ver.n_slots(), strata::metal_engine::window_slots());
+            if (got < o.batch) {
+                ... "%d slot sequences fit in memory" (or, when the verifier holds more than the window, "the Metal
+                    window holds %d slot sequences (the verifier %d: batch slots not built in this engine)") ...
+                o.batch = got < 2 ? 0 : got;
+                if (ver.n_slots() <= got) { if (o.batch == 0) bslot_ss.clear(); else bslot_ss[0].resize((size_t) o.batch); }
+            }
         }
 ```
+
+  - `window_slots()` (corrected after the G1/P1 review): before V1, `Verifier::init_slots` takes the CUDA path through the shims on Metal, so `ver.n_slots() == o.batch` while the window has no sequence; the stub `window_seq_copy` then fails every admission and a concurrent request ended at its first token (`BADM 0`). With the window's count, a build without V1 turns `--batch` off instead. With V1 the two counts are equal. A verifier that kept slots the window lacks keeps its shells (no buffers), so its `slots_` never dangles.
 
   - With fewer than 2, the window allocated nothing and no `Seq` holds an owner, so clearing leaves nothing dangling.
   - With 2 ≤ got < asked, only sessions no `Seq` owns are freed.
@@ -742,7 +747,7 @@ int64_t Prefill::chunk() const { return impl_->T; }
 #endif
 ```
 
-  Its only caller is `generate.cpp:11585`, and it matters only when `batch_read_piece` returns a piece (`--batch > 0`), so solo reads are unchanged.
+  Its only caller is `generate.cpp:11585`, and it matters only when `batch_read_piece` returns a piece (`--batch > 0`), so solo reads are unchanged. When the hooks return 0 (`STRATA_METAL_PROMPT=window`, streamed with `STRATA_METAL_PROMPT_GEMM=0`, or the S0 stubs) `impl_->T` is 1024 on Metal (1.6), not 8192.
 
 ### 3.9 `src/core/session.cpp`
 
@@ -784,7 +789,7 @@ If the cache is enabled later, the remaining items must land together:
 - New helpers:
 
 ```python
-    VISION_SOLO_WAIT_S = float(os.environ.get("STRATA_VISION_SOLO_WAIT_S") or 300)
+    VISION_SOLO_WAIT_S = _seconds_env("STRATA_VISION_SOLO_WAIT_S", 300.0)   # a bad value ("5m"): 300 and one warning; >= 1 s
 
     def _vision_batched(self) -> bool:
         """EN2: the engine's batch slots take requests with pictures (BGENI).  The Metal engine says batch_vision=0
@@ -830,6 +835,7 @@ If the cache is enabled later, the remaining items must land together:
   - The `alone` test (`:1514-1515`) becomes `alone = not any(self.slot_busy) and (vsolo or (self.waiting == 0 and self.solo_waiting == 0))` and `if alone and (left > 1 or vsolo):`.
   - In that branch, before `_send`: `if vwait: with self.slot_cv: vwait = False; self.solo_waiting = max(0, self.solo_waiting - 1); self.slot_cv.notify_all()`.
   - The `_control` call (`:1537`) uses `stop_when=None if vsolo else others`, so a request with pictures is never STOPped and re-sent as BGENI.
+  - **Picture waiters** (corrected after the G1/P1 review; the first version exempted only the picture request's own `stop_when`). `vsolo` is computed before the first `_take_control`, which takes `vision=vsolo`: such a request counts in `self.vision_waiting` as well as `self.waiting`, and its prompt length stays out of `wait_lens`. `others()` and the text `alone` test count `self.waiting - self.vision_waiting`, and `_shorter_waiting` never sees it. Otherwise a solo text request that is answering is STOPped and re-sent as BGEN (or its long read BYIELDs) for a request that will not take the slot, which then waits for that whole slot answer, decoded without MTP and with solo-again off. Now the picture's GENI follows the text request's DONE.
   - After its DONE, at the start of the `if slot is None:` block: `if vsolo: return`. It is never promoted to a slot.
   - In the `finally` (`:1746`), beside the `admit_wait` cleanup: `if vwait: with self.slot_cv: self.solo_waiting = max(0, self.solo_waiting - 1); self.slot_cv.notify_all()`.
 - **Why this cannot deadlock:**
@@ -839,12 +845,13 @@ If the cache is enabled later, the remaining items must land together:
   - New admissions only fail to claim a slot and wait without the lines, as today (`:1576-1611`).
   - Solo-again is off while `solo_waiting > 0`, so no slot holder turns into a control-line holder.
 - **Why it cannot starve:** no new slot is claimed while it waits, and the wait is bounded by `STRATA_VISION_SOLO_WAIT_S` (default 300 s; a busy slot's answer can run longer than a minute at 8 rows), then `GpuBusy(retry_after=5)`. `GpuBusy` is already raised mid-generator on the BGEN refusal path (`:1664-1665`).
+  - Not streamed, that is a 503 with `Retry-After: 5`. Streamed, the 200 and the SSE headers are already out, so the stream ends with an error event that carries the hint: OpenAI `{"error": {"code": "server_busy", "retry_after": 5, ...}}` then `[DONE]`, Anthropic `event: error` with `overloaded_error` and `retry_after`, Responses `response.failed` saying "retry after 5 s". Before this, a mid-stream `GpuBusy` (the #1994 path too) fell through to the handler's outer 503 branch, which wrote a second HTTP response into the stream.
 - **Cost:** while the request with pictures decodes alone (`stop_when=None`), text requests wait for the control lines, for at most its `max_tokens`.
 - The server reads `--batch` from the engine args (`:899-902`). Everything else (`BT`, `BDONE`, `BADM`, `YIELDED`, `ERR`, INFO) comes from the shared `generate.cpp`.
 
 **`setup_mac.py`:**
 - `ap.add_argument("--parallel", type=int, default=None, help="EN2: up to N requests (2..8) decode together in the engine's batch slots")` in `main` (`:486-498`).
-- After `cfg["env"] = ...` (`:674`): `if a.parallel and a.parallel >= 2: cfg["parallel"] = a.parallel`.
+- After `cfg["env"] = ...` (`:674`): `carry_parallel(cfg, a.parallel, cfg_path)`: `--parallel N` (N >= 2) writes N, `--parallel 1` removes the key, and without `--parallel` a full setup (`--setup`, `--update`), which writes the config anew, keeps the earlier config's `"parallel"` and says so. The quick-start path (an installed setup) takes `--parallel N` into its config too (`set_parallel`). `--batch N` is an alias.
 - The server's existing `parallel_args` (`server.py:2609-2630`, applied in `engine_args` `:2573` for every backend) turns it into `--batch N`. `engine_args` in setup_mac is unchanged. The default writes nothing, so the feature stays opt-in.
 
 ### 3.13 Build files
@@ -947,7 +954,7 @@ It starts `serve/server.py --engine strata --config <cfg>` with `"parallel": N` 
 
 Parity prompts share the same chat header and differ from the first content token, and each server first gets one throwaway request. That way every prompt read starts at the same reused prefix on both servers, and the prompt chunk boundaries match.
 
-1. **Parity.** N = 2, 4 and 8 concurrent greedy requests (`temperature 0`, `max_tokens 256`; prompts of 50, 900, 2100, 8208 (4·2048+16) and 20000 tokens). Each output must be token-identical to the same prompt sent alone to a `--batch 0` server. The solo reference uses MTP `--spec 2`, so this also checks that MTP and batch outputs agree.
+1. **Parity.** N = 2, 4 and 8 concurrent greedy requests (`temperature 0`, `max_tokens 256`; prompts of 50, 900, 1040 (1024+16), 2100, 8208 (4·2048+16 = 8·1024+16) and 20000 tokens). 1040 and 8208 leave a 16-row tail at both the 1024-row fallback chunk and the 2048-row window chunk, so they show the tail rule (G9) at work. Each output must be token-identical to the same prompt sent alone to a `--batch 0` server. The solo reference uses MTP `--spec 2`, so this also checks that MTP and batch outputs agree.
 2. **Paths.** Exercise each of these and check outputs stay identical:
    - Park.
    - BYIELD: a 20K prompt, then a 50-token one arrives.
@@ -955,7 +962,9 @@ Parity prompts share the same chat header and differ from the first content toke
    - Slot-cache second turn.
    - BSTOP or cancel mid-slot.
    - A request with pictures while slots are busy and a read is BYIELD-parked: it waits, then runs solo with no deadlock and no BGENI, and new text requests queue behind it.
-   - `STRATA_VISION_SOLO_WAIT_S=5` with a long slot answer: the client gets the GpuBusy error with retry-after 5.
+   - A solo text request is answering when a request with pictures arrives: no STOP, no BYIELD, no BGEN; the picture's GENI follows the text request's DONE.
+   - `STRATA_VISION_SOLO_WAIT_S=5` with a long slot answer: the client gets the GpuBusy error with retry-after 5 (not streamed: 503 + `Retry-After`; streamed: the error event's `retry_after`, 3.12).
+   - Solo speed with `--batch 8` and no slot active against `--batch 0`, several runs each with the same prompts (the G1 runs saw about 79-93 tok/s against 104, already in S0; suspects: `ver.init` with `max_t = max(o.spec, o.batch)`, the 1024-row pieces, `share_pool` false with `--batch`).
 3. **Throughput.** 1, 2, 4 and 8 clients with 256-token answers. Report aggregate tok/s and the engine's window ms. Targets are in 1.7.
 4. **Solo-again against staying in the slot.** Two requests start together; one ends at 32 tokens and the other runs to 1024. Measure the long one's tail tok/s with `STRATA_METAL_SOLO_AGAIN=1` and `=0` (engine env, through the config's `env`). If solo-again is slower, flip the default in G7 to 0 and say so in the docs.
 5. **Memory.** The process footprint after the first 20K-token prompt and at 8 busy slots stays under the cap `init_slots` printed. The log shows the prompt buffers made before the measurement.
@@ -1062,6 +1071,14 @@ All 11 issues were checked against the code at `17461ae`. Every one is valid in 
       - counts the request in `solo_waiting`, which gates `pick_slot`, `_may_go_solo` and the text `alone` test;
       - bounds the wait with `STRATA_VISION_SOLO_WAIT_S`, then raises `GpuBusy(retry_after=5)`.
     - The default is 300 s rather than 60 s, because a busy slot's answer can take longer than a minute at 8 rows.
+
+### G1/P1 implementation review (2026-10-15)
+
+Corrections folded in above:
+- 1.6 and R1: on Metal `impl_->T` is 1024 with `--prefill auto` (nothing lendable), not 8192; the tail cases are 1024k+1..31; W1's 2048-row pieces double each stall instead of cutting it by 4. 1040 joins the E1 parity set.
+- 3.8 G3: shrink on `min(ver.n_slots(), window_slots())`, so a build without V1 turns `--batch` off instead of ending concurrent requests at their first token.
+- 3.12: picture waiters stay out of `wait_lens` and out of `others()` (`vision_waiting`); `STRATA_VISION_SOLO_WAIT_S` is parsed defensively; a mid-stream `GpuBusy` ends the stream with a retry hint; a full setup keeps an earlier `"parallel"`.
+- 5.3: the solo speed with `--batch 8` and no slot active is an E1 measurement (not verified in G1).
 
 Also fixed while verifying, not raised by reviewers:
 - `setup_mac.py` writes `cfg["parallel"]` and reuses `parallel_args`, instead of appending `--batch` in its own `engine_args`.

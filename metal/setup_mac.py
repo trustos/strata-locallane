@@ -482,6 +482,42 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
     return subprocess.call(cmd)
 
 
+def apply_parallel(cfg: dict, n: int | None) -> dict:
+    """EN2, opt-in: --parallel N (N >= 2) puts "parallel": N in a run config; N <= 1 takes the key out (one request at
+    a time); None (not given) leaves the config as it is.  serve/server.py's parallel_args turns the key into the
+    engine's --batch N (engine_args here is unchanged)."""
+    if n is None:
+        return cfg
+    if n >= 2:
+        cfg["parallel"] = n
+    else:
+        cfg.pop("parallel", None)
+    return cfg
+
+
+def carry_parallel(cfg: dict, n: int | None, cfg_path: Path) -> dict:
+    """A full setup (--setup, --update) writes the config anew.  Without --parallel, a "parallel" the earlier config at
+    `cfg_path` had (written by a quick-start --parallel, say) is kept, and said, so a re-run does not turn batch mode
+    off without a word; --parallel 1 takes it out.  Then apply_parallel."""
+    if n is None:
+        try:
+            old = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("parallel")
+        except (OSError, ValueError, AttributeError):
+            old = None
+        if isinstance(old, int) and not isinstance(old, bool) and old >= 2:
+            S.ok(f"{cfg_path.name}: kept \"parallel\": {old} from the earlier config (--parallel 1 turns it off)")
+            n = old
+    return apply_parallel(cfg, n)
+
+
+def set_parallel(cfg_path: Path, n: int) -> None:
+    """--parallel N given to an installed setup (the quick start path): its config takes apply_parallel's change."""
+    cfg = apply_parallel(json.loads(cfg_path.read_text(encoding="utf-8-sig")), n)
+    S.write_config(cfg_path, cfg)
+    S.ok(f"{cfg_path.name}: " + (f"up to {n} requests decode together (\"parallel\": {n})" if n >= 2
+                                 else "one request at a time (no \"parallel\")"))
+
+
 # ------------------------------------------------------------------------------------------------ main
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -505,6 +541,9 @@ def main(argv=None) -> int:
     ap.add_argument("--build", action="store_true", help="build the engine again even when it is current")
     ap.add_argument("--vision", choices=["yes", "no"],
                     help="let the model read images (the image encoder on the GPU, built here; default: asked, no)")
+    ap.add_argument("--parallel", "--batch", dest="parallel", type=int, default=None,
+                    help="EN2: up to N requests (2..8) decode together in the engine's batch slots (written to the "
+                         "config as \"parallel\": N; 1 turns it off; default: one request at a time)")
     a, rest = ap.parse_known_args(argv)
     if rest:
         S.warn("not used on a Mac: " + " ".join(rest))
@@ -515,6 +554,8 @@ def main(argv=None) -> int:
 
     have = mac_configs()
     if have and not (a.setup or a.model or a.check or a.no_start or a.update or a.build):
+        if a.parallel is not None:          # --parallel N on an existing install: the config takes it, then it starts
+            set_parallel(have[0], a.parallel)
         return start(have[0], a.port, a.browser is not False)
 
     # ---- 1. the Mac
@@ -672,6 +713,8 @@ def main(argv=None) -> int:
     port = a.port or 8080
     cfg = mac_config(exe, engine_args(pack, shards, rt, ctx, stream, info["ram_gb"]), pack, f"{fam['name']}-{model.lower()}", tag, port)
     cfg["env"] = {"STRATA_METAL_STREAM": "1" if stream else "0"}   # the engine follows setup's measured choice
+    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    carry_parallel(cfg, a.parallel, cfg_path)   # EN2, opt-in: "parallel": N (N >= 2), or the earlier config's; else none
     if vision == "yes":
         cfg["args"] += ["--vision"]
         cfg["vision"] = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
@@ -684,7 +727,6 @@ def main(argv=None) -> int:
         cfg["draft_vocab"] = a.draft_vocab
     if a.browser is not None:
         cfg["open_browser"] = a.browser
-    cfg_path = ROOT / f"strata-{tag.lower()}.json"
     S.write_config(cfg_path, cfg)
     script = S.write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     S.ok(f"start script: {script.name}")
