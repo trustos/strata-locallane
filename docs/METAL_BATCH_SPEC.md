@@ -94,6 +94,10 @@ A single buffer offset cannot place both the plane rows (stride n) and the sum r
 Constants 25 and 26 are unused in every `.metal` file today; the used ones are 0-9, 20, 22, 23 and 24. An undefined constant is 0, which is what every existing pipeline gets:
 - Row 0 of a batch uses the existing solo pipelines (`"gdn_step#1"`, `"qsa_merge"`).
 - Rows s ≥ 1 use `"gdn_step#1#r<s>"` and `"qsa_merge#r<s>"`.
+- The row base has no bound in the kernels: row base + tokens must stay within the MAXT rows of a plane, or the
+  dispatch silently writes the next plane or the sums. So W2 builds them only as `Constants().i(2, 1).i(25, s)`
+  (key `"gdn_step#1#r<s>"`) and `Constants().i(26, s)` (key `"qsa_merge#r<s>"`, dispatched at grid.y = 1 with
+  `am.n_tok = MAXT`), with `assert(s >= 1 && s < MAXT)` where they are created.
 
 The unfused GDN path (`STRATA_METAL_FUSE=0`) also works unchanged: `gdn_step` writes raw rows `t+ROW0` of `yg_`, then the single `xprep` over MAXT rows (`:599-607`) prepares them.
 
@@ -338,7 +342,9 @@ After `:16` (`constant int GDN_NTOK [[function_constant(2)]];`) add:
 
 ```metal
 // GDN_ROW0 (function constant 25): the activation row this dispatch's token 0 writes - a batch window's row s runs
-// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window)
+// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window).
+// Valid only with GDN_ROW0 + GDN_NTOK <= MAXT (the rows of a plane): nothing checks it here, so a batch row base is
+// built only as GDN_NTOK = 1 with 1 <= s < MAXT ("gdn_step#1#r<s>"); past that it silently writes the next plane
 constant int GDN_ROW0 [[function_constant(25)]];
 constant int gdn_row0 = is_function_constant_defined(GDN_ROW0) ? GDN_ROW0 : 0;
 ```
@@ -356,7 +362,8 @@ After `:37` add:
 
 ```metal
 // QSA_ROW0 (function constant 26): the prepared-activation row qsa_merge's token 0 writes (a batch window's row s);
-// undefined = 0
+// undefined = 0.  Valid only with QSA_ROW0 + grid.y <= a.n_tok (the plane stride in rows): nothing checks it here, so
+// a batch row base is dispatched only at grid.y = 1 with a.n_tok = MAXT and 1 <= s < MAXT ("qsa_merge#r<s>")
 constant int QSA_ROW0 [[function_constant(26)]];
 constant uint qsa_row0 = is_function_constant_defined(QSA_ROW0) ? uint(QSA_ROW0) : 0u;
 ```

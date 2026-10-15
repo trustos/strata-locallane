@@ -15,7 +15,9 @@
 
 constant int GDN_NTOK [[function_constant(2)]];
 // GDN_ROW0 (function constant 25): the activation row this dispatch's token 0 writes - a batch window's row s runs
-// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window)
+// its sequence's own one-token step (window_batch.inc) and writes row s; undefined = 0 (every other window).
+// Valid only with GDN_ROW0 + GDN_NTOK <= MAXT (the rows of a plane): nothing checks it here, so a batch row base is
+// built only as GDN_NTOK = 1 with 1 <= s < MAXT ("gdn_step#1#r<s>"); past that it silently writes the next plane
 constant int GDN_ROW0 [[function_constant(25)]];
 constant int gdn_row0 = is_function_constant_defined(GDN_ROW0) ? GDN_ROW0 : 0;
 

@@ -36,7 +36,8 @@ constant int QSA_NTOK [[function_constant(3)]];
 constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
 // QSA_ROW0 (function constant 26): the prepared-activation row qsa_merge's token 0 writes (a batch window's row s);
-// undefined = 0
+// undefined = 0.  Valid only with QSA_ROW0 + grid.y <= a.n_tok (the plane stride in rows): nothing checks it here, so
+// a batch row base is dispatched only at grid.y = 1 with a.n_tok = MAXT and 1 <= s < MAXT ("qsa_merge#r<s>")
 constant int QSA_ROW0 [[function_constant(26)]];
 constant uint qsa_row0 = is_function_constant_defined(QSA_ROW0) ? uint(QSA_ROW0) : 0u;
 
