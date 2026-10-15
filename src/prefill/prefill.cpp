@@ -108,6 +108,7 @@ bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionSt
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
+#include "../../metal/src/engine/window_batch.h"   // EN2: window_prompt_chunk (Prefill::chunk)
 #endif
 
 namespace strata::prefill {
@@ -1376,7 +1377,16 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     return true;
 }
 
+#if defined(STRATA_GPU_METAL)
+// EN2: the window's own prompt chunk when its prompt path runs (2048 rows wrapped, the prompt GEMMs' rows streamed), so
+// the --batch pieces (read_part, the only caller) fall on the boundaries one call would read; else the init chunk
+int64_t Prefill::chunk() const {
+    const int64_t c = strata::metal_engine::window_prompt_chunk();
+    return c > 0 ? c : impl_->T;
+}
+#else
 int64_t Prefill::chunk() const { return impl_->T; }
+#endif
 
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
