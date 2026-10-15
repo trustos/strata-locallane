@@ -301,7 +301,19 @@ std::optional<HostMemoryReading> sample_host_memory() {
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return {};
     const uint64_t page = (uint64_t) vm_page_size;
     const uint64_t free_pages = vs.free_count > vs.speculative_count ? vs.free_count - vs.speculative_count : 0;
+#if defined(STRATA_GPU_METAL)
+    // Only the file cache above the floor macOS keeps (vm.vm_page_filecache_min, in pages): below it macOS compresses
+    // or swaps anonymous memory instead of dropping file pages (metal/src/engine/arena_budget.h, "Why a cap at all").
+    // On the 128 GB M5 Max that floor is 26.7 GB; with fewer file-backed pages than that, nothing of the file cache is
+    // given, and the reading is the free and purgeable pages alone.  An unreadable floor counts as 0 (the old reading).
+    unsigned long long keep_pages = 0;   // zeroed 8 bytes hold it whether macOS gives 4 or 8 (this Mac: 8)
+    size_t keep_len = sizeof keep_pages;
+    if (sysctlbyname("vm.vm_page_filecache_min", &keep_pages, &keep_len, nullptr, 0) != 0) keep_pages = 0;
+    const uint64_t above_floor = vs.external_page_count > keep_pages ? vs.external_page_count - keep_pages : 0;
+    const uint64_t cache = std::min<uint64_t>((uint64_t) vs.inactive_count + vs.speculative_count, above_floor);
+#else
     const uint64_t cache = std::min<uint64_t>((uint64_t) vs.inactive_count + vs.speculative_count, vs.external_page_count);
+#endif
     uint64_t phys = 0;
     size_t len = sizeof phys;
     std::optional<uint64_t> total;
