@@ -80,6 +80,8 @@ bool window_copy_logits(void* w, int t, float* host);
 }  // namespace strata::metal_engine
 // EN2: the window's batch slots (init_slots, run_slot_rows, commit_slot_prefixes, copy_logits go there on Metal)
 #include "../../metal/src/engine/window_batch.h"
+// Metal sampling (docs/METAL_SAMPLING_SPEC.md): a sampled row drawn again on the host from the window's logits row
+#include "../../metal/src/engine/window_sample.h"
 #endif
 
 namespace strata::core {
@@ -578,8 +580,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sampling_.temperature = 0.0f;
 #if defined(STRATA_GPU_METAL)
     if (metal_ == nullptr) metal_ = strata::metal_engine::window_create();
-    return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
-                                             err);
+    if (!strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
+                                           err))
+        return false;
+    if (strata::metal_engine::sampling_on()) strata::metal_engine::window_sample_prepare(metal_);   // sampling spec 6.3
+    return true;
 #endif
     if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT || max_t > strata::kernels::cpu::MAXT) {
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
@@ -2241,9 +2246,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     (void) user;
     // EN2: copy_logits reads this window's rows (window_copy_logits), not a batch window's - but only once it ran: a
     // refused window (e.g. a batch window still uncommitted) changed nothing, and commit_slots must still reach it
-    const bool ok = strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
-    if (ok) last_batch_ = false;
-    return ok;
+    if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    last_batch_ = false;
+    // Metal sampling (METAL_SAMPLING_SPEC.md 3.1): a sampled request's rows are drawn again on the host from this
+    // window's logits, row t at Philox(seed, pos0 + t); greedy rows keep the GPU argmax.  A failure returns false
+    // and leaves the batch state alone.
+    if (head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f) {
+        if (!strata::metal_engine::sampling_on()) {
+            strata::metal_engine::sampling_off_note();
+        } else {
+            for (int t = 0; t < T; ++t)
+                if (!strata::metal_engine::window_sample_row(metal_, t, sampling_, (uint64_t) pos0 + (uint64_t) t,
+                                                             hist_d_, hist_len_, &out[t], err))
+                    return false;
+        }
+    }
+    return true;
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
