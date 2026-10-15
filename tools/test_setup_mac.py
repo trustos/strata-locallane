@@ -157,6 +157,33 @@ class Parallel(unittest.TestCase):
                 self.assertNotIn("parallel", json.loads(cfg.read_text()))
             self.assertEqual(started, [cfg] * 5)
 
+    def test_a_full_setup_keeps_the_earlier_configs_parallel(self):
+        """--setup / --update write the config anew: without --parallel the earlier config's "parallel" is kept (and
+        said); --parallel N replaces it, --parallel 1 takes it out; no earlier config (or none with the key): none."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-q2_0.json"
+            said = []
+            with mock.patch.object(M.S, "ok", side_effect=said.append):
+                self.assertEqual(M.carry_parallel({"exe": "x"}, None, cfg), {"exe": "x"})       # no earlier config
+                cfg.write_text(json.dumps({"exe": "old", "parallel": 4}), encoding="utf-8")
+                self.assertEqual(M.carry_parallel({"exe": "x"}, None, cfg), {"exe": "x", "parallel": 4})
+                self.assertEqual(len(said), 1)
+                self.assertIn('"parallel": 4', said[0])
+                self.assertEqual(M.carry_parallel({"exe": "x"}, 3, cfg), {"exe": "x", "parallel": 3})
+                self.assertEqual(M.carry_parallel({"exe": "x"}, 1, cfg), {"exe": "x"})
+                cfg.write_text(json.dumps({"exe": "old"}), encoding="utf-8")
+                self.assertEqual(M.carry_parallel({"exe": "x"}, None, cfg), {"exe": "x"})
+                cfg.write_text("not json", encoding="utf-8")
+                self.assertEqual(M.carry_parallel({"exe": "x"}, None, cfg), {"exe": "x"})
+                cfg.write_text(json.dumps({"parallel": True}), encoding="utf-8")
+                self.assertEqual(M.carry_parallel({"exe": "x"}, None, cfg), {"exe": "x"})
+            self.assertEqual(len(said), 1)
+        src = Path(M.__file__).read_text(encoding="utf-8")       # the full setup path goes through it
+        self.assertIn("carry_parallel(cfg, a.parallel, cfg_path)", src)
+        self.assertLess(src.index("carry_parallel(cfg, a.parallel, cfg_path)"), src.index("S.write_config(cfg_path, cfg)\n    script"))
+
 
 class Vision(unittest.TestCase):
     def test_the_projector_is_pinned_and_the_encoder_builds_with_metal(self):

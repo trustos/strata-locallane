@@ -495,6 +495,21 @@ def apply_parallel(cfg: dict, n: int | None) -> dict:
     return cfg
 
 
+def carry_parallel(cfg: dict, n: int | None, cfg_path: Path) -> dict:
+    """A full setup (--setup, --update) writes the config anew.  Without --parallel, a "parallel" the earlier config at
+    `cfg_path` had (written by a quick-start --parallel, say) is kept, and said, so a re-run does not turn batch mode
+    off without a word; --parallel 1 takes it out.  Then apply_parallel."""
+    if n is None:
+        try:
+            old = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("parallel")
+        except (OSError, ValueError, AttributeError):
+            old = None
+        if isinstance(old, int) and not isinstance(old, bool) and old >= 2:
+            S.ok(f"{cfg_path.name}: kept \"parallel\": {old} from the earlier config (--parallel 1 turns it off)")
+            n = old
+    return apply_parallel(cfg, n)
+
+
 def set_parallel(cfg_path: Path, n: int) -> None:
     """--parallel N given to an installed setup (the quick start path): its config takes apply_parallel's change."""
     cfg = apply_parallel(json.loads(cfg_path.read_text(encoding="utf-8-sig")), n)
@@ -698,7 +713,8 @@ def main(argv=None) -> int:
     port = a.port or 8080
     cfg = mac_config(exe, engine_args(pack, shards, rt, ctx, stream, info["ram_gb"]), pack, f"{fam['name']}-{model.lower()}", tag, port)
     cfg["env"] = {"STRATA_METAL_STREAM": "1" if stream else "0"}   # the engine follows setup's measured choice
-    apply_parallel(cfg, a.parallel)         # EN2, opt-in: "parallel": N (N >= 2); the default writes nothing
+    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    carry_parallel(cfg, a.parallel, cfg_path)   # EN2, opt-in: "parallel": N (N >= 2), or the earlier config's; else none
     if vision == "yes":
         cfg["args"] += ["--vision"]
         cfg["vision"] = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
@@ -711,7 +727,6 @@ def main(argv=None) -> int:
         cfg["draft_vocab"] = a.draft_vocab
     if a.browser is not None:
         cfg["open_browser"] = a.browser
-    cfg_path = ROOT / f"strata-{tag.lower()}.json"
     S.write_config(cfg_path, cfg)
     script = S.write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     S.ok(f"start script: {script.name}")
