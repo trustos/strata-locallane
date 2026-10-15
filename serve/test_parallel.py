@@ -1138,6 +1138,39 @@ class ParallelService(unittest.TestCase):
             self.assertEqual(headers.get("Retry-After"), "5")
         self.assertEqual(self.chat("text again")["choices"][0]["message"]["content"], "ok, done.")
 
+    def test_a_cuda_engine_refusing_a_streamed_request_for_good_ends_the_stream_with_the_hint(self):
+        """#1994: the streamed busy handling is not the Metal engine's own.  An engine whose INFO has neither
+        batch_vision nor solo_again (CUDA) that keeps refusing a streamed request's BGEN ("no such free slot") while
+        another request runs: the request waits, its 200 and SSE headers go out with the first heartbeat, and the
+        GpuBusy after the last retry ends the stream with the error event (code server_busy, retry_after 5) - never a
+        second HTTP response written into it - and no slot stays busy."""
+        self.start(2)
+        self.engine.SLOT_PARK_S = 0.05
+        e = self.engine
+        self.assertNotIn("batch_vision", e.info)
+        self.assertNotIn("solo_again", e.info)
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        self.wait_until(lambda: any(x.split()[0] == "GEN" for x in self.log_lines()), what="the first request to run")
+        body = {"messages": [{"role": "user", "content": "BUSYALL hello"}], "max_tokens": 8, "stream": True,
+                "reasoning_effort": "none"}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            code, text = r.status, r.read().decode()
+        long.join(30)
+        self.assertEqual(code, 200)
+        self.assertNotIn("HTTP/1.", text)
+        events = [json.loads(x[6:]) for x in text.split("\n\n") if x.startswith("data: {")]
+        self.assertEqual(events[-1]["error"]["code"], "server_busy", text)
+        self.assertEqual(events[-1]["error"]["retry_after"], 5, text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"), text)
+        self.assertIn("REFUSED", self.log.read_text())
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.wait_until(lambda: not any(e.slot_busy), what="the slots to be free")
+        self.assertEqual(self.chat("fine again")["choices"][0]["message"]["content"], "ok, done.")
+
     def test_pictures_go_to_a_slot_when_the_engine_does_not_say_otherwise(self):
         """An engine whose INFO has neither batch_vision nor solo_again (CUDA): a request with pictures beside a busy
         slot is admitted to a free one as BGENI, as before."""
