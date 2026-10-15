@@ -390,6 +390,12 @@ private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
     bool ple_on_ = false;
     int last_T_ = 0;
+    int64_t last_pos0_ = 0;          // the last window's first cell (commit's tail repair)
+    // A verify window's QSA indexer tails before it ran (12 layers x 4 slots x 128), for commit's repair: the raw-key
+    // tail is a ring of 4 (slot = cell % 4, qsa.metal qsa_prep), and the window's rows append in order, so a rejected
+    // draft past the next block boundary overwrites the slot of a kept cell of the block still being filled.
+    std::vector<float> tsnap_;
+    bool tail_repair_ = !(std::getenv("STRATA_METAL_TAIL_REPAIR") && std::string(std::getenv("STRATA_METAL_TAIL_REPAIR")) == "0");
     double last_gpu_ms_ = 0;
     int last_n_disp_ = 0;
     int32_t last_tokens_[MAXT] = {};
@@ -549,7 +555,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * 12288); kcur_ = A(4 * MAXT * 512); vcur_ = A(4 * MAXT * 512);
-    iqr_ = A(4 * MAXT * 512); ikr_ = A(4 * MAXT * 128); qcur_ = A(4 * MAXT * 24 * 256); qidx_ = A(4 * MAXT * 4 * 128);
+    // ikr_: a slice per QSA layer (12), kept until commit (its tail repair)
+    iqr_ = A(4 * MAXT * 512); ikr_ = A(4 * MAXT * 128 * 12); qcur_ = A(4 * MAXT * 24 * 256); qidx_ = A(4 * MAXT * 4 * 128);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * 2051); part_ = A(4 * (size_t) MAXT * 65 * 24 * 258);
     cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * 10240);
@@ -795,11 +802,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         nb_ = true;
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, 512, ntok);
         nb_ = true;
-        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, ntok);
+        const size_t ikr_off = (size_t) qi * MAXT * 128 * 4;   // this QSA layer's raw indexer keys (kept for commit)
+        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, ntok, ikr_off);
         QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
         mtl::Dispatch d;
         d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
-        d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_), mtl::Arg::B(ikr_),
+        d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_), mtl::Arg::B(ikr_, ikr_off),
                   mtl::Arg::B(W_, T(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(b + "attn_k_norm.weight").offset),
                   mtl::Arg::B(W_, T(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, T(b + "indexer.k_norm.weight").offset),
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), mtl::Arg::B(kq_[(size_t) qi]),
@@ -1090,6 +1098,10 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
     win_head_ = head;
+    if (head && Tn > 1 && tail_repair_) {   // the tails before a verify window (commit's repair)
+        tsnap_.resize(tail_.size() * 4 * 128);
+        for (size_t j = 0; j < tail_.size(); ++j) std::memcpy(tsnap_.data() + j * 4 * 128, tail_[j].ptr, 4 * 128 * 4);
+    }
     auto hit = wcache_.find(key);
     if (hit != wcache_.end()) {
         // the same window shape: only the positions change (QSA's cells, the score grid)
@@ -1447,6 +1459,7 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     last_head_ = head;
     for (int t = 0; t < Tn; ++t) out[t] = head ? tokout_.as<int32_t>()[t] : -1;
     last_T_ = Tn;
+    last_pos0_ = pos0;
     for (int t = 0; t < Tn; ++t) last_tokens_[t] = tokens[t];
     static const bool trace = std::getenv("STRATA_METAL_TRACE") != nullptr;
     if (trace && head) {
@@ -1588,6 +1601,23 @@ bool Window::commit(int n_keep, std::string& err) {
                 cx_->run_graph(ds);
             }
             hp_ = 1 - hp_;
+        }
+    }
+    if (last_T_ > 1 && last_head_ && n_keep < last_T_ && tail_repair_ && tsnap_.size() == tail_.size() * 4 * 128) {
+        // the QSA indexer tails: the kept cells of the block being filled get their raw keys back (E1: a T=4 window at
+        // 4261 kept 2 rows, its rejected row 4264 took cell 4260's slot, block 1065 was pooled from it when 4263 ran
+        // again, and a QSA selection flipped ten tokens on: the answer depended on the drafts).  The rows past the
+        // kept prefix need nothing: their K/V, pooled block and slots are written again when those cells run, before
+        // anything reads them (a pooled block is read only once complete; `dead` is cell 0's).  A kept cell of this
+        // window: its raw key from the window (ikr_, this layer's slice); one before it: the tail as it was.
+        const int64_t e = last_pos0_ + n_keep, b0 = e & ~(int64_t) 3;
+        for (size_t j = 0; j < tail_.size(); ++j) {
+            float* tl = tail_[j].as<float>();
+            for (int64_t c = b0; c < e; ++c) {
+                const float* src = c >= last_pos0_ ? ikr_.as<float>() + ((size_t) j * MAXT + (size_t) (c - last_pos0_)) * 128
+                                                   : tsnap_.data() + (j * 4 + (size_t) (c & 3)) * 128;
+                std::memcpy(tl + (size_t) (c & 3) * 128, src, 128 * 4);
+            }
         }
     }
     strata::core::SessionState& ss = *ss_;
