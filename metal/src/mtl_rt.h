@@ -97,6 +97,12 @@ public:
     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
     double run_graph(const std::vector<Dispatch>& ds);
+    // run_graph in two command buffers so the GPU starts before the host has encoded the whole list: the first holds
+    // about ds.size() / head dispatches (ending before a dispatch with `barrier`), committed as soon as it is encoded;
+    // the rest is encoded while the GPU runs it.  Same dispatches, same order, same barriers (the command buffer
+    // boundary is one more: the buffers are hazard-tracked).  head <= 1 or a short list: run_graph.  Returns the GPU
+    // time from the first buffer's start to the last one's end, in seconds.
+    double run_graph_split(const std::vector<Dispatch>& ds, int head);
     // run_graph in segments: the dispatches [cuts[s-1], cuts[s]) are one concurrent encoder; after segment s (for
     // s < cuts.size()) the GPU signals a shared event and waits until the host has run at_cut(s) - the host's turn
     // between two parts of one committed command buffer (the SSD-streaming handshake: the routing is read, the

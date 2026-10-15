@@ -496,7 +496,8 @@ class Server:
         self.run, self.name, self.parallel, self.vision = run, name, parallel, vision
         self.dir = run.out / name
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.engine_env = {"STRATA_METAL_TRACE": "1", **(engine_env or {})}
+        self.engine_env = {"STRATA_METAL_TRACE": "1", **dict(x.split("=", 1) for x in run.a.engine_env),
+                           **(engine_env or {})}
         self.server_env = {"STRATA_BATCH_TRACE": "1", **(server_env or {})}
         self.extra_args = list(extra_args)
         self.proc = None
@@ -1096,13 +1097,18 @@ def short_set(p: Prompts, n: int, base: int) -> list:
             for i in range(n)]
 
 
-def stage_throughput(run: Run) -> None:
-    st = "throughput"
+def stage_tputshort(run: Run) -> None:
+    """throughput's short-context part alone (for A/B runs of the window time)."""
+    stage_throughput(run, short_only=True)
+
+
+def stage_throughput(run: Run, short_only: bool = False) -> None:
+    st = "tputshort" if short_only else "throughput"
     p = run.prompts
     rows = []
-    data = {"rows": rows}
+    data = {"rows": rows, "engine_env": run.a.engine_env}
     b8_answers = {}
-    with Server(run, "tput-b8", 8) as srv:
+    with Server(run, "tput-b8" if not short_only else f"tputshort-{len(run.results['stages'])}", 8) as srv:
         srv.throwaway()
         em0 = srv.elog.mark()
         for n in (1, 2, 4, 8):
@@ -1118,6 +1124,10 @@ def stage_throughput(run: Run) -> None:
         got = data["short_window_ms"].get(s)
         run.check(st, f"short contexts: the S={s} window within +10% of spec 1.7 ({target} ms -> {target * 1.1:.1f})",
                   got is not None and got <= target * 1.1, {"median_ms": got, "agg_tok_s": round(s * 1000 / got, 1) if got else None})
+    if short_only:
+        run.results["stages"][f"{st}-{len(run.results['stages'])}"] = data
+        run.save()
+        return
 
     # long contexts: the first 20K prompt (footprint after it), then ~32K contexts sharing a 31.5K system prompt
     system = p.fit(31500, lambda k, pad: [{"role": "system", "content": "Papa reference.\n\n" + p.text(4000, k) + pad}])
@@ -1375,9 +1385,9 @@ def stage_solospeed(run: Run) -> None:
 
 
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
-          "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed}
+          "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 900,
-          "solospeed": 240}
+          "solospeed": 240, "tputshort": 90}
 
 
 def main() -> None:
@@ -1396,6 +1406,7 @@ def main() -> None:
     ap.add_argument("--agent-stagger", type=float, default=2.0)
     ap.add_argument("--sa-reps", type=int, default=2)
     ap.add_argument("--solo-reps", type=int, default=2)
+    ap.add_argument("--engine-env", action="append", default=[], metavar="K=V", help="an engine setting for every server")
     a = ap.parse_args()
     run = Run(a)
 

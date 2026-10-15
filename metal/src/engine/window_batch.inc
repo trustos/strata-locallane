@@ -699,7 +699,14 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
         if (kind == 2) d.grid[0] = (uint32_t) (((ps[row] + 1) / 4 + 1 + 7) / 8);
     }
     seg_T_ = S;
-    last_gpu_ms_ = 1000.0 * run_ds(bc.c);   // plain, or segmented at the layers' cuts (SSD streaming)
+    // plain: in two command buffers, the GPU starting on the first ~1/STRATA_METAL_BATCH_SPLIT of the dispatches while
+    // the host encodes the rest (E1: the ~1 ms encode of 1179-1617 dispatches otherwise comes before the GPU's
+    // 14-43 ms; 0 or 1 = one buffer, as run_ds); segmented at the layers' cuts with SSD streaming
+    static const int split = [] {
+        const char* e = std::getenv("STRATA_METAL_BATCH_SPLIT");
+        return e ? std::atoi(e) : 8;
+    }();
+    last_gpu_ms_ = 1000.0 * (stream_ ? run_ds(bc.c) : cx_->run_graph_split(bc.c.ds, split));
     last_n_disp_ = (int) bc.c.ds.size();
     {   // STRATA_METAL_KPROF_BATCH=S (test tooling; it reruns the window's dispatches: the answers after it are WRONG)
         static const int kt = std::getenv("STRATA_METAL_KPROF_BATCH") ? std::atoi(std::getenv("STRATA_METAL_KPROF_BATCH")) : 0;

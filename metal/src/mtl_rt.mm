@@ -265,6 +265,37 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
     }
 }
 
+double Context::run_graph_split(const std::vector<Dispatch>& ds, int head) {
+    if (head <= 1 || ds.size() < 64) return run_graph(ds);
+    size_t cut = ds.size() / (size_t) head;
+    while (cut < ds.size() && !ds[cut].barrier) ++cut;   // the first buffer ends where a barrier would be anyway
+    if (cut == 0 || cut >= ds.size()) return run_graph(ds);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cbs[2];
+        size_t i = 0;
+        for (int p = 0; p < 2; ++p) {
+            const size_t end = p == 0 ? cut : ds.size();
+            cbs[p] = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cbs[p] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            const size_t first = i;
+            for (; i < end; ++i) {
+                if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[i]);
+            }
+            [enc endEncoding];
+            [cbs[p] commit];
+        }
+        [cbs[1] waitUntilCompleted];
+        [cbs[0] waitUntilCompleted];   // done before the second (one queue, in order): returns at once
+        for (int p = 0; p < 2; ++p)
+            if (cbs[p].status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cbs[p].error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+        return cbs[1].GPUEndTime - cbs[0].GPUStartTime;
+    }
+}
+
 double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, void (*at_cut)(void*, int),
                               void* user) {
     @autoreleasepool {
