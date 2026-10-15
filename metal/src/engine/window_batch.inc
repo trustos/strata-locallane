@@ -701,6 +701,11 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     seg_T_ = S;
     last_gpu_ms_ = 1000.0 * run_ds(bc.c);   // plain, or segmented at the layers' cuts (SSD streaming)
     last_n_disp_ = (int) bc.c.ds.size();
+    {   // STRATA_METAL_KPROF_BATCH=S (test tooling; it reruns the window's dispatches: the answers after it are WRONG)
+        static const int kt = std::getenv("STRATA_METAL_KPROF_BATCH") ? std::atoi(std::getenv("STRATA_METAL_KPROF_BATCH")) : 0;
+        static int seen = 0;
+        if (kt == S && ++seen == 20 && !stream_) bkprof(bc.c.ds, S);
+    }
     for (int s = 0; s < S; ++s) {
         const SeqView v = view(sq[s]);
         *v.hp = 1 - *v.hp;   // each row committed its token in the step: its sequence's conv history turned
@@ -723,6 +728,58 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
                      last_gpu_ms_, last_n_disp_, sel ? ", selecting" : "");
     }
     return true;
+}
+
+// the batch window's GPU time per kernel class (kprof's classes: the pipeline, a gemv by its weight's role), each class
+// run alone; dispatches of a class that sat beside each other in the window (the per-row dispatches of one stage) stay
+// beside each other, the rest is serialized.  Also the window's distinct experts in its last layer (the plan's groups)
+void Window::bkprof(const std::vector<mtl::Dispatch>& ds, int S) {
+    const int groups = plan_.as<int>()[0];
+    std::map<const mtl::Pipeline*, std::string> pname;
+    for (const auto& [k, v] : pcache_) pname[&v] = k.substr(0, k.find('#'));
+    std::map<uint64_t, std::string> tname;
+    for (const auto& [k, v] : f_.tensors) {
+        std::string n = k;
+        if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
+        tname[v.offset] = n;
+    }
+    std::map<size_t, std::string> q8name;
+    for (const auto& [k, v] : q8off_) {
+        std::string n = k;
+        if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
+        q8name[v] = n;
+    }
+    std::map<std::string, std::vector<mtl::Dispatch>> by;
+    std::map<std::string, size_t> last;
+    for (size_t i = 0; i < ds.size(); ++i) {
+        const mtl::Dispatch& d = ds[i];
+        std::string c = pname.count(d.p) ? pname[d.p] : "?";
+        if (!d.args.empty() && d.args[0].buf == &W_ && tname.count(d.args[0].off) && c.rfind("moe_", 0) != 0)
+            c += " " + tname[d.args[0].off];
+        else if (!d.args.empty() && d.args[0].buf == &Q8_) c += " " + (q8name.count(d.args[0].off) ? q8name[d.args[0].off] : std::string("Q8"));
+        mtl::Dispatch x = d;
+        x.barrier = !(last.count(c) && last[c] + 1 == i && !d.barrier);
+        last[c] = i;
+        by[c].push_back(x);
+    }
+    auto med = [&](const std::vector<mtl::Dispatch>& v) {
+        std::vector<double> t;
+        for (int i = 0; i < 7; ++i) t.push_back(1000.0 * cx_->run_graph(v));
+        std::sort(t.begin(), t.end());
+        return t[3];
+    };
+    const double all = med(ds);
+    std::vector<std::pair<double, std::string>> rows;
+    double sum = 0;
+    for (const auto& [c, v] : by) {
+        const double m = med(v);
+        sum += m;
+        rows.push_back({m, c + " x" + std::to_string(v.size())});
+    }
+    std::sort(rows.rbegin(), rows.rend());
+    std::fprintf(stderr, "strata metal kprof: batch window S=%d, %zu dispatches, GPU %.3f ms, %d experts in the last layer; "
+                 "classes alone sum %.3f ms:\n", S, ds.size(), all, groups, sum);
+    for (const auto& [m, c] : rows) std::fprintf(stderr, "strata metal kprof: %8.3f ms %5.1f%%  %s\n", m, 100.0 * m / sum, c.c_str());
 }
 
 bool Window::commit_batch(const int* keep, std::string& err) {

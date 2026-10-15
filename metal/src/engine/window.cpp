@@ -319,6 +319,7 @@ private:
     double bms_ = 0;              // the last batch window's time, host included
     void batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel);
     void build_batch(BCached& b, int S, bool sel);
+    void bkprof(const std::vector<mtl::Dispatch>& ds, int S);   // STRATA_METAL_KPROF_BATCH=S (test tooling)
     int solo_windows() const { int n = 0; for (int t = 1; t <= MAXT; ++t) n += win_n_[t]; return n; }
     SeqView view(int q);
     void flush_fold();
