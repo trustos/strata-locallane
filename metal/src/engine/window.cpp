@@ -115,6 +115,19 @@ struct Act {
 
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// A conversation checkpoint's indexer part per QSA layer, in the portable layout (CC, #2502 B2; window_batch.h
+// window_seq_checkpoint_save): the tail's slots 0..2 (slot k = cell 4b + k of the block being filled; slot 3, the
+// block's last cell, is written before the block is pooled, the only read of the tail) and CUDA's block position.
+constexpr size_t kCkptTail = 3 * 128 * 4, kCkptBlockPos = sizeof(int32_t);
+// c.block_pos for `layers` QSA layers: the first cell of the last completed block of c.ids.size() cells (CUDA's
+// idx_block_pos after the indexer appended them; 0 before the first block completes).  Never read back on Metal.
+void ckpt_block_pos(strata::core::ConversationCheckpoint& c, size_t layers) {
+    const int64_t n = (int64_t) c.ids.size();
+    const int32_t bp = n >= 4 ? (int32_t) ((n / 4 - 1) * 4) : 0;
+    c.block_pos.resize(layers * kCkptBlockPos);
+    for (size_t j = 0; j < layers; ++j) std::memcpy(c.block_pos.data() + j * kCkptBlockPos, &bp, kCkptBlockPos);
+}
+
 }  // namespace
 
 // the prompt chain's state (prompt_chain.inc): kernel libraries, the variant, buffers for chunks of C rows
@@ -171,6 +184,8 @@ public:
     bool seq_reset(int q, std::string& err);
     bool seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c, std::string& err);
     bool seq_checkpoint_restore(int q, const strata::core::ConversationCheckpoint& c, std::string& err);
+    // the K/V behind a session's QSA state or the draft layer's (window_kv_of; the conversation snapshots, CC)
+    int kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err);
     // one window of S rows, row s one token of sequence seqs[s] at cell pos[s] (greedy: out[s]); committed by
     // commit_batch, whose rows' logits copy_logits_batch reads until the next window
     bool run_batch(const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
@@ -1514,20 +1529,21 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
         cx_->run_graph(ds);
         pend_fold_ = 0;
     }
-    const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = kCkptTail, dsz = 4 * 128;
     c.gdn.resize(gst_.size() * (gs + hs));
     for (size_t i = 0; i < gst_.size(); ++i) {
         std::memcpy(c.gdn.data() + i * (gs + hs), gst_[i].ptr, gs);
         std::memcpy(c.gdn.data() + i * (gs + hs) + gs, ghist_[hp_][i].ptr, hs);
     }
     c.ple.assign((const uint8_t*) pleHist_.ptr, (const uint8_t*) pleHist_.ptr + 4 * 9 * 10240);
+    // the portable layout (window_batch.h window_seq_checkpoint_save): tail slots 0..2, a block position per layer
     c.tails.resize(tail_.size() * ts);
     c.dead.resize(dead_.size() * dsz);
     for (size_t j = 0; j < tail_.size(); ++j) {
         std::memcpy(c.tails.data() + j * ts, tail_[j].ptr, ts);
         std::memcpy(c.dead.data() + j * dsz, dead_[j].ptr, dsz);
     }
-    c.block_pos.clear();
+    ckpt_block_pos(c, tail_.size());
     return true;
 }
 
@@ -1554,9 +1570,10 @@ void Window::reset() {
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
     if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
-    const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = kCkptTail, dsz = 4 * 128;
     if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) 4 * 9 * 10240 ||
-        c.tails.size() != tail_.size() * ts || c.dead.size() != dead_.size() * dsz) {
+        c.tails.size() != tail_.size() * ts || c.dead.size() != dead_.size() * dsz ||
+        c.block_pos.size() != tail_.size() * kCkptBlockPos) {
         err = "metal window: the checkpoint is not this engine's (sizes differ)";
         return false;
     }
@@ -1568,7 +1585,7 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     }
     std::memcpy(pleHist_.ptr, c.ple.data(), c.ple.size());
     for (size_t j = 0; j < tail_.size(); ++j) {
-        std::memcpy(tail_[j].ptr, c.tails.data() + j * ts, ts);
+        std::memcpy(tail_[j].ptr, c.tails.data() + j * ts, ts);   // slots 0..2; slot 3 is written before it is read
         std::memcpy(dead_[j].ptr, c.dead.data() + j * dsz, dsz);
     }
     return true;

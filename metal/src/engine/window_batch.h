@@ -32,6 +32,7 @@
 namespace strata::core {
 struct SessionState;
 struct ConversationCheckpoint;
+struct QsaState;
 }  // namespace strata::core
 
 namespace strata::metal_engine {
@@ -95,12 +96,54 @@ bool window_seq_copy_kv(int from_seq, int to_seq, int64_t upto, std::string& err
 /// ple_token = -1.  K/V cells are not cleared (they are rewritten before they are read).
 bool window_seq_reset(int seq, std::string& err);
 
-/// window_checkpoint_save / _restore for any sequence.  The byte layout is identical for every sequence (c.gdn, c.ple,
-/// c.tails at 2048 B per QSA layer, c.dead, c.block_pos empty), so a checkpoint taken in one sequence restores into
-/// another.  Sequence 0 keeps today's behaviour exactly: save applies the pending fold first, restore drops it.
-/// Restore does not set the owner's ple_prev (conversation_checkpoint_restore does, from c.ids).
+/// window_checkpoint_save / _restore for any sequence.  The byte layout is identical for every sequence, so a
+/// checkpoint taken in one sequence restores into another, and it is the portable one (conversation_state.cpp
+/// conversation_state_sizes, which the conversation snapshots validate against; CC, #2502 B2):
+///  - c.gdn: per GDN layer the recurrence, then the current conv history;
+///  - c.ple: the PLE history;
+///  - c.tails: 1536 B per QSA layer, the indexer tail's slots 0..2 (the raw keys of the cells of the block being
+///    filled).  Slot 3 is not kept: the block's last cell writes it before the block is pooled, the only read;
+///  - c.dead: 512 B per QSA layer;
+///  - c.block_pos: 4 B per QSA layer, CUDA's idx_block_pos (the first cell of the last completed block: (n/4 - 1) * 4
+///    for n = c.ids.size() >= 4, else 0).  The Metal kernels keep no such counter: it is written for the layout and
+///    never read back.
+/// Restore requires those sizes (else "the checkpoint is not this engine's (sizes differ)") and writes slots 0..2 of
+/// each tail; slot 3 keeps what it held.  Sequence 0 keeps today's behaviour otherwise: save applies the pending fold
+/// first, restore drops it.  Restore does not set the owner's ple_prev (conversation_checkpoint_restore does, from
+/// c.ids).
 bool window_seq_checkpoint_save(int seq, strata::core::ConversationCheckpoint& c, std::string& err);
 bool window_seq_checkpoint_restore(int seq, const strata::core::ConversationCheckpoint& c, std::string& err);
+
+/// CC (the conversation cache on Metal, #2502 B4): the K/V behind a QSA state, which on Metal lives in the window's
+/// buffers, not in the state's own pools (the session's are allocated by session_init in the --kv format, fp16 by
+/// default, and never written).  Layout of each buffer (shared storage: the pointers are host addresses):
+///  - k, v: int8 codes [cell][kv head (2)][256];
+///  - k_scale, v_scale: fp16 [cell][kv head][4] (one per 64 values);
+///  - pooled: the indexer's pooled keys, f32 [row][128] (row b = cells 4b..4b+3), nullptr for the draft layer.
+/// So a snapshot's INT8 layout (conversation_snapshot.cpp) copies a prefix of cells as a prefix of bytes.
+struct WindowKv {
+    void* k = nullptr;
+    void* v = nullptr;
+    void* k_scale = nullptr;
+    void* v_scale = nullptr;
+    void* pooled = nullptr;
+    int64_t cells = 0;         ///< the cells each K/V buffer holds (the window's cell count)
+    int64_t pooled_rows = 0;   ///< the rows `pooled` holds (cells / 4 + 2); 0 for the draft layer
+};
+
+/// The window's K/V behind `st`:
+///  - one of the QSA states a sequence's owner owns (owner->qsa_states[qsa_ord0, qsa_ord0 + qsa_alloc)): the main
+///    session's are sequence 0's buffers, a slot owner's its sequence's (ordinal k = QSA layer k of the window);
+///  - the draft layer's state (window_mtp_kv_bind): the draft layer's K/V (no pooled rows).
+/// Returns 1 with `out` filled; 0 when `st` is none of them, or the window is not up (the caller then keeps the state's
+/// own buffers, as on CUDA); -1 with `err` when a batch window is not committed, or for the draft layer's state when
+/// the window has not loaded the draft layer.  Reads nothing on the GPU; the caller copies between window calls.
+int window_kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err);
+
+/// The draft layer's QSA state (MtpDrafter::kv_state(), src/core/mtp.cpp's Metal branch of load) - only compared by
+/// address, never read here, so a drafter gone (nullptr unbinds) leaves nothing to dangle.  May be called before the
+/// window exists (the drafter loads first).
+void window_mtp_kv_bind(const strata::core::QsaState* st);
 
 /// One batch window.  Row s is token tokens[s] of sequence seqs[s] at cell pos[s] (the caller guarantees that sequence
 /// holds cells [0, pos[s])).
