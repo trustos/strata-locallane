@@ -12,6 +12,10 @@
 #include <system_error>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>      // host_statistics64: the memory macOS can give
+#include <sys/sysctl.h>     // hw.memsize
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -286,6 +290,23 @@ std::optional<HostMemoryReading> sample_host_memory() {
     return combine(std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+#elif defined(__APPLE__)
+    // #2502: macOS had no reading, so the guard refused every park.  What macOS gives without compressing or swapping,
+    // the Metal engine's rule (arena_avail, metal/src/engine/arena_budget.h): free and purgeable pages and the clean file
+    // cache - inactive and speculative pages, at most the file-backed ones (other programs' inactive anonymous memory is
+    // freed only by compressing or swapping it).  free_count includes the speculative pages (vm_stat prints free -
+    // speculative), so they are counted once, with the file cache.
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return {};
+    const uint64_t page = (uint64_t) vm_page_size;
+    const uint64_t free_pages = vs.free_count > vs.speculative_count ? vs.free_count - vs.speculative_count : 0;
+    const uint64_t cache = std::min<uint64_t>((uint64_t) vs.inactive_count + vs.speculative_count, vs.external_page_count);
+    uint64_t phys = 0;
+    size_t len = sizeof phys;
+    std::optional<uint64_t> total;
+    if (sysctlbyname("hw.memsize", &phys, &len, nullptr, 0) == 0 && phys != 0) total = phys;
+    return combine((free_pages + vs.purgeable_count + cache) * page, total, CgroupScan{}, memory_limit_bytes());
 #else
     return {};
 #endif

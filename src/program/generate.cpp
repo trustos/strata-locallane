@@ -8181,10 +8181,16 @@ int main(int argc, char** argv) {
                 c.engine_version = STRATA_VERSION;
 #if defined(STRATA_USE_HIP)
                 c.backend = "hip";
+#elif defined(STRATA_GPU_METAL)
+                c.backend = "metal";   // #2502: Metal's files were labelled "cuda", so either build would take the other's
 #else
                 c.backend = "cuda";
 #endif
+#if defined(STRATA_GPU_METAL)
+                c.kv = "int8";         // the Metal window keeps int8 K/V whatever --kv says
+#else
                 c.kv = o.kv;
+#endif
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;
                 c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
