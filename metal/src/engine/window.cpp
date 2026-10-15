@@ -23,6 +23,9 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "window_batch.h"
+#include "window_sample.h"
+#include "host_sampler.h"
+#include "strata/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -45,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }   // metal/src/gpu/runtime.cpp
+namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); void* host_view(const void* device_pointer); }   // metal/src/gpu/runtime.cpp
 
 namespace strata::metal_engine {
 
@@ -179,6 +182,11 @@ public:
     bool batch_pending() const { return bpending_; }
     int64_t prompt_piece_rows() const;   // window_prompt_chunk
     int64_t prompt_piece_min() const;    // window_prompt_min_rows
+    // ---- sampling (window_sample.inc; docs/METAL_SAMPLING_SPEC.md 6.2): a sampled row drawn again on the host from
+    // the last window's logits row (solo: lm_ row `row` of a head window, row < last_T_), with its own scratch
+    hs::Scratch smp_;
+    bool sample_row(int row, bool batch, const hs::Params& p, uint64_t counter, const int32_t* hist, int hist_len,
+                    int32_t* tok, std::string& err);
 
 private:
     const gguf::Tensor& T(const std::string& name) const {
@@ -2761,6 +2769,7 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 
 #include "prompt_chain.inc"
 #include "window_batch.inc"
+#include "window_sample.inc"
 
 }  // namespace strata::metal_engine
 namespace strata::gpu { void* host_view(const void* device_pointer); }
