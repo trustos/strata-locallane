@@ -25,6 +25,7 @@
 #include "window_batch.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -139,6 +140,17 @@ public:
     // the prompt through mac-kern's prompt kernels (prompt_chain.inc)
     bool prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
+    // ---- batch slots (window_batch.inc): sequences 1..n beside the window's own (sequence 0)
+    int init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err);
+    int n_slots() const { return (int) seqs_.size(); }
+    int seq_of(const strata::core::SessionState* ss) const;
+    bool seq_copy(int from, int to, int64_t upto, bool state, std::string& err);   // state=false: K/V only
+    bool seq_reset(int q, std::string& err);
+    bool seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c, std::string& err);
+    bool seq_checkpoint_restore(int q, const strata::core::ConversationCheckpoint& c, std::string& err);
+    bool batch_pending() const { return bpending_; }
+    int64_t prompt_piece_rows() const;   // window_prompt_chunk
+    int64_t prompt_piece_min() const;    // window_prompt_min_rows
 
 private:
     const gguf::Tensor& T(const std::string& name) const {
@@ -259,6 +271,40 @@ private:
     };
     std::map<int, Cached> wcache_;
     std::vector<std::pair<int, int>>* rec_ = nullptr;
+    // ---- batch slots (window_batch.inc; docs/METAL_BATCH_SPEC.md 1.1): sequence 0 is the members above (gst_ ...
+    // pleHist_, hp_; owner ss_), unchanged; slot b is sequence b + 1, a heap Seq of the same buffers
+    struct Seq {
+        std::vector<mtl::Buffer> gst, ghist[2];                          // 36 each, sizes as init's
+        std::vector<mtl::Buffer> kq, vq, ksc, vsc, tail, dead, pooled;   // 12 each
+        mtl::Buffer pleHist;                                             // 4*9*10240 B
+        int hp = 0;                                                      // its conv-history parity (ghist[hp] is current)
+        strata::core::SessionState* owner = nullptr;                     // the slot's SessionState (ple_prev lives there)
+    };
+    struct SeqView {   // uniform access to sequence 0 (member addresses) and to the slots
+        std::vector<mtl::Buffer>* gst;
+        std::vector<mtl::Buffer>* ghist[2];
+        std::vector<mtl::Buffer> *kq, *vq, *ksc, *vsc, *tail, *dead, *pooled;
+        mtl::Buffer* pleHist;
+        int* hp;
+        strata::core::SessionState* owner;
+    };
+    struct RowBind {   // the buffers batch row s's cached dispatches read (refilled by struct copy before each window)
+        std::vector<mtl::Buffer> gst, gin, gout;                         // 36: gst, ghist[hp], ghist[1-hp]
+        std::vector<mtl::Buffer> kq, vq, ksc, vsc, tail, dead, pooled;   // 12
+        mtl::Buffer pleHist;
+    };
+    std::vector<std::unique_ptr<Seq>> seqs_;   // seqs_[q-1] is sequence q; filled once by init_slots, never freed
+    RowBind rb_[MAXT];                         // vectors sized once in init_slots (36/12), never resized afterwards
+    bool slots_asked_ = false;                 // init_slots ran (once only, whatever it allocated)
+    bool bpending_ = false;                    // a batch window ran and is not committed (every state writer refuses)
+    int brows_ = 0;
+    int bseq_[MAXT] = {};
+    int32_t btok_[MAXT] = {};
+    SeqView view(int q);
+    void flush_fold();
+    ArenaMem mem_reading();
+    static uint64_t seq_bytes_maxc(int64_t maxc);
+    int selftest();
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
     bool stream_ = false, st_pred_ = false;
@@ -949,6 +995,7 @@ void Window::ple_cpu(int Tn) {
 }
 
 bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
@@ -1374,6 +1421,7 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
 }
 
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     (void) err;
     if (pend_fold_ > 0) {   // the last commit's fold first: the checkpoint is the state after it
         std::vector<mtl::Dispatch> ds;
@@ -1400,6 +1448,7 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 }
 
 void Window::reset() {
+    if (bpending_) { std::fprintf(stderr, "strata metal: reset refused: a batch window is not committed\n"); return; }
     pend_fold_ = 0;
     last_T_ = 0;
     auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
@@ -1420,6 +1469,7 @@ void Window::reset() {
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
     if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) 4 * 9 * 10240 ||
         c.tails.size() != tail_.size() * ts || c.dead.size() != dead_.size() * dsz) {
@@ -1858,6 +1908,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
@@ -1906,6 +1957,7 @@ void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
 // host picking and dequantizing.  The embedding rows: the catch-up's at memb_ rows 0..a-1, draft 0's at row a.
 bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                        float min_p, int* n_drafts, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     (void) Tn;
     mrope_sync(p, a + max_steps + 1);
@@ -2017,9 +2069,8 @@ bool Window::prompt_gemm_on(int64_t n) const {
     return on && n >= mn && pg_ != nullptr;
 }
 
-bool Window::prompt_gemm_init(std::string& err) {
-    if (pg_) return true;
-    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+// the prompt-GEMM path's chunk rows (prompt_gemm_init; window_prompt_chunk reads it too)
+static int prompt_gemm_chunk(bool stream) {
     const char* ec = std::getenv("STRATA_METAL_PROMPT_CHUNK");
     // Streaming: every chunk makes one pass over the layer's experts that are not in the arena, so a longer chunk
     // streams each expert fewer times. M5 Max, UD-Q5, warm: 1024 -> 700 tok/s at 4K, 2048 -> 920, 4096 -> 1,100 (32K the
@@ -2029,7 +2080,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     size_t plen = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : 1024;
-    const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+    return std::max(64, ec ? std::atoi(ec) : (stream ? stream_chunk : 2048)) / 64 * 64;
+}
+
+bool Window::prompt_gemm_init(std::string& err) {
+    if (pg_) return true;
+    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+    const int C = prompt_gemm_chunk(stream_);
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
@@ -2107,6 +2164,7 @@ bool Window::prompt_gemm_init(std::string& err) {
 }
 
 bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err) {
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     PromptGemm& p = *pg_;
     p.meta.as<uint32_t>()[2] = p.gu_v3 ? NFF / (32 * 4) : NFF / 64;
     p.meta.as<uint32_t>()[5] = p.dn_v3 ? N / (64 * 2) : N / 64;

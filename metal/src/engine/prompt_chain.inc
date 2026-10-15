@@ -391,12 +391,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     return true;
 }
 
+// the prompt chain's chunk rows (Window::prompt; init_slots makes the prompt buffers at it, window_prompt_chunk reads it)
+static int prompt_chunk_cap() {
+    const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
+    return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
+}
+
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [] {
-        const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
-        return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
-    }();
+    if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
+    static const int C = prompt_chunk_cap();
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = 0;
