@@ -1084,6 +1084,60 @@ class ParallelService(unittest.TestCase):
             e.slot_claims.discard(0)
         self.assertEqual(self.chat("text again")["choices"][0]["message"]["content"], "ok, done.")
 
+    def test_a_busy_refusal_after_a_streamed_answer_began_carries_the_retry_hint(self):
+        """#1994 / EN2: GpuBusy raised once a streamed answer's 200 and SSE headers are out (a request with pictures
+        that waited STRATA_VISION_SOLO_WAIT_S; the batch slots taken) cannot be a 503 any more: the stream ends with an
+        error event that carries the hint (OpenAI: code server_busy, retry_after; Anthropic: overloaded_error;
+        Responses: response.failed), never a second HTTP response written into it.  Not streamed: 503 + Retry-After."""
+        self.start(2)
+
+        def busy(ids, max_new, sampling, cancel, embeddings=None):
+            yield None                                    # a heartbeat: the wait has begun
+            raise GpuBusy("the engine's batch slots take text only and are still busy; try again in a moment",
+                          retry_after=5)
+
+        def post(path, body, headers=()):
+            req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", **dict(headers)})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.status, dict(r.headers), r.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read().decode()
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(self.engine, "generate", busy):
+            code, _, body = post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "stream": True,
+                                                          "reasoning_effort": "none"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            events = [json.loads(x[6:]) for x in body.split("\n\n") if x.startswith("data: {")]
+            self.assertEqual(events[-1]["error"]["code"], "server_busy", body)
+            self.assertEqual(events[-1]["error"]["retry_after"], 5, body)
+            self.assertTrue(body.rstrip().endswith("data: [DONE]"), body)
+
+            code, _, body = post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 8, "stream": True},
+                                 {"anthropic-version": "2023-06-01"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            last = body.strip().split("\n\n")[-1].split("\n")
+            self.assertEqual(last[0], "event: error", body)
+            err = json.loads(last[1][6:])["error"]
+            self.assertEqual((err["type"], err["retry_after"]), ("overloaded_error", 5), body)
+
+            code, _, body = post("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 16,
+                                                   "stream": True})
+            self.assertEqual(code, 200)
+            self.assertNotIn("HTTP/1.", body)
+            last = body.strip().split("\n\n")[-1].split("\n")
+            self.assertEqual(last[0], "event: response.failed", body)
+            self.assertIn("retry after 5 s", json.loads(last[1][6:])["response"]["error"]["message"], body)
+
+            code, headers, body = post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8,
+                                                                "reasoning_effort": "none"})
+            self.assertEqual(code, 503, body)
+            self.assertEqual(headers.get("Retry-After"), "5")
+        self.assertEqual(self.chat("text again")["choices"][0]["message"]["content"], "ok, done.")
+
     def test_pictures_go_to_a_slot_when_the_engine_does_not_say_otherwise(self):
         """An engine whose INFO has neither batch_vision nor solo_again (CUDA): a request with pictures beside a busy
         slot is admitted to a free one as BGENI, as before."""

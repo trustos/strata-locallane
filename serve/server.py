@@ -5853,6 +5853,18 @@ def make_handler(svc: Service):
                   if shared else "[strata] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
+        def _busy_error(self, e) -> dict:
+            """#1994 / EN2: a refusal worth retrying (GpuBusy: the batch slots are busy; a request with pictures that
+            waited STRATA_VISION_SOLO_WAIT_S for text-only slots) raised after a streamed answer's 200 and SSE headers
+            went out: no 503 and no Retry-After header can be sent any more, so the error event carries the hint
+            (`retry_after`, seconds) instead of a second HTTP response written into the stream."""
+            ra = getattr(e, "retry_after", None)
+            err = {"type": "server_error", "code": "server_busy", "message": str(e)}
+            if ra:
+                err["retry_after"] = int(ra)
+            self._note(error=err)
+            return err
+
         def _sse(self):
             self._note(http_status=200)
             self.send_response(200)
@@ -5966,6 +5978,9 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: the hint in the error event
+                err = {"error": self._busy_error(e)}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
@@ -6065,6 +6080,10 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: response.failed says so
+                ra = getattr(e, "retry_after", None)
+                self._responses_failed(asm, str(e) + (f" (retry after {int(ra)} s)" if ra else ""), "server_error",
+                                       send)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -6185,6 +6204,10 @@ def make_handler(svc: Service):
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except (GpuBusy, EngineStarting) as e:           # retryable, after the 200: Anthropic's overloaded_error
+                err = {"type": "error", "error": {**self._busy_error(e), "type": "overloaded_error"}}
+                err["error"].pop("code", None)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler
