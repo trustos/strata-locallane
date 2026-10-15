@@ -8,6 +8,10 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#if defined(STRATA_GPU_METAL)
+// CC (#2502 B4): window_kv_of - on Metal the K/V lives in the decode window, not in the QSA states' pools
+#include "../../metal/src/engine/window_batch.h"
+#endif
 
 namespace strata::core {
 namespace {
@@ -16,6 +20,38 @@ struct Layout {
     int64_t cells, pooled_rows, page_size;
     size_t data, scales, pooled, value_data, value_scales;
 };
+#if defined(STRATA_GPU_METAL)
+// The main session's QSA states, each batch slot owner's and the draft layer's stand for K/V in the Metal decode
+// window (window_batch.h WindowKv: int8 codes [cell][kv head][head_dim], fp16 scales [cell][kv head][head_dim / 64],
+// pooled indexer keys f32 [row][idx_dim] - exactly the INT8 snapshot layout's bytes, cells in order), while their own
+// pools are the --kv format's (fp16 by default) and never written.  window_state describes such a state's window
+// buffers as an unrotated, unstreamed INT8 state in `out` (a fresh QsaState); layout, pools and valid then read that
+// description, so every K/V snapshot function moves the window's bytes.  Its cells: the state's own, at most the
+// window's.  1: `out` describes the window's K/V; 0: not a window state (the window not up, or a state it does not
+// hold: the state's own buffers, as on CUDA); -1: the window refuses (error set).
+int window_state(const QsaState& st, QsaState& out, std::string& error) {
+    strata::metal_engine::WindowKv w;
+    const int m = strata::metal_engine::window_kv_of(&st, w, error);
+    if (m <= 0) return m;
+    if (st.kv_mode != 0) {
+        error = "conversation snapshot: a streamed or ring K/V state on the Metal window";
+        return -1;
+    }
+    const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+    out.kv_int8 = true;
+    out.k_q = static_cast<int8_t*>(w.k);
+    out.v_q = static_cast<int8_t*>(w.v);
+    out.k_scale = static_cast<uint16_t*>(w.k_scale);
+    out.v_scale = static_cast<uint16_t*>(w.v_scale);
+    out.idx_pooled = static_cast<float*>(w.pooled);
+    out.idx_pooled_rows = w.pooled_rows;
+    out.n_pages = w.cells / page;
+    out.n_slots = out.n_pages;
+    out.max_cells = std::min<int64_t>(st.max_cells, out.n_pages * page);
+    out.kv_mode = 0;
+    return 1;
+}
+#endif
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
@@ -27,6 +63,14 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 }
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    {
+        QsaState w{};
+        const int m = window_state(st, w, error);
+        if (m < 0) return false;
+        if (m > 0) return layout(w, g, upto, index, l, error);
+    }
+#endif
     if (!valid_extent(st, upto, error)) return false;
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
@@ -73,6 +117,15 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+#if defined(STRATA_GPU_METAL)
+    {
+        QsaState w{};
+        std::string error;
+        const int m = window_state(st, w, error);
+        if (m < 0) return {nullptr, nullptr, nullptr, nullptr, nullptr};   // the copies then fail: missing state buffer
+        if (m > 0) return pools(w, resident);
+    }
+#endif
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -86,6 +139,14 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    {
+        QsaState w{};
+        const int m = window_state(st, w, error);
+        if (m < 0) return false;
+        if (m > 0) return valid(w, l, upto, error);
+    }
+#endif
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
