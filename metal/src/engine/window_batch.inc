@@ -427,7 +427,11 @@ void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel)
         nb_ = true;
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, 512, S);
         nb_ = true;
-        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, S);
+        // the raw indexer keys in this QSA layer's slice of ikr_, as layer() (one layout for every window: the solo
+        // verify path's tail repair in commit() reads the slices; a batch window leaves last_T_ = 0, so no commit()
+        // follows it, but it no longer depends on that)
+        const size_t ikr_off = qi * MAXT * kRowIkr;
+        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, S, ikr_off);
         const QsaArgs a{0, 0, (uint32_t) max_cells_, 1, eps_};   // pos0 patched per row
         QsaArgs am = a;
         am.n_tok = MAXT;   // the merge's plane stride
@@ -442,7 +446,7 @@ void Window::batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel)
             mtl::Dispatch d;
             d.p = P(lqsa_, "qsa_prep", {}, "qsa_prep");   // plain RoPE: the batch rows are text-only
             d.args = {mtl::Arg::B(qfull_, r * kRowQfull), mtl::Arg::B(kcur_, r * kRow512), mtl::Arg::B(vcur_, r * kRow512),
-                      mtl::Arg::B(iqr_, r * kRow512), mtl::Arg::B(ikr_, r * kRowIkr),
+                      mtl::Arg::B(iqr_, r * kRow512), mtl::Arg::B(ikr_, ikr_off + r * kRowIkr),
                       mtl::Arg::B(W_, T(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(b + "attn_k_norm.weight").offset),
                       mtl::Arg::B(W_, T(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, T(b + "indexer.k_norm.weight").offset),
                       mtl::Arg::B(cs_), mtl::Arg::B(qcur_, r * kRowQcur), mtl::Arg::B(qidx_, r * kRowQidx),
