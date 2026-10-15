@@ -110,8 +110,7 @@ bool Window::sample_row(int row, bool batch, const hs::Params& p, uint64_t count
                         int32_t* tok, std::string& err) {
     const float* lg = nullptr;
     if (batch) {
-        err = "metal sampling: batch rows are not sampled on Metal";
-        return false;
+        lg = batch_logits_row(row);   // window_copy_logits_batch's lookup
     } else if (row >= 0 && row < last_T_ && last_head_) {   // copy_logits' check, and the window ran its head
         lg = lm_.as<float>() + (size_t) row * (size_t) n_vocab_;
     }
@@ -171,4 +170,15 @@ bool window_sample_row(void* w, int row, const strata::kernels::SamplerParams& s
             hist = h + (size_t) row * (size_t) hist_len;
     }
     return ((Window*) w)->sample_row(row, false, p, counter, hist, hist != nullptr ? hist_len : 0, tok, err);
+}
+
+bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerParams& sp, uint64_t counter, int32_t* tok,
+                             std::string& err) {
+    if (w == nullptr || tok == nullptr) {
+        err = "metal sampling: no window";
+        return false;
+    }
+    hs::Params p = to_hs(sp);
+    p.penalty_last_n = 0;   // as CUDA's Verifier::sample_rows: batch rows take no penalties (spec D5)
+    return ((Window*) w)->sample_row(row, true, p, counter, nullptr, 0, tok, err);
 }

@@ -2770,7 +2770,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return true;
         }
         slots_.assign(slots.begin(), slots.begin() + std::min<size_t>((size_t) got, slots.size()));
-        slot_sp_.assign(slots_.size(), sampling_);   // set_slot_sampling indexes it; Metal windows (solo and batch) are greedy
+        // set_slot_sampling indexes it; Metal batch rows sample per slot on the host, without penalties
+        // (METAL_SAMPLING_SPEC.md)
+        slot_sp_.assign(slots_.size(), sampling_);
         std::fprintf(stderr, "strata verify: Metal batch windows of up to %d sequences\n", (int) slots_.size());
         return true;
     }
@@ -3066,7 +3068,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
 #if defined(STRATA_GPU_METAL)
     // EN2: one Metal batch window, row t = one token of slot rows[t] (the window's sequence rows[t] + 1); the window
-    // advances each row's sequence itself and picks greedily (no CPU pool: every expert is mapped on Metal)
+    // advances each row's sequence itself and picks greedily; a sampled slot's row is drawn again on the host below (no
+    // CPU pool: every expert is mapped on Metal)
     (void) pool;
     (void) user;
     if (S < 1 || S > max_t_ || S > strata::metal_engine::kBatchMaxRows || S > (int) slots_.size()) {
@@ -3085,6 +3088,15 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     last_t_ = S;
     nf_mask_ = 0;   // the Metal solo window has no non-finite guard either
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_pos_b_[t] = pos[t]; last_tokens_[t] = tokens[t]; }
+    // Metal sampling (METAL_SAMPLING_SPEC.md 6.5), as CUDA's sample_rows: slot_sp_[last_rows_[t]], counter
+    // last_pos_b_[t], no penalties.  The record above stays on a failure: the batch window ran and is pending.
+    for (int t = 0; t < S; ++t) {
+        const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+        if (sp.greedy || sp.temperature <= 0.0f) continue;
+        if (!strata::metal_engine::sampling_on()) { strata::metal_engine::sampling_off_note(); break; }
+        if (!strata::metal_engine::window_sample_row_batch(metal_, t, sp, (uint64_t) last_pos_b_[t], &out[t], err))
+            return false;
+    }
     ++windows;
     progress_at("decode");
     progress_beat();

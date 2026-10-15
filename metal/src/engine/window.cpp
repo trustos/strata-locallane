@@ -179,6 +179,7 @@ public:
     bool run_batch(const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
     bool commit_batch(const int* keep, std::string& err);
     bool copy_logits_batch(int row, float* host) const;
+    const float* batch_logits_row(int row) const;   // row `row` of the last batch window's logits; nullptr = no such row
     bool batch_pending() const { return bpending_; }
     int64_t prompt_piece_rows() const;   // window_prompt_chunk
     int64_t prompt_piece_min() const;    // window_prompt_min_rows

@@ -819,10 +819,16 @@ bool Window::commit_batch(const int* keep, std::string& err) {
 }
 
 // row `row` of the last batch window's logits, until the next window: a solo window (win_n_ counts them in finish)
-// rewrites lm_; prompts, folds, copies and checkpoints leave it
+// rewrites lm_; prompts, folds, copies and checkpoints leave it.  The one lookup behind copy_logits_batch and the
+// sampling hook (window_sample.inc), so the two never disagree on the row.
+const float* Window::batch_logits_row(int row) const {
+    if (row < 0 || row >= brows_ || bwin_ != solo_windows()) return nullptr;
+    return lm_.as<float>() + (size_t) row * n_vocab_;
+}
 bool Window::copy_logits_batch(int row, float* host) const {
-    if (host == nullptr || row < 0 || row >= brows_ || bwin_ != solo_windows()) return false;
-    std::memcpy(host, lm_.as<float>() + (size_t) row * n_vocab_, (size_t) n_vocab_ * 4);
+    const float* r = host != nullptr ? batch_logits_row(row) : nullptr;
+    if (r == nullptr) return false;
+    std::memcpy(host, r, (size_t) n_vocab_ * 4);
     return true;
 }
 

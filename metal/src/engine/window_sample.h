@@ -45,4 +45,11 @@ void window_sample_prepare(void* w);
 bool window_sample_row(void* w, int row, const strata::kernels::SamplerParams& sp, uint64_t counter,
                        const int32_t* hist_dev, int hist_len, int32_t* tok, std::string& err);
 
+/// One batch-window row drawn on the host, as CUDA's Verifier::sample_rows: no penalties.
+/// Pre: !sp.greedy && sp.temperature > 0; right after a successful window_run_batch; 0 <= row < its S.  The row is
+/// the one window_copy_logits_batch reads (Window::batch_logits_row).  `counter` is the row's position.
+/// Writes the id to *tok and returns true; false with err (and *tok untouched) when the row is not there.
+bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerParams& sp, uint64_t counter,
+                             int32_t* tok, std::string& err);
+
 }  // namespace strata::metal_engine
