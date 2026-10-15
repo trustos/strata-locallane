@@ -770,16 +770,38 @@ Today both branches ignore `ss` and act on sequence 0.
 
 ### 3.11 Conversation cache on Metal (separate optional step CC; not needed for batch acceptance)
 
-Metal ships with `conversation_cache_mib = 0` (`generate.cpp:633`), so the host-side conversation cache is off, and slots do not use it.
+Metal ships with `conversation_cache_mib = 0` (`generate.cpp:634`), so the host-side conversation cache is off unless
+the engine gets `--conversation-cache-mib N` (with `--conversation-cache-slots`, default 4); slots do not use it then.
 
-Two earlier items have landed in #2502 (`17461ae`):
+Two earlier items landed in #2502 (`17461ae`):
 - B1, the Mach memory reading in `sample_host_memory` (`conversation_memory.cpp:293`, `#elif defined(__APPLE__)`);
 - B5, the "metal" fingerprint (`generate.cpp:8185`).
 
-If the cache is enabled later, the remaining items must land together:
-- **B2.** Metal checkpoints write 2048 B of tails per layer and clear `block_pos` (`window.cpp:1384`, `:1397`). The portable sizes are 1536 B and 4 B per layer (`conversation_state.cpp:118-122`), so snapshots validated against them (`:143-153`) are rejected.
-- **B3.** `MtpDrafter::load`'s Metal branch returns before the drafter's stream and state are set (`mtp.cpp:249-257`). Snapshots that save drafter K/V need a Metal hook.
-- **B4 (RM).** Snapshots read K/V from `ss.qsa_states` pools that Metal never writes (`conversation_snapshot.cpp` ~`:147`, `:204`). They must go through a window K/V save and restore.
+The other three landed together on `mb-cc` (CC), so the cache can be turned on:
+- **B2 (landed).** Every sequence's checkpoint (`Window::checkpoint_save/restore` for sequence 0,
+  `seq_checkpoint_save/restore` for slots) now has the portable sizes `conversation_state_sizes` expects: 1536 B of
+  tails per QSA layer (the indexer tail's slots 0..2) and 4 B of `block_pos` per layer.  Slot 3 is not kept: `qsa_prep`
+  writes it at a block's last cell before it pools the block, the only read, so dropping it is bitwise safe.
+  `block_pos` is CUDA's `idx_block_pos`, `(n/4 - 1)*4` for `n = ids.size() >= 4`, else 0; the Metal kernels keep no such
+  counter, so it is written for the layout and never read back.  Restore requires those sizes.  The batch self-test
+  (5.2) checks the sizes and `block_pos` (step D) and compares tail slots 0..2 after a checkpoint restore (step G).
+- **B3 (landed).** `MtpDrafter::load`'s Metal branch makes the drafter's `st_` a descriptor (INT8, unstreamed, the
+  main state's cell count) and registers it with `window_mtp_kv_bind`; the snapshot functions map it to the window's
+  draft-layer K/V (`mkq_/mvq_/mksc_/mvsc_`).  Nothing else reads `st_` on Metal.
+- **B4 (landed; the spec's "(RM)" was wrong).** The window's K/V is already the INT8 snapshot layout byte for byte
+  (int8 codes `[cell][kv head][256]`, fp16 scales `[cell][kv head][4]`, pooled indexer keys f32 `[row][128]`), so no
+  reformatting is needed, only a mapping: `window_kv_of(state)` (window_batch.h) returns the window buffers behind a
+  QSA state the window holds (the main session's, a slot owner's, or the bound draft state), and
+  `conversation_snapshot.cpp`'s `layout`, `valid` and `pools` describe such a state as an unrotated INT8 state over
+  those buffers (`#if defined(STRATA_GPU_METAL)` only).  Every K/V snapshot function (save with retained reuse,
+  validate, restore, source, verify, part sizes) then moves the window's bytes.  The window's pooled buffer has no spare
+  row past `MAXC/4 + 2`; the spare row is never read on Metal (`qsa_score` uses the dead key directly).
+- **Driver (Metal block of `copy_from_slot`).** A lone slot returning to sequence 0 (or a slot that holds the start of a
+  prompt) rewrites sequence 0's cells, so K/V retained from an earlier restore is no longer what it was:
+  `conversations.limit_reuse(0)` keeps the next park from reusing it.  (The CUDA path has the same exposure; it is left
+  unchanged, the CUDA text must stay byte-identical.)
+
+Check: `metal/tools/batch_e2e.py convcache` with the config LocalLane runs (the stage is described in its docstring).
 
 ### 3.12 `serve/server.py` and `metal/setup_mac.py`
 
