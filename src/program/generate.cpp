@@ -9657,6 +9657,8 @@ int main(int argc, char** argv) {
             if (o.batch > 0) {   // EN2: the server merges every "INFO " line before READY (server.py; digits -> int)
                 // batch_vision=0: the slots take text only (a request with pictures runs alone, after they drain);
                 // solo_again: a request left alone in a slot may go back to the solo path (STRATA_METAL_SOLO_AGAIN=0: no)
+                // On by default, as E1 measured (spec 5.3 step 4, M5 Max): a 1024-token answer's tail after its partner
+                // ended ran 114.8 tok/s back on the solo path (with MTP) against 83.5 staying in its slot.
                 const char* sa = std::getenv("STRATA_METAL_SOLO_AGAIN");
                 std::printf("INFO batch_vision=0 solo_again=%d\n", sa != nullptr && sa[0] != '\0' && std::atoi(sa) == 0 ? 0 : 1);
             }
