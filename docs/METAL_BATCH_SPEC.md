@@ -10,7 +10,11 @@ Fork: `/Users/tenev/Projects/Github.Trustos/Strata`, branch `metal-batch` at **`
 
 Rules this spec follows:
 - **AGENTS.md:** CUDA and HIP code paths stay byte-identical. Every change under `src/` and `include/` sits inside `#if defined(STRATA_GPU_METAL)`, or the matching `#else` keeps today's text exactly. Everything else goes in `metal/`, `serve/` or `docs/`.
-- **Opt-in:** the feature runs only with `--batch N` (server config `"parallel": N`) on a Metal build. Without it, solo decode and prompt reads are bitwise identical to `17461ae` and run at the same speed.
+- **Opt-in:** the feature runs only with `--batch N` (server config `"parallel": N`) on a Metal build. Without it, solo decode and prompt reads are bitwise identical to `17461ae` and run at the same speed, with one deliberate exception, the tail repair below.
+- **Solo identity, amended for the tail repair (`48858ef`; review finding 1, 2026-10-15).** E1 found a solo-path bug that does not need `--batch`: the QSA indexer's raw-key tail is a ring of 4 (slot = cell % 4), and an MTP verify window that rejected a draft past the next block boundary overwrote the slot of a kept cell, so a later pooled key, and with it a QSA top-k selection, depended on the drafts (agent conversation 7, turn 2: logits parted at 4273). CUDA restores its tail snapshot in verify; Metal did not. `run()` now snapshots the 12 tails (`tsnap_`) before a head window with T > 1, the raw indexer keys get a slice per QSA layer in `ikr_` (`qi * MAXT * 128` floats; `batch_layer` writes the same slices), and `commit()` writes back the kept cells `[e & ~3, e)` of the block being filled (`e = last_pos0_ + n_keep`). The rule is now:
+  - `STRATA_METAL_TAIL_REPAIR=0`: the engine without `--batch` is identical to `17461ae` (same tokens; the `ikr_` slices are scratch layout only, no snapshot and no repair run).
+  - The repair on (the default): a drafted solo answer equals the undrafted one, as on CUDA: with MTP it equals the answer without MTP (`main-nomtp`). It differs from `17461ae`'s only where `17461ae`'s depended on its drafts (a verify window with T > 1 that kept a prefix). On the parity prompt set `main-mtp` already equals `main-nomtp` (8 of 8), so those goldens hold either way; the drafts conversation (`batch_e2e.py drafts`, conversation 7) is where they part.
+  - Speed: the snapshot is 12 host copies of 2 KiB before a verify window and the repair at most 3 cells x 12 layers at commit, inside the 2% solo budget.
 
 Spike numbers this spec builds on:
 - Decode window, `token_chain --graph`: 11.07 ms at 1 row, 13.65 at 2, 20.23 at 4, 35.28 at 8.
@@ -177,24 +181,25 @@ Kinds: 0 = prep, topk2 and attn; 1 = merge; 2 = score. The cost is about 97 extr
   - The window must advance `ple_prev` itself because `Verifier::commit_slot_prefixes` does it only `if (ple_stage())` (`verify.cpp:3152`). On Metal `le_` stays -1 (init returns at `verify.cpp:577-580`), so `ple_stage()` is false.
 - **The batch window's PLE rows** use each row's own `owner->ple_prev`, with the main session's `ss_->ple.consts` and `ss_->ple.table->gather_batch(rows, S, emb_)` (as `:965-975`). Slot sessions have no PLE table of their own.
 - **Sequence 0's pending lazy fold.** `pend_fold_` (`:229`, set by `commit :1461`) folds from `qkvL_/alL_/beL_/zL_` rows, which a batch window overwrites.
-  - `run_batch` therefore first runs `flush_fold()`: the block of `checkpoint_save :1377-1383`, i.e. `fold(ds, pend_fold_, 1-hp_)`, `run_graph`, `pend_fold_ = 0`.
+  - `run_batch` therefore runs `flush_fold()` before it writes any scratch row: the block of `checkpoint_save :1377-1383`, i.e. `fold(ds, pend_fold_, 1-hp_)`, `run_graph`, `pend_fold_ = 0`. It runs after the PLE gather (`gather_batch` into `emb_`), the last step that can refuse, and before the embeddings go into `R_`, so a refused batch window has changed nothing (review finding 4): `emb_` is scratch every window writes before it reads, and nothing after the gather fails. The fold's time is left out of the window's `bms_`.
   - The same flush runs before copying from sequence 0.
   - When copying *into* sequence 0 the pending fold is dropped instead, because the state is replaced (as `checkpoint_restore :1428`).
   - A prompt read never leaves a fold pending: `pc_chunk` flushes at its start (`prompt_chain.inc:134-137`) and ends with `last_T_ = 0`.
 - **Bookkeeping after a batch window:**
-  - `last_T_ = 0`, so a stray solo `Window::commit` fails with "commit count out of range" (`:1443`).
+  - `last_T_ = 0`, so a stray solo `Window::commit` fails with "commit count out of range" (`:1443`). This is required, not only a guard: `commit()`'s tail repair (the solo-identity rule above) reads the last solo verify window's `tsnap_` and `ikr_` slices, and no `commit()` may follow a batch window. `batch_layer` writes its raw indexer keys into the same per-layer `ikr_` slices as `layer()`, so the two windows share one layout either way.
+  - `bwin_ = solo_windows()` (the sum of `win_n_[t]`, which `finish()` counts for every solo window): while it holds, `R_` and `lm_` hold the batch window's rows, committed or not. `copy_logits_batch` reads them only then; `mtp_draft` (which always reads `R_`) and `mtp_prefill` with no prompt rows named (`mpsrc_` and `mtp_src_` null) refuse with "R_ holds a batch window's rows" until the next solo window (review finding 4). Without slots `bwin_` stays -1 and the test is never true. The driver's solo decode runs a window and commits it before every draft, so it never meets the refusal.
   - `bpending_ = true`, `brows_ = S`, and `bseq_[s]`, `btok_[s]` record the rows.
   - `mtp_src_` is **not** touched. A prompt chunk's `mtp_src_ = &p.R` (`:2443`) must survive batch windows that run between a prompt's pieces (`generate.cpp:11648`). `run()` clears it (`:951`), but `run_batch` must not.
 - **Pending guard, in the Window members (not in a hook).** While `bpending_` is set, these members refuse with `err = "metal window: a batch window is not committed"` and change nothing:
   - `Window::run` (as its first statement, before `mtp_src_ = nullptr` at `:951`), `prompt` (`prompt_chain.inc:394`), `prompt_chunk` (`:2108`), `mtp_prefill` (`:1859`), `mtp_draft` (`:1906`), `checkpoint_save` (`:1375`) and `checkpoint_restore` (`:1421`).
   - `pc_chunk` is reached only through `prompt`.
-  - `Window::reset` (`:1401`) has no `err`: it logs `strata metal: reset refused: a batch window is not committed` and returns.
+  - `Window::reset` (`:1401`) has no `err`: it logs `strata metal: reset refused: a batch window is not committed` and returns. The `window_reset` hook reports it (returns `false`), and `session_zero` aborts on it (3.9; review finding 5).
   - `Window::commit` already fails (`last_T_ = 0`).
   - Every `seq_*` member refuses too.
   - This covers `prompt_run_rows` (`:2555-2590`), which calls `g_window->prompt/prompt_chunk/run/commit` directly, and the `window_reset`, `window_checkpoint_*`, `mtp_prefill` and `mtp_draft` hooks.
   - The `window_run` hook (`:2491-2496`) is unchanged.
   - No driver path reaches the guard today: `batch_step` commits right after `run_slot_rows` (`generate.cpp:10021-10048`), and a failed batch window ends the serve loop. The guard keeps the invariant true for later phases.
-- **Logits.** Rows stay in `lm_` (`:457`, `4*MAXT*n_vocab`). `window_copy_logits_batch(row)` reads row `row < brows_` until the next window of any kind.
+- **Logits.** Rows stay in `lm_` (`:457`, `4*MAXT*n_vocab`). `window_copy_logits_batch(row)` reads row `row < brows_` while no solo window ran since (`bwin_ == solo_windows()`). The Verifier tries the batch rows first and falls back to the solo rows (3.7).
 
 ### 1.4 Mapping onto the driver's existing batch flow (generate.cpp logic unchanged)
 
@@ -238,17 +243,19 @@ A future O(1) option swaps `mtl::Buffer` contents between sequence 0 and a slot 
    - Making them once at full C puts them in `cx_->allocated()` and in the process footprint before the measurement. It also means no later `prompt()` grows them: `pc_setup` returns at `b.C >= C` (`:51`). A growth would re-allocate without freeing the old handles (`:60`, `b = PromptBufs{...}`).
    - `pc_chunk` does not depend on `b.C` (it uses the chunk's own `nT`), so prompt results are unchanged.
    - When streamed, the prompt-GEMM buffers live in the arena region (`prompt_gemm_init`, `window.cpp:2050-2060`), and the arena is planned after the slots, so there is no term for them.
+   - A `pc_setup` refusal is a memory outcome: no slots, return 0, `--batch` off, the server starts (review finding 3). It cannot happen today (`pc_setup` has no failing return: `mtl::Context::alloc` exits the process when Metal has no memory, `mtl_rt.mm:171-176`), but it must not exit the engine at startup if it ever does.
 2. **Read memory.** `ArenaMem am = mem_reading()` does the same fill as `stream_arena :1137-1166`: phys, working_set, `allocated = cx_->allocated()`, `proc_footprint` (`proc_mem()`), `filecache_min`, `available` (the `avail_now` reading), `ple_mapped` (`rows*192` when the table is `PleIo::Mmap`, i.e. `--ple-io mmap|ram`), and the `KEEP_FREE_GB`/`ARENA_GB`/`LEAVE_SHARE` env. It does not purge the host weight copies (`:1132-1136`).
 3. **Apply the rule.** `SlotFit f = slots_fit(am, stream_, wrapped, per, want)`, with `wrapped = W_.bytes + Wm_.bytes` when the model is wrapped (`:434`, `:1493`; the drafter is loaded by `window_init` before `init_slots`) and 0 when streamed. Here `ple = arena_ple_reserve(am)` (`ple_mapped`, else 0.5 GB) and `margin` = 1 GB (the buffers made later, e.g. `mpemb_` at `:1863-1867`, about 21 MB at 2048 rows, plus drift).
    - **Wrapped:** both
      - resident: `am.allocated + n*per + ple + 1 GB <= resident_cap(am)`, and
      - anonymous: `max(am.proc_footprint, am.allocated - wrapped) + n*per + ple + 1 GB <= footprint_cap(am)`.
    - **Streamed:** `footprint_base(am) + n*per + ple + 2 GB + 1 GB <= footprint_cap(am)`.
+   - **Both, the RAM term (review finding 2):** `n*per + ple (+ 2 GB streamed) + 1 GB <= am.available - arena_keep(am)`, the arena's own RAM term (`arena_budget`). The caps are shares of the RAM and never see another program's memory, so without it a wrapped engine beside a co-resident one (a second engine) gets slots macOS can only give by compressing or swapping. `available` is `arena_avail` (free + purgeable + min(inactive + speculative, file cache)); 0 (no reading) skips the term.
      - 2 GB is the arena size below which `stream_arena` warns "expect a low hit rate" (`:1170-1175`). `arena_budget`'s own floor is 1 GB (`arena_budget.h:112-118`), but a slot that pushes the arena under 2 GB costs more decode speed than it adds.
      - At `init_slots` time `proc_footprint` still includes the host weight copies that `stream_arena` purges later, so this rule is conservative.
      - The arena itself is planned lazily at the first window (`:1016`), after the slots, and counts them through `am.allocated`.
 4. **Fewer than 2 fit:** allocate nothing, leave `seqs_` empty, return 0. The driver turns `--batch` off (V1, G3).
-5. **Log every term.** One line: slots fit and asked, GB each at N cells, then the resident and anonymous sums each against its cap, with the n-gram reserve and the margin named.
+5. **Log every term.** One line: slots fit and asked, GB each at N cells, then the resident and anonymous sums each against its cap, and the RAM term against available - keep (or "RAM: no reading"), with the n-gram reserve and the margin named.
 6. **`STRATA_METAL_SLOTS_FORCE=1`** sets `fit = want` and logs "(forced)".
 
 **Expected on the user's Mac** (estimate; W1 logs the real terms): M5 Max, 128 GiB = 137.4 GB, wrapped Q2_0 37.6 GB, 65,536 cells, `--ple-io direct` (the default, `generate.cpp:399`), so the n-gram reserve is 0.5 GB.
@@ -256,7 +263,8 @@ A future O(1) option swaps `mtl::Buffer` contents between sequence 0 and a slot 
 - `allocated` is about 45 GB (pack, drafter, sequence 0, scratch, prompt buffers).
 - Resident: about 45 + 8.4 + 0.5 + 1 ≈ 55 GB.
 - Anonymous: about max(proc_footprint, ~7) + 9.9 GB.
-- All 8 slots fit with tens of GB to spare.
+- RAM: 8 x 1.055 + 0.5 + 1 = 9.9 GB against available - keep; E1's reading with sf stopped was 51.9 - 20.6 = 31.3 GB. A co-resident engine that leaves 25 GB available gives 2 slots (`arena_budget_test` case e), 22 GB none.
+- All 8 slots fit with tens of GB to spare when the engine runs alone.
 
 With `--ple-io ram|mmap` and a 50 GB table, `ple` is 50 GB and the resident rule allows no slots (`arena_budget_test` case b). That is consistent with `stream_arena`'s plan, which reserves the whole mapped table.
 
@@ -304,7 +312,7 @@ The exact header text is in the `header_cpp` field.
 General contract:
 - Main engine thread only.
 - The GPU is idle on entry and on return (`run_graph` is synchronous).
-- `false` or `-1` with `err` set means nothing changed, unless stated otherwise.
+- `false` or `-1` with `err` set means nothing changed, unless stated otherwise. `window_init_slots` returns -1 only for a programming error (window not initialized, a second call, a null slot, a slot given twice, the main session as a slot); every memory outcome (the rule, a prompt-buffer refusal, an allocation that falls short) is a count, 0 at worst.
 - **Window not up.** The hooks without `w` act on `g_the_window` and first check `g_the_window != nullptr && g_the_window->ready()`, as `window_reset` does (`:2497-2499`). Otherwise they return:
   - `window_slots` → 0;
   - `window_seq_of` → -1, so callers keep today's sequence-0 path; `session_zero` runs at `generate.cpp:4427`, long before `ver.init` creates the window at `:7942`;
@@ -315,7 +323,7 @@ General contract:
 | function | pre | post / state mutated |
 |---|---|---|
 | `window_seq_bytes(max_cells)` | none | pure arithmetic (1.5) |
-| `window_init_slots(w, slots, err)` | window ready (after `window_init`), no slots yet, every slot non-null and distinct from main `ss_` | (wrapped) prompt buffers made at full C; memory rule (1.5); fewer than 2 fit → nothing allocated, returns 0; else allocates `fit` zeroed sequences, sets `owner = slots[q-1]`, `owner->ple_prev = {-1,-1}`, `ple_token = -1`, sizes `rb_[*]`, returns `fit`; with `STRATA_METAL_BATCH_SELFTEST=1` and `fit >= 2` runs the self-test (5.2) and `_Exit`s |
+| `window_init_slots(w, slots, err)` | window ready (after `window_init`), no slots yet, every slot non-null, distinct, and not main `ss_` (else -1) | (wrapped) prompt buffers made at full C (a refusal → 0); memory rule (1.5, with the RAM term); fewer than 2 fit → nothing allocated, returns 0; else allocates `fit` zeroed sequences, sets `owner = slots[q-1]`, `owner->ple_prev = {-1,-1}`, `ple_token = -1`, sizes `rb_[*]`, returns `fit`; with `STRATA_METAL_BATCH_SELFTEST=1` and `fit >= 2` runs the self-test (5.2) and `_Exit`s |
 | `window_slots()` | none | count, or 0 |
 | `window_seq_of(ss)` | none | 0 for main `ss_`, q for slot owners, -1 otherwise or when the window is not up |
 | `window_seq_copy(from, to, upto, err)` | `from != to`, both valid, `0 <= upto < max_cells_`, not pending | to ← from: `gst`; `ghist[from.hp] → ghist[to.hp]`; `pleHist`; `tail`; `dead`; K/V `kq/vq [0, upto*512)`, `ksc/vsc [0, upto*16)` (layout `(cell*2+h)*256` B and `(cell*2+h)*4` halfs, `qsa.metal:145-147`); `pooled` rows `[0, min(MB, upto/4+1))*512`; `to.owner->ple_prev = from.owner->ple_prev`, `ple_token = -1`. If from == 0, flush the fold first. If to == 0, drop `pend_fold_` and set `last_T_ = 0`. `to.hp` is unchanged |
@@ -440,7 +448,7 @@ int Window::init_slots(slots, err):
     any slot null or == ss_ → err "metal window: a batch slot's session is missing or the main one", -1;
     want = min(slots.size(), MAXT); per = seq_bytes_maxc(max_cells_);
     if (!stream_ && !prompt_windows_only())                       // STRATA_METAL_PROMPT != "window"
-        if (!pc_setup(prompt_chunk_cap())) { err = "metal window: the prompt buffers do not fit"; return -1; }
+        if (!pc_setup(prompt_chunk_cap())) { log "none (the prompt buffers ... were not made); --batch is off"; return 0; }
     ArenaMem am = mem_reading();
     const double wrapped = stream_ ? 0.0 : (double) W_.bytes + (double) Wm_.bytes;
     SlotFit f = slots_fit(am, stream_, wrapped, (double) per, want);           // arena_budget.h (3.6)
@@ -448,6 +456,7 @@ int Window::init_slots(slots, err):
     log "strata metal: batch slots: %d of %d fit (%.2f GB each at %lld cells)%s; "
         (wrapped) "resident %.1f + %.1f + n-gram %.1f + 1.0 = %.1f <= cap %.1f GB; "
         "anonymous %.1f + %.1f + n-gram %.1f + 1.0%s = %.1f <= cap %.1f GB"      // (streamed: + arena 2.0)
+        "; RAM n x per + n-gram + margin = %.1f <= available %.1f - keep %.1f GB"  // (or "RAM: no reading")
     if (fit < 2) return 0;                                                       // nothing allocated
     for q in 1..fit: auto s = make_unique<Seq>(); allocate with cx_->alloc using the sizes of :480-490 and :465
         (zeroed); any null handle: free that Seq's buffers, stop (fit = q-1; if fit < 2: free all, return 0);
@@ -480,12 +489,12 @@ bool Window::run_batch(seqs, S, tokens, pos, out, err):
         pos[s] + 2 < max_cells_ (as :953); seqs[s] == 0 && mrope_on() → error "pictures: not batched";
     assert rb_[0].gst.size() == 36 (never resized);
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;          // as :1016
-    flush_fold();
     t0 = now_ms();
-    embeddings: as :956-963 for row s with tokens[s] (no img_row);
     if (ple_on_) { rows[]; for s: SeqView v = view(seqs[s]); int32_t prev[2] = {v.owner->ple_prev[0], v.owner->ple_prev[1]};
                    ngram_rows(&tokens[s], prev, 1, ss_->ple.consts, rows + s*PLE_N_HEADS); }
-                 if (!ss_->ple.table->gather_batch(rows, S, emb_.as<float>(), err)) return false; }
+                 if (!ss_->ple.table->gather_batch(rows, S, emb_.as<float>(), err)) return false; }   // the last refusal
+    tf = now_ms(); flush_fold(); fold_ms = now_ms() - tf;                       // nothing below fails
+    embeddings: as :956-963 for row s with tokens[s] (no img_row), into R_;
     for s: RowBind& r = rb_[s]; SeqView v = view(seqs[s]); h = *v.hp;
         for i < 36: r.gst[i] = (*v.gst)[i]; r.gin[i] = (*v.ghist[h])[i]; r.gout[i] = (*v.ghist[1-h])[i];
         for j < 12: r.kq[j] = (*v.kq)[j]; ...; r.pooled[j] = (*v.pooled)[j];
@@ -494,10 +503,17 @@ bool Window::run_batch(seqs, S, tokens, pos, out, err):
     BCached& b = bcache_[S]; if (b.c.ds.empty()) build_batch(b, S);
     for k < b.c.qsa.size(): auto [i, kind] = b.c.qsa[k]; row = b.qrow[k]; patch QsaArgs / score grid (1.2);
     seg_T_ = S;
-    last_gpu_ms_ = 1000.0 * run_ds(b.c);                                          // plain or streamed (at_cut)
+    last_gpu_ms_ = 1000.0 * (stream_ ? run_ds(b.c) : cx_->run_graph_split(b.c.ds, split));   // split: below
+    STRATA_METAL_KPROF_BATCH=S: the 20th window of S rows is profiled per kernel (bkprof) - test tooling only: it
+        reruns the window's dispatches, so the answers after it are WRONG
     for s: *view(seqs[s]).hp ^= 1; out[s] = tokout_.as<int32_t>()[s]; bseq_[s] = seqs[s]; btok_[s] = tokens[s];
-    brows_ = S; bpending_ = true; last_T_ = 0;
-    STRATA_METAL_TRACE: one line per window (S, seqs, pos, ms, GPU ms, dispatches)
+    brows_ = S; bpending_ = true;
+    last_T_ = 0;                  // required: no solo commit() (and its tail repair) may follow a batch window
+    bwin_ = solo_windows();       // R_ and lm_ hold these rows until the next solo window
+    bms_ = now_ms() - t0 - fold_ms;
+    STRATA_METAL_TRACE: one line per window (S, seqs, pos, ms, GPU ms, dispatches);
+        with STRATA_METAL_TRACE_ROWS=1 also every row's pick, runner-up and an FNV-1a hash of its logits row
+        (test tooling: a row compared bit for bit with the same position decoded another way; reads n_vocab floats per row)
     return true;
 bool Window::commit_batch(keep, err):
     if (!bpending_) error "metal window: commit_batch without a batch window";
@@ -506,8 +522,12 @@ bool Window::commit_batch(keep, err):
         if (ple_on_) the loop of :1474-1479 with norm = normW_ + t*NG_HC_DIM and col in v.pleHist;
         v.owner->ple_prev[0] = v.owner->ple_prev[1]; v.owner->ple_prev[1] = btok_[t];
     bpending_ = false; return true;
-bool Window::copy_logits_batch(row, host): row in [0, brows_) → memcpy(host, lm_ row, n_vocab_*4).
+bool Window::copy_logits_batch(row, host): row in [0, brows_) and bwin_ == solo_windows() → memcpy(host, lm_ row, n_vocab_*4).
+bool Window::mtp_draft(...): ... if (batch_rows_in_R()) refuse;                // bwin_ >= 0 && bwin_ == solo_windows()
+bool Window::mtp_prefill(...): ... if (mpsrc_ == nullptr && mtp_src_ == nullptr && batch_rows_in_R()) refuse;
 ```
+
+**`STRATA_METAL_BATCH_SPLIT`** (default 8; E1): a plain (not streamed) batch window runs through `mtl::Context::run_graph_split(ds, split)`, in two command buffers: the GPU starts on the first ~1/split of the dispatches while the host encodes the rest. A batch window has 1179-1617 dispatches, whose ~1 ms encode otherwise comes before the GPU's 14-43 ms. 0 or 1 is one buffer, as `run_ds`; streamed windows keep `run_ds` (segmented at the layers' cuts). The solo windows are unchanged.
 
 The hooks are thin wrappers:
 - `window_init_slots`, `window_run_batch`, `window_commit_batch`, `window_copy_logits_batch` and `window_batch_pending` cast `w`.
@@ -536,11 +556,15 @@ Add after `resident_fits` (`:137-142`):
 /// anonymous part (the process footprint, or the buffers less the pack when that is more) + the same under
 /// footprint_cap.  Streamed: footprint_base + the slots + the n-gram reserve + the least arena worth running (2 GB,
 /// where stream_arena warns of a low hit rate) + 1 GB under footprint_cap.
+/// And in both, the memory macOS can give now (`available`, arena_avail: another program's memory - a second engine
+/// beside this one - is not in it): the slots + the n-gram reserve (+ the 2 GB arena floor streamed) + 1 GB <=
+/// available - keep (arena_keep), the arena's own RAM term (arena_budget).  available <= 0 (no reading) skips it.
 struct SlotFit {
     int n = 0;                                    // slot sequences that fit (0..want)
     double per = 0, ple = 0, margin = 0, arena_min = 0;
     double res_base = 0, res_cap = 0;             // wrapped only
     double foot_base = 0, foot_cap = 0;
+    double avail = 0, keep = 0;                   // the RAM term (avail 0: not read, not applied)
 };
 inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, double per, int want) {
     SlotFit f;
@@ -548,6 +572,8 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
     f.ple = arena_ple_reserve(m);
     f.margin = 1.0 * kGB;
     f.foot_cap = footprint_cap(m);
+    f.avail = m.available > 0 ? m.available : 0.0;
+    f.keep = arena_keep(m);
     if (streamed) {
         f.arena_min = 2.0 * kGB;
         f.foot_base = footprint_base(m);
@@ -558,7 +584,8 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
     }
     for (int n = std::max(want, 0); n >= 0; --n) {
         const double add = n * per + f.ple + f.margin;
-        if (f.foot_base + add + f.arena_min <= f.foot_cap && (streamed || f.res_base + add <= f.res_cap)) { f.n = n; break; }
+        if (f.foot_base + add + f.arena_min <= f.foot_cap && (streamed || f.res_base + add <= f.res_cap) &&
+            (f.avail <= 0 || add + f.arena_min <= f.avail - f.keep)) { f.n = n; break; }
     }
     return f;
 }
@@ -569,6 +596,7 @@ New `arena_budget_test` cases, each asserted against the closed form:
 - **(b) A 50 GB mapped n-gram table.** As (a) with `ple_mapped` 50 GB: the resident rule binds → 0.
 - **(c) Streamed 32 GiB Mac.** Per 0.59 GB: the footprint rule with the 2 GB arena floor binds. Check that n is the largest n satisfying it.
 - **(d) Edge cases.** want 0 → 0; n never exceeds want; n does not grow as `ple_mapped` grows.
+- **(e) The caps pass, the RAM term does not (review finding 2).** The user's shape (keep = 15% of 128 GiB = 20.6 GB), the caps allowing all 8: available 25 GB → 2 = floor((25 - 20.6 - 1.5) / 1.055), and 2 fit under available - keep while 3 do not; 22 GB → 0; 51.9 GB (E1's reading) → 8; no reading (0) → 8; for 16..75 GB n is the closed form and never shrinks as available grows. Streamed 32 GiB (keep 7 GB): 14 GB → 5, 11 GB → 0 although the footprint cap alone allows 5. The earlier cases leave `available` at 0, so they are unchanged.
 
 ### 3.7 `src/core/verify.cpp` (Metal branches only; `verify.hpp` unchanged)
 
@@ -578,7 +606,7 @@ The members used all exist:
 
 Changes:
 1. In the Metal declarations block (`:70-80`), add `#include "../../metal/src/engine/window_batch.h"`.
-2. In `Verifier::run`'s Metal branch (`:2237-2241`), before the `return`, add `last_batch_ = false;`.
+2. In `Verifier::run`'s Metal branch (`:2237-2241`): `const bool ok = window_run(...); if (ok) last_batch_ = false; return ok;`. Only on success (review finding 7a): a refused window (a batch window still uncommitted) changed nothing, and `commit_slots` must still reach the batch window.
 3. In `Verifier::init_slots` (`:2721`), after the compare loop (`:2728-2734`, which passes for the shell slots of G2) and before `const strata::kernels::QsaShapes s = shapes_of(*g_);` (`:2735`):
 
 ```cpp
@@ -611,7 +639,8 @@ Changes:
         if (rows[t] < 0 || rows[t] >= (int) slots_.size()) { err = "verify: a batch row's slot is out of range"; return false; }
         seqs[t] = rows[t] + 1;
     }
-    last_batch_ = false;
+    // a refused batch window changed nothing (window_batch.h): the last window's rows and last_batch_ stay valid, so an
+    // uncommitted batch window can still be committed through commit_slots
     if (!strata::metal_engine::window_run_batch(metal_, seqs, S, tokens, pos, out, err)) return false;
     last_batch_ = true;
     last_t_ = S;
@@ -639,7 +668,7 @@ Changes:
 #endif
 ```
 
-6. In `Verifier::copy_logits`'s Metal branch (`:3334-3336`): `return last_batch_ ? window_copy_logits_batch(metal_, t, host) : window_copy_logits(metal_, t, host);`.
+6. In `Verifier::copy_logits`'s Metal branch (`:3334-3336`): `if (last_batch_ && window_copy_logits_batch(metal_, t, host)) return true; return window_copy_logits(metal_, t, host);` (review finding 7b). The batch rows first, then the solo rows: prompt reads and MTP rounds run windows the Verifier does not see, so `last_batch_` can stay true after the batch rows are gone (the window refuses them then, 1.3).
 
 Not changed:
 - `sample_rows` is never reached on Metal.
@@ -710,11 +739,11 @@ Not changed:
 ```cpp
             if (o.batch > 0) {   // EN2: the server merges every "INFO " line before READY (server.py:839-842; digits -> int)
                 const char* sa = std::getenv("STRATA_METAL_SOLO_AGAIN");
-                std::printf("INFO batch_vision=0 solo_again=%d\n", sa != nullptr && std::atoi(sa) == 0 ? 0 : 1);
+                std::printf("INFO batch_vision=0 solo_again=%d\n", sa != nullptr && sa[0] != '\0' && std::atoi(sa) == 0 ? 0 : 1);
             }
 ```
 
-  The shared INFO printf (`:9596-9616`) is not touched, so its CUDA text stays byte-identical. The `solo_again` default is 1 until E1 measures it (7.7).
+  The shared INFO printf (`:9596-9616`) is not touched, so its CUDA text stays byte-identical. `STRATA_METAL_SOLO_AGAIN` defaults to 1 (unset or empty: 1; only a value that reads as 0 turns it off). E1 measured it (7.7, review finding 7d): the long request's tail at 114.8 tok/s going back to the solo path against 83.5 staying in its slot, so the default stays 1.
 - **G8, adaptive tier check.** `batch_step` runs:
   - `apply_pending(false)` (`:9994`);
   - the `--adapt-async` tick `if (ajob && !in_prompt_read)` (`:9999-10004`);
@@ -755,10 +784,13 @@ In `session_zero`'s Metal branch (`:148-157`), replace `strata::metal_engine::wi
 
 ```cpp
     { const int q = strata::metal_engine::window_seq_of(&s); std::string e;
-      if (q > 0) strata::metal_engine::window_seq_reset(q, e); else strata::metal_engine::window_reset(); }
+      if (q > 0) { if (!strata::metal_engine::window_seq_reset(q, e)) { log "slot sequence q reset refused: e"; abort(); } }
+      else if (!strata::metal_engine::window_reset()) { log "sequence 0 reset refused: a batch window is not committed"; abort(); } }
 ```
 
-Keep the `ple_prev` and `ple_token` lines. -1 (unknown, or the window not up yet, as at `generate.cpp:4427`) and 0 keep today's behaviour exactly. Add the include to the Metal declarations block at `:140-146`.
+Keep the `ple_prev` and `ple_token` lines. -1 (unknown, or the window not up yet, as at `generate.cpp:4427`) and 0 keep today's behaviour exactly. Add the include to the Metal declarations block at `:140-146`, and declare `bool window_reset();` there.
+- **`window_reset` returns `bool`** (review finding 5): `true` when the window is not up (nothing to reset) or after `reset()`; `false` while a batch window is uncommitted (`reset()` refused). `session_zero` cannot report an error, and going on would reset the session's own half (`ple_prev`, `ple_token`) over the window's old state, so the refusal aborts, as the slot branch already does. No driver path reaches it (1.3's pending guard); self-test M checks that the hook reports the refusal.
+- **The `q > 0` branch is dead on Metal** (review finding 7c): G2 gives the slot sessions no `session_zero` (`generate.cpp:4563-4565`: shells carved like the main one, no buffers), and slot resets go through `window_seq_reset` and `window_seq_copy` directly. `window_seq_of(&s)` is therefore 0 or -1 in `session_zero`; the branch stays as a guard so that a later caller resets the right sequence.
 
 ### 3.10 `src/core/conversation_state.cpp` (sequence-aware checkpoints)
 
@@ -783,7 +815,7 @@ If the cache is enabled later, the remaining items must land together:
 
 ### 3.12 `serve/server.py` and `metal/setup_mac.py`
 
-**`server.py`** (no change for CUDA engines: their INFO has neither key):
+**`server.py`**. The INFO-gated parts (`solo_waiting`, the picture wait, `solo_again`) change nothing for CUDA engines, whose INFO has neither key. The streamed busy handling below (`_busy_error`) is not Metal's own (review finding 6): a `GpuBusy` raised after a streamed answer's 200 and SSE headers ends the stream with the error event for every engine, and the #1994 BGEN-refusal path that raises it (`BGEN_REFUSALS_MAX` refusals, then `GpuBusy(retry_after=5)`) runs for any engine with `--batch`. Before, that path wrote a second HTTP response into the stream on CUDA too. `serve/test_parallel.py` checks it for a CUDA-style engine that keeps refusing a streamed request's BGEN (`test_a_cuda_engine_refusing_a_streamed_request_for_good_ends_the_stream_with_the_hint`) as well as for the mocked picture wait.
 
 - In the `slot_cv` init block (`:938-944`): `self.solo_waiting = 0   # EN2: requests with pictures waiting for the slots to drain (batch_vision=0)`.
 - New helpers:
@@ -845,7 +877,7 @@ If the cache is enabled later, the remaining items must land together:
   - New admissions only fail to claim a slot and wait without the lines, as today (`:1576-1611`).
   - Solo-again is off while `solo_waiting > 0`, so no slot holder turns into a control-line holder.
 - **Why it cannot starve:** no new slot is claimed while it waits, and the wait is bounded by `STRATA_VISION_SOLO_WAIT_S` (default 300 s; a busy slot's answer can run longer than a minute at 8 rows), then `GpuBusy(retry_after=5)`. `GpuBusy` is already raised mid-generator on the BGEN refusal path (`:1664-1665`).
-  - Not streamed, that is a 503 with `Retry-After: 5`. Streamed, the 200 and the SSE headers are already out, so the stream ends with an error event that carries the hint: OpenAI `{"error": {"code": "server_busy", "retry_after": 5, ...}}` then `[DONE]`, Anthropic `event: error` with `overloaded_error` and `retry_after`, Responses `response.failed` saying "retry after 5 s". Before this, a mid-stream `GpuBusy` (the #1994 path too) fell through to the handler's outer 503 branch, which wrote a second HTTP response into the stream.
+  - Not streamed, that is a 503 with `Retry-After: 5`. Streamed (any engine, see above), the 200 and the SSE headers are already out, so the stream ends with an error event that carries the hint: OpenAI `{"error": {"code": "server_busy", "retry_after": 5, ...}}` then `[DONE]`, Anthropic `event: error` with `overloaded_error` and `retry_after`, Responses `response.failed` saying "retry after 5 s". Before this, a mid-stream `GpuBusy` (the #1994 path too) fell through to the handler's outer 503 branch, which wrote a second HTTP response into the stream.
 - **Cost:** while the request with pictures decodes alone (`stop_when=None`), text requests wait for the control lines, for at most its `max_tokens`.
 - The server reads `--batch` from the engine args (`:899-902`). Everything else (`BT`, `BDONE`, `BADM`, `YIELDED`, `ERR`, INFO) comes from the shared `generate.cpp`.
 
@@ -867,7 +899,9 @@ None:
   - `"parallel": N` / `--batch N` and memory per slot (1.5), with the logged rule;
   - measured ms per window and aggregate tok/s at 1/2/4/8;
   - greedy only, no slot drafts, text-only slots (pictures run alone after the slots drain);
-  - solo-again and `STRATA_METAL_SOLO_AGAIN`, and `STRATA_VISION_SOLO_WAIT_S`.
+  - solo-again and `STRATA_METAL_SOLO_AGAIN` (default 1), and `STRATA_VISION_SOLO_WAIT_S`;
+  - `STRATA_METAL_BATCH_SPLIT` (default 8, 3.5) and `STRATA_METAL_TAIL_REPAIR` (default on; 0 = the `17461ae` solo path);
+  - test tooling only: `STRATA_METAL_TRACE` (one line per window), `STRATA_METAL_TRACE_ROWS` (every row's logits hash), `STRATA_METAL_KPROF_BATCH=S` (per-kernel profile of one S-row window; the answers after it are wrong), `STRATA_METAL_BATCH_SELFTEST`, `STRATA_METAL_SLOTS_FORCE`.
 - **`docs/MAC.md`:** replace `:177` ("`--parallel` (batch slots) is not ported") with `setup_mac.py --parallel N` and the memory table.
 
 ---
@@ -877,7 +911,9 @@ None:
 What changes for solo:
 - **Kernel output indices:** `t` becomes `t + 0`, a compile-time integer under specialization. Float operations are untouched.
 - **`layer()`** calls `moe_half`, which pushes the same dispatches in the same order.
-- **One bool test** (`bpending_`) at the top of `Window::run`, `prompt`, `prompt_chunk`, `mtp_prefill`, `mtp_draft`, `checkpoint_save`, `checkpoint_restore` and `reset`.
+- **One bool test** (`bpending_`) at the top of `Window::run`, `prompt`, `prompt_chunk`, `mtp_prefill`, `mtp_draft`, `checkpoint_save`, `checkpoint_restore` and `reset`, and in `mtp_draft` / `mtp_prefill` the `R_` test (`batch_rows_in_R()`, never true without slots: `bwin_` stays -1).
+- **`window_reset` returns `bool`**; `session_zero` aborts on `false`, which needs an uncommitted batch window (3.9).
+- **The tail repair** (`48858ef`): the `tsnap_` copy before a head window with T > 1 and the repair in `commit()`. A deliberate solo-path change (the solo-identity rule at the top); `STRATA_METAL_TAIL_REPAIR=0` turns both off. The `ikr_` slice per QSA layer is layout only.
 - **Two helper extractions with the same values:**
   - `prompt()`'s static C becomes `prompt_chunk_cap()`;
   - `prompt_gemm_init`'s C becomes `prompt_gemm_chunk(stream_)`.
@@ -885,12 +921,12 @@ What changes for solo:
   - `Prefill::chunk()` is read only by `read_part`'s piece split, which runs only with `--batch`.
   - `session_zero` and `conversation_checkpoint_*` dispatch by `window_seq_of`, and -1/0 is today's path.
 
-Nothing in `run`, `finish`, `commit`, `fold`, the prompt kernels, MTP or the checkpoint byte layout changes.
+Nothing else in `run`, `finish`, `commit`, `fold`, the prompt kernels, MTP or the checkpoint byte layout changes.
 
 Checks:
 1. The existing synthetic tests pass unchanged: `gdn_parity`, `qsa_parity`, `gdn_prompt_parity`, `qsa_prompt_parity`, `fuse_parity`, `arena_budget_test` (plus its new cases).
 2. `token_chain --graph` gives the same tokens and hashes as at `17461ae`, at 11.07 ms ±2%, with the same dispatch count. `prompt_chain` gives the same output.
-3. A real-weight solo decode (`--serve` without `--batch`, greedy, 512 tokens on 3 prompts, one longer than 2048 tokens) is token-identical to a `17461ae` build.
+3. A real-weight solo decode (`--serve` without `--batch`, greedy, 512 tokens on 3 prompts, one longer than 2048 tokens) is token-identical to a `17461ae` build with `STRATA_METAL_TAIL_REPAIR=0`. With the repair on, the MTP answers equal the no-MTP answers (the parity goldens `main-mtp` and `main-nomtp`, and the drafts conversation, where the `17461ae` MTP answer differs).
 4. The CUDA/HIP text is byte-identical. The baseline is `17461ae`; against `296b59d` the check would also need `-U__APPLE__`, because #2502's `conversation_memory.cpp` branch is guarded by `__APPLE__`.
 
 ```bash
@@ -941,9 +977,9 @@ It needs no client and takes under 10 minutes. P = slots/2 prompts of determinis
 5. **Order and sequence 0.** Batch over the twins in reverse order with sequence 0 as a row. Everything equals the reference.
 6. **S = 1** on slot 1 for 8 more steps equals reference steps 48-55 (with 4 prompts; the check is relative to the step slot 1 starts from).
 7. **Checkpoint.** `seq_checkpoint_save(q)`, one step, `seq_checkpoint_restore(q)`, and the step again gives the same hash.
-8. **Pending guard.** After a `run_batch`, `run`, `prompt`, `checkpoint_save` and `seq_copy` each fail with the pending error, and `reset` logs and leaves state unchanged (hash check). `commit_batch` then clears it.
+8. **Pending guard.** After a `run_batch`, `run`, `prompt`, `checkpoint_save` and `seq_copy` each fail with the pending error, and `reset` logs and leaves state unchanged (hash check). `commit_batch` then clears it. Committed, `R_` still holds the batch rows: `mtp_draft`, and `mtp_prefill` with no prompt rows named, refuse with "R_ holds a batch window's rows" and change nothing (review finding 4). Step M also checks that the `window_reset` hook reports the refusal while pending (finding 5).
 8c. **S = 3, 5, 6, 7** (W2 review): 3 windows each over a rotation of every sequence with a reference, equal to the reference; an S larger than that count is logged and not run.
-9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1. Measured, not gated: other load moves them by 10-35%.
+9. **Timings.** Print ms per window at S = 1, 2, 4, 8 and for solo T = 1. Measured, not gated: other load moves them by 10-35%. After the first solo window `copy_logits_batch` is false and `R_` is the draft layer's again.
 
 ### 5.3 Real-weight end-to-end (new `metal/tools/batch_e2e.py`)
 
@@ -998,9 +1034,9 @@ W2 waits for K1 (the constant numbers 25 and 26 are fixed by this spec) and for 
 ## 7. Risks and handling
 
 1. **Bitwise parity relies on row-independent kernels being invariant to T per row.** That covers gemv (default NR = 1; `:575-583` says the sums run in the same order for any NR), the MoE plan, `moe_gu` and `moe_down`, `gr_*`, and the head and argmax. The solo MTP path already relies on this for T = 2. Self-test steps 3 and 4 check it for S up to 8. If a row hash differs, find the first differing dispatch with per-layer dumps and pin that kernel's per-row order. "Same tokens" is not accepted as the fix.
-2. **Deferred GDN fold against shared scratch.** Handled by `flush_fold()` at the start of `run_batch` and of `seq_copy` from sequence 0. Checked by self-test step 4.
+2. **Deferred GDN fold against shared scratch.** Handled by `flush_fold()` in `run_batch` (after its last refusal, before its first scratch write) and at the start of `seq_copy` from sequence 0. Checked by self-test step 4.
 3. **Command-buffer cache keys.** The batch cache is separate from `wcache_` and keyed by S. Row identity goes through `rb_`, whose vectors are never resized after `init_slots` (asserted in `run_batch`). Never key on sequence IDs. Patch positions on every run, including the first build.
-4. **Uncommitted batch and other windows.** The `bpending_` guard sits in every Window member that runs a window or writes sequence 0, and in every sequence mutator (1.3). `last_T_ = 0` makes a stray solo commit fail. `mtp_src_` is preserved for prompt pieces.
+4. **Uncommitted batch and other windows.** The `bpending_` guard sits in every Window member that runs a window or writes sequence 0, and in every sequence mutator (1.3); `window_reset` reports its refusal and `session_zero` aborts. `last_T_ = 0` makes a stray solo commit (and its tail repair) fail. `mtp_src_` is preserved for prompt pieces. After the commit, `R_` holds the batch rows until the next solo window, and the draft layer refuses to read them (1.3).
 5. **Long contexts.** `pos[s] + 2 < max_cells_` is checked per row. `qsa_score` grows with each row's position, while attention is capped at 2051 cells. Measure S = 8 at 32K and 64K in E1, and add a target only after measuring.
 6. **Memory.**
    - Per slot: about 1.06 GB at 64K cells and 1.99 GB at 128K.
@@ -1085,3 +1121,14 @@ Also fixed while verifying, not raised by reviewers:
 - `BCached` wraps the solo `Cached`, so `run_ds` runs it streamed or plain; `rec_ = nullptr` while building.
 - The G6 refusal uses the `ERR BGENI:` prefix, so the #1994 slot-conflict retry does not swallow it.
 - G7 prints a separate guarded INFO line instead of editing the shared INFO printf, which keeps the CUDA text byte-identical.
+
+### Review of the batch slots and the tail repair (2026-10-15, after `eac9240`)
+
+Seven findings, each checked against the code; six fixed in code or tests, one only partly reachable but hardened, and the spec corrected for all of them:
+1. **[major] The tail repair (`48858ef`) changes the solo path — VALID; accepted as a deliberate fix, the rule amended.** The intro now says what is identical to `17461ae` (`STRATA_METAL_TAIL_REPAIR=0`) and what the repair guarantees instead (MTP answers equal no-MTP answers). `batch_layer` writes `ikr_` into the per-layer slices, so the repair no longer depends on a batch window leaving `last_T_ = 0`; the comment at `last_T_ = 0` says why it must anyway (1.3). Proof run: the `17461ae`-era goldens with the repair off, and the drafts conversation A (main) = B (repair off), C (repair on) = D (no MTP).
+2. **[minor] `slots_fit` ignores `am.available` — VALID.** The RAM term (1.5, 3.6) and `arena_budget_test` case (e).
+3. **[minor] An `init_slots` error exits the engine at startup — PARTLY VALID.** `pc_setup` cannot fail today (`Context::alloc` exits instead), so the path is unreachable; hardened anyway: a refusal returns 0 and `--batch` is off. -1 is for programming errors only (section 2).
+4. **[minor] `run_batch` refusals are not side-effect free — VALID.** The PLE gather moved before `flush_fold` and the `R_` writes; `mtp_draft` and `mtp_prefill` (no rows named) refuse while `R_` holds batch rows (1.3, 3.5, self-test 8 and 9).
+5. **[minor] `session_zero` half-resets while a batch window is pending — VALID.** `window_reset` returns `bool`; `session_zero` aborts on the refusal (3.9, self-test M).
+6. **[minor] The streamed busy handling applies to CUDA engines too — VALID.** The 3.12 header is corrected, and `test_parallel` drives a CUDA-style engine that refuses a streamed request mid-stream.
+7. **[minor] The spec is wrong in places — VALID.** (a) `Verifier::run` clears `last_batch_` only on success (3.7 item 2); (b) `copy_logits` tries the batch rows first, then the solo rows (3.7 item 6, 1.3); (c) `session_zero`'s `q > 0` branch is dead on Metal (3.9); (d) `STRATA_METAL_SOLO_AGAIN` defaults to 1, as E1 measured (3.8 G7); (e) `STRATA_METAL_BATCH_SPLIT` / `run_graph_split`, `STRATA_METAL_KPROF_BATCH` and `STRATA_METAL_TRACE_ROWS` are described (3.5, 3.14).
