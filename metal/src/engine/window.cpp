@@ -148,6 +148,11 @@ public:
     bool seq_reset(int q, std::string& err);
     bool seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c, std::string& err);
     bool seq_checkpoint_restore(int q, const strata::core::ConversationCheckpoint& c, std::string& err);
+    // one window of S rows, row s one token of sequence seqs[s] at cell pos[s] (greedy: out[s]); committed by
+    // commit_batch, whose rows' logits copy_logits_batch reads until the next window
+    bool run_batch(const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+    bool commit_batch(const int* keep, std::string& err);
+    bool copy_logits_batch(int row, float* host) const;
     bool batch_pending() const { return bpending_; }
     int64_t prompt_piece_rows() const;   // window_prompt_chunk
     int64_t prompt_piece_min() const;    // window_prompt_min_rows
@@ -193,6 +198,7 @@ private:
     void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n);
     void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
+    void moe_half(std::vector<mtl::Dispatch>& ds, int l, int ntok);   // layer()'s MoE half (also the batch window's)
     void ple_cpu(int T);
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
     // cells cell0..; with `full` (n == 1) the rest of the layer too and the draft head into mlm_/tokout_.  The
@@ -301,6 +307,18 @@ private:
     int bseq_[MAXT] = {};
     int32_t btok_[MAXT] = {};
     int64_t cells_in_ = 0;                     // the max_cells init was given (max_cells_ is window_cells of it)
+    // the batch window's dispatch list per S (window_batch.inc): rows through rb_, positions patched every run
+    struct BCached {
+        Cached c;                 // c.qsa: (dispatch, kind) as the solo window's; run by run_ds (plain or streamed)
+        std::vector<int> qrow;    // qrow[k]: the batch row of c.qsa[k]
+    };
+    std::map<int, BCached> bcache_;
+    BCached* brec_ = nullptr;     // the list being built (batch_layer records its per-row QSA dispatches)
+    int bwin_ = -1;               // the solo window count (win_n_) at the last batch window: its rows' logits valid while equal
+    double bms_ = 0;              // the last batch window's time, host included
+    void batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S);
+    void build_batch(BCached& b, int S);
+    int solo_windows() const { int n = 0; for (int t = 1; t <= MAXT; ++t) n += win_n_[t]; return n; }
     SeqView view(int q);
     void flush_fold();
     int selftest();
@@ -811,7 +829,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
     }
-    // ---- the MoE
+    moe_half(ds, l, ntok);
+}
+
+// the MoE half of a layer (row-independent: the batch window runs it over its S rows as one window of S tokens)
+void Window::moe_half(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
+    const std::string b = "blk." + std::to_string(l) + ".";
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
     const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
     const bool rf = routef_ && (trt.type == ref::BF16 || trt.type == ref::F32);
