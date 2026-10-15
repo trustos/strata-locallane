@@ -118,25 +118,27 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     const double slots_b = want * (double) per;
     std::string terms;
     char buf[512];
+    char cc[64] = "";   // the conversation cache's budget (--conversation-cache-mib), when it is on
+    if (f.reserve > 0) std::snprintf(cc, sizeof cc, " + conversation cache %.1f", f.reserve / gb);
     if (!stream_) {
-        const double rs = f.res_base + slots_b + f.ple + f.margin;
-        std::snprintf(buf, sizeof buf, "resident %.1f + %d x %.3f + n-gram %.1f + margin %.1f = %.1f %s cap %.1f GB; ",
-                      f.res_base / gb, want, per / gb, f.ple / gb, f.margin / gb, rs / gb, rs <= f.res_cap ? "<=" : ">", f.res_cap / gb);
+        const double rs = f.res_base + slots_b + f.ple + f.margin + f.reserve;
+        std::snprintf(buf, sizeof buf, "resident %.1f + %d x %.3f + n-gram %.1f + margin %.1f%s = %.1f %s cap %.1f GB; ",
+                      f.res_base / gb, want, per / gb, f.ple / gb, f.margin / gb, cc, rs / gb, rs <= f.res_cap ? "<=" : ">", f.res_cap / gb);
         terms += buf;
     }
     {
-        const double as = f.foot_base + slots_b + f.ple + f.arena_min + f.margin;
+        const double as = f.foot_base + slots_b + f.ple + f.arena_min + f.margin + f.reserve;
         char arena[48] = "";
         if (stream_) std::snprintf(arena, sizeof arena, " + arena %.1f", f.arena_min / gb);
-        std::snprintf(buf, sizeof buf, "anonymous %.1f + %d x %.3f + n-gram %.1f%s + margin %.1f = %.1f %s cap %.1f GB",
-                      f.foot_base / gb, want, per / gb, f.ple / gb, arena, f.margin / gb, as / gb, as <= f.foot_cap ? "<=" : ">",
+        std::snprintf(buf, sizeof buf, "anonymous %.1f + %d x %.3f + n-gram %.1f%s + margin %.1f%s = %.1f %s cap %.1f GB",
+                      f.foot_base / gb, want, per / gb, f.ple / gb, arena, f.margin / gb, cc, as / gb, as <= f.foot_cap ? "<=" : ">",
                       f.foot_cap / gb);
         terms += buf;
     }
     if (f.avail > 0) {   // what macOS can give now, less what it keeps (a co-resident program is counted here)
-        const double ns = slots_b + f.ple + f.arena_min + f.margin;
-        std::snprintf(buf, sizeof buf, "; RAM %d x %.3f + n-gram %.1f%s + margin %.1f = %.1f %s available %.1f - keep %.1f = %.1f GB",
-                      want, per / gb, f.ple / gb, f.arena_min > 0 ? " + arena 2.0" : "", f.margin / gb, ns / gb,
+        const double ns = slots_b + f.ple + f.arena_min + f.margin + f.reserve;
+        std::snprintf(buf, sizeof buf, "; RAM %d x %.3f + n-gram %.1f%s + margin %.1f%s = %.1f %s available %.1f - keep %.1f = %.1f GB",
+                      want, per / gb, f.ple / gb, f.arena_min > 0 ? " + arena 2.0" : "", f.margin / gb, cc, ns / gb,
                       ns <= f.avail - f.keep ? "<=" : ">", f.avail / gb, f.keep / gb, (f.avail - f.keep) / gb);
         terms += buf;
     } else {
@@ -318,13 +320,13 @@ bool Window::seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c,
         std::memcpy(c.gdn.data() + i * (kGst + kHist) + kGst, (*v.ghist[h])[i].ptr, kHist);
     }
     c.ple.assign((const uint8_t*) v.pleHist->ptr, (const uint8_t*) v.pleHist->ptr + kPleHist);
-    c.tails.resize(v.tail->size() * kTail);
+    c.tails.resize(v.tail->size() * kCkptTail);   // the portable layout (window_batch.h): tail slots 0..2
     c.dead.resize(v.dead->size() * kDead);
     for (size_t j = 0; j < v.tail->size(); ++j) {
-        std::memcpy(c.tails.data() + j * kTail, (*v.tail)[j].ptr, kTail);
+        std::memcpy(c.tails.data() + j * kCkptTail, (*v.tail)[j].ptr, kCkptTail);
         std::memcpy(c.dead.data() + j * kDead, (*v.dead)[j].ptr, kDead);
     }
-    c.block_pos.clear();
+    ckpt_block_pos(c, v.tail->size());
     return true;
 }
 
@@ -333,8 +335,8 @@ bool Window::seq_checkpoint_restore(int q, const strata::core::ConversationCheck
     if (q < 0 || q > n_slots()) { err = "metal window: seq_checkpoint_restore: no sequence " + std::to_string(q); return false; }
     if (q == 0) return checkpoint_restore(c, err);
     const SeqView v = view(q);
-    if (c.gdn.size() != v.gst->size() * (kGst + kHist) || c.ple.size() != kPleHist || c.tails.size() != v.tail->size() * kTail ||
-        c.dead.size() != v.dead->size() * kDead) {
+    if (c.gdn.size() != v.gst->size() * (kGst + kHist) || c.ple.size() != kPleHist || c.tails.size() != v.tail->size() * kCkptTail ||
+        c.dead.size() != v.dead->size() * kDead || c.block_pos.size() != v.tail->size() * kCkptBlockPos) {
         err = "metal window: the checkpoint is not this engine's (sizes differ)";
         return false;
     }
@@ -345,10 +347,41 @@ bool Window::seq_checkpoint_restore(int q, const strata::core::ConversationCheck
     }
     std::memcpy(v.pleHist->ptr, c.ple.data(), kPleHist);
     for (size_t j = 0; j < v.tail->size(); ++j) {
-        std::memcpy((*v.tail)[j].ptr, c.tails.data() + j * kTail, kTail);
+        std::memcpy((*v.tail)[j].ptr, c.tails.data() + j * kCkptTail, kCkptTail);   // slots 0..2 (slot 3 is written first)
         std::memcpy((*v.dead)[j].ptr, c.dead.data() + j * kDead, kDead);
     }
     return true;
+}
+
+// CC (#2502 B4/B3): the K/V a QSA state stands for (window_kv_of).  The draft layer's state is the one
+// window_mtp_kv_bind registered (compared by address only).
+namespace {
+const strata::core::QsaState* g_mtp_kv = nullptr;
+}  // namespace
+
+int Window::kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err) {
+    if (st == nullptr) return 0;
+    const size_t MB = (size_t) max_cells_ / 4 + 2;
+    if (st == g_mtp_kv) {
+        if (bpending_) { err = kBatchPending; return -1; }
+        if (!mtp_on_ || mkq_.empty()) { err = "metal window: the draft layer is not loaded"; return -1; }
+        out = WindowKv{mkq_[0].ptr, mvq_[0].ptr, mksc_[0].ptr, mvsc_[0].ptr, nullptr, max_cells_, 0};
+        return 1;
+    }
+    for (int q = 0; q <= n_slots(); ++q) {
+        const SeqView v = view(q);
+        const strata::core::SessionState* o = v.owner;
+        if (o == nullptr || o->qsa_states == nullptr || o->qsa_alloc <= 0) continue;
+        const strata::core::QsaState* first = o->qsa_states + o->qsa_ord0;
+        if (st < first || st >= first + o->qsa_alloc) continue;
+        const size_t k = (size_t) (st - o->qsa_states);   // the global QSA ordinal: the window's QSA layer k
+        if (k >= v.kq->size()) { err = "metal window: QSA state " + std::to_string(k) + " is past the window's layers"; return -1; }
+        if (bpending_) { err = kBatchPending; return -1; }
+        out = WindowKv{(*v.kq)[k].ptr, (*v.vq)[k].ptr, (*v.ksc)[k].ptr, (*v.vsc)[k].ptr, (*v.pooled)[k].ptr, max_cells_,
+                       (int64_t) MB};
+        return 1;
+    }
+    return 0;
 }
 
 // the driver's prompt pieces (window_prompt_chunk / window_prompt_min_rows): the prompt path prompt_run_rows takes,
@@ -932,8 +965,10 @@ int Window::selftest() {
                        (a.h[i] != b.h[i] ? " (logits differ)" : "");
         return std::string();
     };
-    // sequences a and b byte for byte: the running state (current conv history; ple_prev) and K/V cells [0, upto)
-    auto diff = [&](int qa, int qb, int64_t upto, bool state) -> std::string {
+    // sequences a and b byte for byte: the running state (current conv history; ple_prev) and K/V cells [0, upto).
+    // ckpt: a checkpoint restore made one of them, which carries tail slots 0..2 only (slot 3 is written before it is
+    // read): the tails' slot 3 is not compared
+    auto diff = [&](int qa, int qb, int64_t upto, bool state, bool ckpt = false) -> std::string {
         const SeqView a = view(qa), b = view(qb);
         const size_t cells = (size_t) upto, prow = std::min((size_t) max_cells_ / 4 + 2, cells / 4 + 1);
         for (size_t j = 0; j < a.kq->size(); ++j) {
@@ -950,7 +985,7 @@ int Window::selftest() {
         }
         if (std::memcmp(a.pleHist->ptr, b.pleHist->ptr, kPleHist)) return "pleHist";
         for (size_t j = 0; j < a.tail->size(); ++j) {
-            if (std::memcmp((*a.tail)[j].ptr, (*b.tail)[j].ptr, kTail)) return "tail " + std::to_string(j);
+            if (std::memcmp((*a.tail)[j].ptr, (*b.tail)[j].ptr, ckpt ? kCkptTail : kTail)) return "tail " + std::to_string(j);
             if (std::memcmp((*a.dead)[j].ptr, (*b.dead)[j].ptr, kDead)) return "dead " + std::to_string(j);
         }
         if (a.owner->ple_prev[0] != b.owner->ple_prev[0] || a.owner->ple_prev[1] != b.owner->ple_prev[1]) return "ple_prev";
@@ -1019,9 +1054,11 @@ int Window::selftest() {
     strata::core::ConversationCheckpoint c0, c1;
     if (!step_ok(seq_checkpoint_save(0, c0, err), "seq_checkpoint_save(0)") || !step_ok(seq_checkpoint_save(1, c1, err), "seq_checkpoint_save(1)"))
         return 3;
-    ok(c0.gdn == c1.gdn && c0.ple == c1.ple && c0.tails == c1.tails && c0.dead == c1.dead && c1.block_pos.empty() &&
-           c1.gdn.size() == 36 * (kGst + kHist) && c1.tails.size() == 12 * kTail,
-       "D: a slot's checkpoint equals sequence 0's byte for byte (same layout)");
+    ok(c0.gdn == c1.gdn && c0.ple == c1.ple && c0.tails == c1.tails && c0.dead == c1.dead && c0.block_pos == c1.block_pos &&
+           c1.gdn.size() == 36 * (kGst + kHist) && c1.tails.size() == 12 * kCkptTail && c1.dead.size() == 12 * kDead &&
+           c1.block_pos.size() == 12 * kCkptBlockPos,
+       "D: a slot's checkpoint equals sequence 0's byte for byte (same layout: the portable sizes, 1536 B of tail and 4 B of "
+       "block position per QSA layer)");
     // E. the reference: ND solo steps from the prompt in sequence 0 (crossing the 2051 threshold at cell 2051)
     Dec ref, got;
     if (!step_ok(decode(L, ref), "reference decode")) return 3;
@@ -1048,15 +1085,15 @@ int Window::selftest() {
     if (!step_ok(seq_checkpoint_restore(1, cs, err), "seq_checkpoint_restore(1)")) return 3;
     seqs_[0]->owner->ple_prev[0] = P[(size_t) L - 2];   // as conversation_checkpoint_restore does from c.ids
     seqs_[0]->owner->ple_prev[1] = P[(size_t) L - 1];
-    d = diff(1, 2, L, true);
-    ok(d.empty(), "G: seq_checkpoint_save/reset/restore round trip byte-equal" + (d.empty() ? "" : ": " + d + " differs"));
+    d = diff(1, 2, L, true, true);
+    ok(d.empty(), "G: seq_checkpoint_save/reset/restore round trip byte-equal (tail slots 0..2)" + (d.empty() ? "" : ": " + d + " differs"));
     if (!step_ok(seq_reset(0, err), "seq_reset(0)") || !step_ok(read(P2), "second prompt read")) return 3;
     const int hpG = hp_;
     if (!step_ok(seq_checkpoint_restore(0, cs, err), "seq_checkpoint_restore(0)") || !step_ok(seq_copy(1, 0, L, false, err), "seq_copy_kv(1, 0)"))
         return 3;
     ss_->ple_prev[0] = P[(size_t) L - 2];
     ss_->ple_prev[1] = P[(size_t) L - 1];
-    d = diff(1, 0, L, true);
+    d = diff(1, 0, L, true, true);
     ok(d.empty(), "G: checkpoint_restore(0) + seq_copy_kv(1 -> 0) over another prompt byte-equal (hp_ " + std::to_string(hpG) + ")" +
                       (d.empty() ? "" : ": " + d + " differs"));
     if (!step_ok(decode(L, got), "decode G")) return 3;
@@ -1591,6 +1628,12 @@ bool window_seq_checkpoint_restore(int seq, const strata::core::ConversationChec
     if (!window_up()) { err = kWindowNotUp; return false; }
     return g_the_window->seq_checkpoint_restore(seq, c, err);
 }
+
+int window_kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err) {
+    return window_up() ? g_the_window->kv_of(st, out, err) : 0;
+}
+
+void window_mtp_kv_bind(const strata::core::QsaState* st) { g_mtp_kv = st; }
 
 bool window_run_batch(void* w, const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
     if (w == nullptr) { err = kWindowNotUp; return false; }

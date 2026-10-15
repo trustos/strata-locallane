@@ -35,8 +35,9 @@ class ExpertStream {
 public:
     ~ExpertStream();
     // On when STRATA_METAL_STREAM=1, or (unset / auto) when the GGUF's experts do not fit in the GPU working set
-    // with room to spare.  =0: never (the whole GGUF wrapped, as on the M5 Max).
-    static bool wanted(const gguf::File& f, const mtl::Context& cx);
+    // with room to spare.  =0: never (the whole GGUF wrapped, as on the M5 Max).  `host_reserve`: bytes of host memory
+    // the engine will hold later (the conversation cache's budget), counted as part of that room.
+    static bool wanted(const gguf::File& f, const mtl::Context& cx, double host_reserve = 0);
     bool open(const gguf::File& f, std::string& err);
     // pread `len` bytes at file offset `off` (F_NOCACHE)
     bool read(void* dst, uint64_t len, uint64_t off) const;

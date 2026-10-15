@@ -16,6 +16,9 @@
 //             (host memory) - stays under footprint_cap() (below): on a big Mac 60% of the RAM.  The 67% rule it replaces
 //             counted only the Metal buffers (cx.allocated(), 7.5 GB) while the process held 11-15 GB, and 67% was too
 //             much anyway (see kLeaveShare).
+//   cache     host memory the engine does not hold yet but will (host_reserve): the conversation cache's budget,
+//             --conversation-cache-mib (0 when it is off).  Every rule counts it as if it were held already: the
+//             arena, the batch slots and the choice between a resident pack and streaming leave room for it.
 // STRATA_METAL_ARENA_GB sets the arena outright (the engine says when that goes over the cap; it is the user's choice).
 // The arena is placed just before it is filled, and the memory macOS can give is asked again then: when it has dropped
 // (another program), the arena shrinks (arena_shrink).
@@ -44,6 +47,7 @@ struct ArenaMem {
     double keep_gb = -1;      // STRATA_METAL_KEEP_FREE_GB (< 0: unset)
     double arena_gb = -1;     // STRATA_METAL_ARENA_GB (< 0: unset)
     double leave_share = -1;  // STRATA_METAL_LEAVE_SHARE: the share of the RAM a big Mac leaves to macOS (< 0: kLeaveShare)
+    double host_reserve = 0;  // host memory the engine will hold later: the conversation cache's budget (0: none)
 };
 
 constexpr double kGB = 1e9;
@@ -108,18 +112,19 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
 
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
-/// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).
+/// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).  The host reserve comes out of
+/// every term, as if the process held it already (it is not taken from `available` yet either).
 inline double arena_budget(const ArenaMem& m) {
     if (m.arena_gb >= 0) return m.arena_gb * kGB;
-    const double gpu = m.working_set - footprint_base(m) - 1.0 * kGB;
-    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m);
-    const double foot = footprint_cap(m) - footprint_base(m) - arena_ple_reserve(m);   // the whole footprint under the cap
+    const double gpu = m.working_set - footprint_base(m) - m.host_reserve - 1.0 * kGB;
+    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m) - m.host_reserve;
+    const double foot = footprint_cap(m) - footprint_base(m) - m.host_reserve - arena_ple_reserve(m);   // the whole footprint under the cap
     return std::max(1.0 * kGB, std::min(std::min(gpu, ram), foot));
 }
 
 /// The plan as numbers, for the log line and the tests: what the engine will hold with `arena` bytes of arena.
 struct FootprintPlan {
-    double arena = 0, base = 0, ple = 0, total = 0, cap = 0;
+    double arena = 0, base = 0, ple = 0, reserve = 0, total = 0, cap = 0;
     bool over() const { return total > cap + 1e6; }
 };
 inline FootprintPlan footprint_plan(const ArenaMem& m, double arena) {
@@ -127,13 +132,14 @@ inline FootprintPlan footprint_plan(const ArenaMem& m, double arena) {
     p.arena = arena;
     p.base = footprint_base(m);
     p.ple = arena_ple_reserve(m);
-    p.total = p.arena + p.base + p.ple;
+    p.reserve = m.host_reserve;
+    p.total = p.arena + p.base + p.ple + p.reserve;
     p.cap = footprint_cap(m);
     return p;
 }
 
 /// A pack that stays resident (no SSD streaming) holds its mapped bytes plus `overhead` (the prompt buffers, KV, the draft
-/// layer, ...): does that fit under the resident cap?  (stream.cpp: ExpertStream::wanted)
+/// layer, ..., and the host reserve): does that fit under the resident cap?  (stream.cpp: ExpertStream::wanted)
 inline bool resident_fits(double phys, double working_set, double model_bytes, double overhead) {
     ArenaMem m;
     m.phys = phys;
@@ -152,9 +158,10 @@ inline bool resident_fits(double phys, double working_set, double model_bytes, d
 /// available - keep (arena_keep), the arena's own RAM term (arena_budget).  The caps are shares of the RAM and never
 /// see what other programs hold; without this term a wrapped engine beside a co-resident one gets slots macOS can
 /// only give by compressing or swapping.  available <= 0 (no reading) skips the term.
+/// The host reserve (the conversation cache's budget) is added to every sum, the RAM term's included.
 struct SlotFit {
     int n = 0;                                    // slot sequences that fit (0..want)
-    double per = 0, ple = 0, margin = 0, arena_min = 0;
+    double per = 0, ple = 0, margin = 0, arena_min = 0, reserve = 0;
     double res_base = 0, res_cap = 0;             // wrapped only
     double foot_base = 0, foot_cap = 0;
     double avail = 0, keep = 0;                   // the RAM term (avail 0: not read, not applied)
@@ -164,6 +171,7 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
     f.per = per;
     f.ple = arena_ple_reserve(m);
     f.margin = 1.0 * kGB;
+    f.reserve = m.host_reserve;
     f.foot_cap = footprint_cap(m);
     f.avail = m.available > 0 ? m.available : 0.0;
     f.keep = arena_keep(m);
@@ -176,7 +184,11 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
         f.foot_base = std::max(m.proc_footprint, m.allocated - wrapped);
     }
     for (int n = std::max(want, 0); n >= 0; --n) {
-        const double add = n * per + f.ple + f.margin;
+        // The host reserve is in `add`, so each of the three terms counts it once.  In the RAM term it belongs on the
+        // needed side, not taken off `available`: init_slots reads memory before the conversation cache holds
+        // anything (the cache fills as conversations park, after startup), so the reading does not contain it.  This is
+        // arena_budget's RAM term too: available - keep - n-gram - reserve, the reserve counted once.
+        const double add = n * per + f.ple + f.margin + f.reserve;
         if (f.foot_base + add + f.arena_min <= f.foot_cap && (streamed || f.res_base + add <= f.res_cap) &&
             (f.avail <= 0 || add + f.arena_min <= f.avail - f.keep)) { f.n = n; break; }
     }
@@ -193,10 +205,10 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
 }
 
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?
-/// (the explicit STRATA_METAL_ARENA_GB always fills)
+/// (the explicit STRATA_METAL_ARENA_GB always fills; the host reserve stays free for the cache that will take it)
 inline bool arena_grow(const ArenaMem& m, double available_now, double step) {
     if (m.arena_gb >= 0) return true;
-    return available_now - step >= arena_keep(m) + arena_ple_reserve(m);
+    return available_now - step >= arena_keep(m) + arena_ple_reserve(m) + m.host_reserve;
 }
 
 /// The fill as a plan, for the test: the pairs' bytes in rank order, steps of `step` bytes, `avail(filled)` the free

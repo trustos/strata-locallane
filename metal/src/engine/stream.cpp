@@ -30,7 +30,7 @@ int env_int(const char* n, int d) {
 }
 }  // namespace
 
-bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
+bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx, double host_reserve) {
     const char* e = std::getenv("STRATA_METAL_STREAM");
     if (e && std::string(e) == "1") return true;
     if (e && std::string(e) == "0") return false;
@@ -38,13 +38,21 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     // draft layer, macOS) do not fit the resident footprint cap: the GPU working set, or on a big Mac the RAM less the
     // 30% macOS and its file cache keep (arena_budget.h: footprint_cap).  M5 Max (115.4 GB working set, 96.2 GB cap):
     // GSQ packs, IQ3_S and UD-Q4_K_XL stay resident, UD-Q5/Q6_K_XL stream; M4 32 GB (26.8 GB): every pack streams.
+    // The conversation cache's budget (host_reserve) is room beside them too: its memory would otherwise push the
+    // pack's clean pages out, and the experts would be read again from the SSD as page faults.
     uint64_t all = 0;
     for (const auto& kv : f.tensors)
         if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
+    const double ws = (double) cx.recommended_working_set();
+    const bool fits = resident_fits((double) phys, ws, (double) all, 12.0 * (1ull << 30) + host_reserve);
+    if (host_reserve > 0 && !fits && resident_fits((double) phys, ws, (double) all, 12.0 * (1ull << 30)))
+        std::fprintf(stderr, "strata metal: the experts stream from the SSD: the model's %.1f GB stay resident only without the "
+                             "%.1f GB the conversation cache may hold (--conversation-cache-mib); a smaller cache keeps them "
+                             "resident\n", (double) all / 1e9, host_reserve / 1e9);
+    return !fits;
 }
 
 ExpertStream::~ExpertStream() {

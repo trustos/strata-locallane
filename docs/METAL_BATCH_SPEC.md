@@ -251,6 +251,7 @@ A future O(1) option swaps `mtl::Buffer` contents between sequence 0 and a slot 
      - anonymous: `max(am.proc_footprint, am.allocated - wrapped) + n*per + ple + 1 GB <= footprint_cap(am)`.
    - **Streamed:** `footprint_base(am) + n*per + ple + 2 GB + 1 GB <= footprint_cap(am)`.
    - **Both, the RAM term (review finding 2):** `n*per + ple (+ 2 GB streamed) + 1 GB <= am.available - arena_keep(am)`, the arena's own RAM term (`arena_budget`). The caps are shares of the RAM and never see another program's memory, so without it a wrapped engine beside a co-resident one (a second engine) gets slots macOS can only give by compressing or swapping. `available` is `arena_avail` (free + purgeable + min(inactive + speculative, file cache)); 0 (no reading) skips the term.
+   - **Every sum, the conversation cache (3.11):** `host_reserve` (`--conversation-cache-mib`, 0 when the cache is off) is added to the resident, anonymous and RAM sums. In the RAM term it is on the needed side and is not also taken off `available`: `init_slots` reads memory before the cache holds anything, so the reading does not contain it (`arena_budget` counts it the same way).
      - 2 GB is the arena size below which `stream_arena` warns "expect a low hit rate" (`:1170-1175`). `arena_budget`'s own floor is 1 GB (`arena_budget.h:112-118`), but a slot that pushes the arena under 2 GB costs more decode speed than it adds.
      - At `init_slots` time `proc_footprint` still includes the host weight copies that `stream_arena` purges later, so this rule is conservative.
      - The arena itself is planned lazily at the first window (`:1016`), after the slots, and counts them through `am.allocated`.
@@ -559,9 +560,10 @@ Add after `resident_fits` (`:137-142`):
 /// And in both, the memory macOS can give now (`available`, arena_avail: another program's memory - a second engine
 /// beside this one - is not in it): the slots + the n-gram reserve (+ the 2 GB arena floor streamed) + 1 GB <=
 /// available - keep (arena_keep), the arena's own RAM term (arena_budget).  available <= 0 (no reading) skips it.
+/// The host reserve (the conversation cache's budget, 3.11) is added to every sum, the RAM term's included.
 struct SlotFit {
     int n = 0;                                    // slot sequences that fit (0..want)
-    double per = 0, ple = 0, margin = 0, arena_min = 0;
+    double per = 0, ple = 0, margin = 0, arena_min = 0, reserve = 0;
     double res_base = 0, res_cap = 0;             // wrapped only
     double foot_base = 0, foot_cap = 0;
     double avail = 0, keep = 0;                   // the RAM term (avail 0: not read, not applied)
@@ -571,6 +573,7 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
     f.per = per;
     f.ple = arena_ple_reserve(m);
     f.margin = 1.0 * kGB;
+    f.reserve = m.host_reserve;
     f.foot_cap = footprint_cap(m);
     f.avail = m.available > 0 ? m.available : 0.0;
     f.keep = arena_keep(m);
@@ -583,7 +586,9 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
         f.foot_base = std::max(m.proc_footprint, m.allocated - wrapped);
     }
     for (int n = std::max(want, 0); n >= 0; --n) {
-        const double add = n * per + f.ple + f.margin;
+        // the reserve in `add`: each term counts it once (in the RAM term on the needed side: the reading at
+        // init_slots is taken before the cache holds anything)
+        const double add = n * per + f.ple + f.margin + f.reserve;
         if (f.foot_base + add + f.arena_min <= f.foot_cap && (streamed || f.res_base + add <= f.res_cap) &&
             (f.avail <= 0 || add + f.arena_min <= f.avail - f.keep)) { f.n = n; break; }
     }
@@ -597,6 +602,8 @@ New `arena_budget_test` cases, each asserted against the closed form:
 - **(c) Streamed 32 GiB Mac.** Per 0.59 GB: the footprint rule with the 2 GB arena floor binds. Check that n is the largest n satisfying it.
 - **(d) Edge cases.** want 0 → 0; n never exceeds want; n does not grow as `ple_mapped` grows.
 - **(e) The caps pass, the RAM term does not (review finding 2).** The user's shape (keep = 15% of 128 GiB = 20.6 GB), the caps allowing all 8: available 25 GB → 2 = floor((25 - 20.6 - 1.5) / 1.055), and 2 fit under available - keep while 3 do not; 22 GB → 0; 51.9 GB (E1's reading) → 8; no reading (0) → 8; for 16..75 GB n is the closed form and never shrinks as available grows. Streamed 32 GiB (keep 7 GB): 14 GB → 5, 11 GB → 0 although the footprint cap alone allows 5. The earlier cases leave `available` at 0, so they are unchanged.
+- **(f) The conversation cache's budget (CC review, 3.11).** `host_reserve` 0 gives the plan of before, bit for bit (arena, plan, fill, slots); streamed, the arena gives up the cache's 17.2 GB and the planned total still ends at the cap; the user's shape keeps all 8 slots beside a 16 GiB cache, 3 beside 46 GB; streamed 32 GiB with a 2 GB cache → 2; UD-Q4_K_XL plus 16 GiB streams, Q2_0 plus 16 GiB stays resident.
+- **(g) Both (the merge).** The user's shape with available 45 GB: no cache → 8; a 16 GiB cache → 5 = floor((45 - 20.6 - 1.5 - 17.2) / 1.055), while both caps hold 8 (counted twice it would be 0, not counted 8); n follows the closed form and never grows for a 0..30 GB cache. Streamed 32 GiB with a 2 GB cache: available 14 GB → 2, 13 GB → 0.
 
 ### 3.7 `src/core/verify.cpp` (Metal branches only; `verify.hpp` unchanged)
 
@@ -802,16 +809,49 @@ Today both branches ignore `ss` and act on sequence 0.
 
 ### 3.11 Conversation cache on Metal (separate optional step CC; not needed for batch acceptance)
 
-Metal ships with `conversation_cache_mib = 0` (`generate.cpp:633`), so the host-side conversation cache is off, and slots do not use it.
+Metal ships with `conversation_cache_mib = 0` (`generate.cpp:634`), so the host-side conversation cache is off unless
+the engine gets `--conversation-cache-mib N` (with `--conversation-cache-slots`, default 4); slots do not use it then.
 
-Two earlier items have landed in #2502 (`17461ae`):
+Two earlier items landed in #2502 (`17461ae`):
 - B1, the Mach memory reading in `sample_host_memory` (`conversation_memory.cpp:293`, `#elif defined(__APPLE__)`);
 - B5, the "metal" fingerprint (`generate.cpp:8185`).
 
-If the cache is enabled later, the remaining items must land together:
-- **B2.** Metal checkpoints write 2048 B of tails per layer and clear `block_pos` (`window.cpp:1384`, `:1397`). The portable sizes are 1536 B and 4 B per layer (`conversation_state.cpp:118-122`), so snapshots validated against them (`:143-153`) are rejected.
-- **B3.** `MtpDrafter::load`'s Metal branch returns before the drafter's stream and state are set (`mtp.cpp:249-257`). Snapshots that save drafter K/V need a Metal hook.
-- **B4 (RM).** Snapshots read K/V from `ss.qsa_states` pools that Metal never writes (`conversation_snapshot.cpp` ~`:147`, `:204`). They must go through a window K/V save and restore.
+The other three landed together on `mb-cc` (CC), so the cache can be turned on:
+- **B2 (landed).** Every sequence's checkpoint (`Window::checkpoint_save/restore` for sequence 0,
+  `seq_checkpoint_save/restore` for slots) now has the portable sizes `conversation_state_sizes` expects: 1536 B of
+  tails per QSA layer (the indexer tail's slots 0..2) and 4 B of `block_pos` per layer.  Slot 3 is not kept: `qsa_prep`
+  writes it at a block's last cell before it pools the block, the only read, so dropping it is bitwise safe.
+  `block_pos` is CUDA's `idx_block_pos`, `(n/4 - 1)*4` for `n = ids.size() >= 4`, else 0; the Metal kernels keep no such
+  counter, so it is written for the layout and never read back.  Restore requires those sizes.  The batch self-test
+  (5.2) checks the sizes and `block_pos` (step D) and compares tail slots 0..2 after a checkpoint restore (step G).
+- **B3 (landed).** `MtpDrafter::load`'s Metal branch makes the drafter's `st_` a descriptor (INT8, unstreamed, the
+  main state's cell count) and registers it with `window_mtp_kv_bind`; the snapshot functions map it to the window's
+  draft-layer K/V (`mkq_/mvq_/mksc_/mvsc_`).  Nothing else reads `st_` on Metal.
+- **B4 (landed; the spec's "(RM)" was wrong).** The window's K/V is already the INT8 snapshot layout byte for byte
+  (int8 codes `[cell][kv head][256]`, fp16 scales `[cell][kv head][4]`, pooled indexer keys f32 `[row][128]`), so no
+  reformatting is needed, only a mapping: `window_kv_of(state)` (window_batch.h) returns the window buffers behind a
+  QSA state the window holds (the main session's, a slot owner's, or the bound draft state), and
+  `conversation_snapshot.cpp`'s `layout`, `valid` and `pools` describe such a state as an unrotated INT8 state over
+  those buffers (`#if defined(STRATA_GPU_METAL)` only).  Every K/V snapshot function (save with retained reuse,
+  validate, restore, source, verify, part sizes) then moves the window's bytes.  The window's pooled buffer has no spare
+  row past `MAXC/4 + 2`; the spare row is never read on Metal (`qsa_score` uses the dead key directly).
+- **Driver (Metal block of `copy_from_slot`).** A lone slot returning to sequence 0 (or a slot that holds the start of a
+  prompt) rewrites sequence 0's cells, so K/V retained from an earlier restore is no longer what it was:
+  `conversations.limit_reuse(0)` keeps the next park from reusing it.  (The CUDA path has the same exposure; it is left
+  unchanged, the CUDA text must stay byte-identical.)
+
+- **Memory (CC review, below).** The cache's budget is part of the engine's memory plan: `generate.cpp` passes
+  `--conversation-cache-mib` to the window (`set_host_reserve`) before the model loads, and `arena_budget.h` counts it
+  as if the process held it already (`ArenaMem::host_reserve`): the streaming arena is that much smaller, the batch
+  slots' sums (resident, anonymous and the RAM term, 1.5) include it, and the choice between a resident pack and
+  streaming adds it to the 12 GiB beside the pack.  The user's shape as estimated in 1.5 (Q2_0 wrapped, 8 slots) still fits with a 16 GiB
+  cache: 72.1 GB resident of 96.2, 39.1 GB anonymous of 82.5.  UD-Q4_K_XL with a 16 GiB cache streams (112.6 GB >
+  96.2), and the engine says why.  The admission reading on Metal counts only the file cache above the floor macOS
+  keeps (`vm.vm_page_filecache_min`).  Memory an eviction frees stays in the process on macOS (the allocator keeps it
+  for reuse), so the reading does not rise; the admission credits it to the incoming snapshot, which reuses it.  With
+  the cache off, the plan is the same bit for bit (`arena_budget_test` case f).
+
+Check: `metal/tools/batch_e2e.py convcache` with the config LocalLane runs (the stage is described in its docstring).
 
 ### 3.12 `serve/server.py` and `metal/setup_mac.py`
 
@@ -1145,3 +1185,31 @@ Each finding above, in order, read in the code rather than the spec. All seven w
 7. The spec's (a)-(e) match the code.
 
 `strata` builds (Release, nice 19, `-j 4`). The unifdef check against `17461ae` prints nothing for every changed file under `src/`. The files under `metal/` are not part of the CUDA/HIP build. Still to run on the real weights: the engine self-test (5.2: `7ae1c05` and `6526d41` changed its steps 8, 9 and M), and the `batch_e2e.py` stages parity, paths, soloagain, drafts, agent, solospeed and throughput.
+
+### CC review (2026-10-15)
+
+Two findings on `mb-cc`, both fixed:
+1. **[major] The memory plan did not count the conversation cache.** The streaming arena was sized to the footprint cap
+   as if the cache took nothing, and the cache's only guard, the 2560 MiB free-memory floor, was read against a macOS
+   figure that counted file cache macOS keeps (its floor here is 24.8 GiB, against 9.6 GiB of file-backed pages when
+   checked: the old reading said 30.5 GiB available, the new one 20.9).  Fixed in both places (3.11, "Memory"): the
+   budget is a host reserve in every rule of `arena_budget.h` and in `ExpertStream::wanted`, and the reading counts
+   only the file cache above that floor.
+2. **[minor] An eviction did not raise the reading on macOS,** so the admission loop could drop every parked
+   conversation and still refuse the park.  Measured on this Mac (CPU only): after freeing 32 segments of 16 MiB the
+   process footprint stayed at 514 MiB, `malloc_zone_pressure_relief` gave back 0 bytes, and the next 32 segments reused
+   the same memory.  The loop now credits the bytes it freed that the reading did not show (freed less what the
+   reading rose by since before `make_room`), and asks macOS only for the rest of the snapshot.  A Metal-only line says
+   when that credit decided a park.
+`generate.cpp` and `conversation_memory.cpp` pass the unifdef check against `17461ae`; the engine builds;
+`arena_budget_test` passes.  Not run on the real weights: before merging, `batch_e2e.py convcache` (no "skip parking"
+from the stricter reading), `throughput` (the slot caps and footprints with the cache off), `parity` and `solospeed`.
+
+### Merge of `mb-e1fix` and `mb-cc` (2026-10-15)
+
+`slots_fit` keeps both changes: the RAM term (review finding 2 above) and the cache's host reserve (CC review, finding
+1).  The reserve is in `add`, so the resident, anonymous and RAM terms each count it once.  In the RAM term it is on
+the needed side (`n*per + ple (+ 2 GB) + 1 GB + reserve <= available - keep`), not also taken off `available`:
+`init_slots` reads memory at startup, before the cache holds anything, so the reading does not contain it.  This is
+how `arena_budget`'s own RAM term counts it.  The `init_slots` log names the cache in the RAM term too.  The cache's
+`arena_budget_test` cases are now (f); the new case (g) checks both together.

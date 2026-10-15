@@ -61,6 +61,8 @@ bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::stri
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
+// CC (#2502 B3): window_mtp_kv_bind - the draft layer's K/V for the conversation snapshots
+#include "../../metal/src/engine/window_batch.h"
 #endif
 
 namespace strata::core {
@@ -253,6 +255,21 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
+    {
+        // CC (#2502 B3): the draft layer's K/V lives in the decode window (window.cpp mkq_ ...).  st_ only describes it,
+        // for the conversation snapshots (conversation_kv_*, the disk sessions' read limits): plain INT8, no ring, no
+        // indexer rows, the session's cells (as the CUDA drafter's state); its pools stay null - window_kv_of maps
+        // this state's address to the window's buffers.  Nothing else reads st_ on Metal (kv_restore: kv_mode 0).
+        const int64_t cells = ss.qsa_states != nullptr && ss.qsa_alloc > 0 ? ss.qsa_states[ss.qsa_primary()].max_cells : 0;
+        const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+        st_.kv_int8 = true;
+        st_.max_cells = cells;
+        st_.n_pages = (cells + page - 1) / page;
+        st_.n_slots = st_.n_pages;
+        st_.kv_mode = 0;
+        st_.idx_pooled_rows = 0;
+        strata::metal_engine::window_mtp_kv_bind(&st_);
+    }
     return strata::metal_engine::mtp_load(rt_dir, max_t, err);
 #endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
