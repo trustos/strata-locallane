@@ -238,6 +238,8 @@ return tail(list, params, counter)
   - `(double)u < cum`;
   - the fallback `id[max(n_keep-1, 0)]`.
 - **One addition (D9).** After the temperature-stage sum and before the draw: `if (!std::isfinite(smx) || !std::isfinite(sum) || !(sum > 0.0)) return list.id[0];`, with the `nonfinite` flag set.
+- **Nothing kept.** `n_keep == 0` happens only with min_p > 1 (the engine clamps min_p to [0, 1]; hs does not). `tail` then returns `list.id[0]`, the kernel's `sel_ids[0]`, before the D9 check, so D9 does not fire. (`sampled_reference` reads `sel_ids[-1]` there, so it is not the oracle for this case.)
+- **Invalid input.** `sample` returns `hs::kInvalid` (-1) for a null row or V ≤ 0, and `tail` for an empty list. It is never a token id, so a caller can tell a missing row from a draw of token 0.
 
 ### 3.3 Selection order (host)
 
@@ -266,7 +268,7 @@ These were computed by a verbatim transcription of `host_philox_uniform`, and an
 - **Same host:** bitwise equal to `sampled_reference` on finite logits whenever every `v*inv_t` is finite.
 - **Rows that trip D9** differ from CUDA by design. CUDA's pick on those rows is driven by NaN arithmetic.
 - **Against the CUDA kernel**, the results are equal except for last-ulp differences: `exp`, `logf` and fmad contraction differ between libm and the CUDA math library. A difference changes a pick only when u lies within about 1e-16 of a cumulative boundary, or a logit lies within an ulp of the min_p threshold.
-- `host_sampler.h` refuses to compile under `__FAST_MATH__`.
+- `host_sampler.h` refuses to compile under `__FAST_MATH__` or `__FINITE_MATH_ONLY__`, and, with clang 18+, under `-fno-honor-nans` or `-fno-honor-infinities` (6.1).
 
 ---
 
@@ -299,6 +301,7 @@ These were computed by a verbatim transcription of `host_philox_uniform`, and an
   - One stderr note prints per process.
   - This changes a pick only where CUDA's pick comes from NaN arithmetic, so parity on finite rows is unchanged.
   - Inputs that reach it: `penalty_repeat ≤ 0` on a seen positive logit, a +inf logit, or a temperature so small that `v*inv_t` overflows (realistic small temperatures such as 1e-4 do not). An all-NaN row returns 0, which is CUDA's sentinel too.
+  - It does not fire when nothing is kept (min_p > 1, 3.2): that pick is CUDA's `sel_ids[0]` and involves no NaN.
 
 ---
 
@@ -347,12 +350,14 @@ Per row the host cost stays at or below 55 µs, under the 0.3 ms budget in every
 - The code is C++17-compatible; the metal build compiles C++20.
 - It includes only std headers, plus `<arm_neon.h>` under `__ARM_NEON` with a scalar fallback.
 - No Metal and no `strata/` includes.
-- `#error` under `__FAST_MATH__`.
+- `#error` under `__FAST_MATH__` or `__FINITE_MATH_ONLY__` (set by -ffast-math and -ffinite-math-only).
+- `-fno-honor-nans` and `-fno-honor-infinities` alone set no macro. With clang 18+ (`__has_warning("-Wnan-infinity-disabled")`), a `static_assert` probe on `__builtin_nanf` / `__builtin_inff`, compiled with that warning as an error, refuses them too.
 
 **Contents** (namespace `strata::metal_engine::hs`):
 
 ```cpp
 constexpr int kSelMax = 64;
+constexpr int32_t kInvalid = -1;   // sample / tail on invalid input (null row, V <= 0, empty list); never a token id
 struct Params { int top_k = 20; float top_p = 0.95f, min_p = 0.0f, temperature = 1.0f; int min_keep = 1;
                 int penalty_last_n = 0; float penalty_repeat = 1.0f, penalty_freq = 0.0f, penalty_present = 0.0f;
                 uint64_t seed = 0; };
@@ -375,6 +380,7 @@ int32_t  sample(const float* logits, int n_vocab, const Params& p, uint64_t coun
                 const int32_t* hist, int hist_len, Scratch& s, bool* nonfinite = nullptr);
 ```
 
+- `sample` returns `kInvalid` for a null row or n_vocab ≤ 0; every other return is an id in [0, n_vocab).
 - `cnt` stays all zero between calls; only the touched ids are reset.
 - Counts fit in uint16, because the window is at most 4096 entries; it is clamped to 65535 anyway.
 - The header does no I/O. `nonfinite` reports D9 to the caller, which prints the note.
@@ -409,7 +415,7 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
 - `Window::sample_row(int row, bool batch, const hs::Params&, uint64_t counter, const int32_t* hist, int hist_len, int32_t* tok, std::string& err)`:
   - **solo:** `if (row < 0 || row >= last_T_)` fail; otherwise read from `lm_.as<float>() + (size_t) row * n_vocab_`;
   - **batch:** `batch_logits_row(row)`, where nullptr means fail;
-  - then `hs::sample` with `smp_`.
+  - then `hs::sample` with `smp_`. A negative id (`hs::kInvalid`) fails the row (`err` set, return false), a backstop behind the row checks above.
 - The two extern hooks. The solo hook resolves `hist_dev` with `strata::gpu::host_view` and applies D6.
 - **Timing:** with `STRATA_METAL_SAMPLE_TIMING=1`, every 256 rows print `strata metal: sampled N rows, mean X us, p99 Y us, max Z us` to stderr. p99 comes from a 1 µs histogram up to 2 ms.
 - **Debug dump:** with `STRATA_METAL_SAMPLE_DUMP=<dir>`, each sampled row writes its input logits to `<dir>/<seed>-<counter>.f32` and prints `(seed, counter, id)` to stderr. It is off by default and used to bisect identity failures (8.4).
@@ -552,7 +558,7 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
 - **T1. Philox.**
   - The five goldens of 3.4.
   - 10^6 random (seed, counter) pairs, including carries across 2^32, match the verbatim `host_philox_uniform`.
-  - A serial-pair test: (u_c, u_{c+1}) for c in 0..2^20-1 at two seeds, binned 64×64, must give p ≥ 1e-4.
+  - A serial-pair test: (u_c, u_{c+1}) for c in 0..2^20-1 at two seeds, binned 64×64. Overlapping pairs share a draw, so their plain 64×64 chi-square does not follow χ²(4095). The test uses Good's statistic ψ²₂ − ψ²₁ (circular), which is χ² with 64² − 64 = 4032 df, plus the non-overlapping pairs (u_2j, u_2j+1) as a plain χ² with 4095 df. Both must give p ≥ 1e-4. (Amended in SM1's review.)
 - **T2. Selection.** `select` must equal a brute-force sort by (-v, id) over eligible entries, padded with (-inf, 0).
   - 10^4 rows, V in {16, 64, 1000, 4113}, values quantized to {-1, 0, 0.25, 1, 2}.
   - The rows include NaN, -inf, ±0.0 ties, rows with fewer than k eligible entries, and all-(-inf) rows.
@@ -565,7 +571,7 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
   - **Penalties:** repeat 1.3, freq 0.4, present 0.7; last_n 64 and 256; histories with repeats and -1 padding.
   - **Default run:**
     - the full grid at V in {64, 1000, 4096} without penalties;
-    - 200 fixed-seed grid points per logits kind at V = 248,320;
+    - 200 fixed-seed grid points per logits kind at V = 248,320 (case i takes kind i % 2, so exactly 200 each);
     - 300 fixed-seed penalty points at V ≤ 4096.
   - **`--full`:** the whole Cartesian grid at every V, penalties included.
 - **T4. Goodness of fit against an independent target.**
@@ -573,7 +579,7 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
   - The target is computed in double from the definition: `std::sort` by (-v, id), truncate, softmax. (`long double` is the same type as `double` on arm64 macOS, so it adds nothing.)
   - Bins with expected count under 5 are merged. Pass: p ≥ 1e-4.
   - **Before drawing, the test asserts three things about each fixture:**
-    - (i) every stage the config lists binds;
+    - (i) every stage the config lists binds. Binding is defined per stage: top_k binds when widening the list to 64 changes the kept set (the list is always cut, so only that test means something); top_p and min_p bind when they cut the list at their place in the chain (top_p: fewer than k survive it; min_p: fewer than top_p's survivors survive it). It does not mean that removing the stage changes the result: in C5, min_p alone also keeps 4. (Amended in SM1's review.)
     - (ii) margins: no cumulative sum lies within 1e-9 of top_p, and no logit within 1e-6 of the min_p threshold;
     - (iii) power: for each order mutant (M1 temperature before top_p, M2 min_p on tempered logits, M3 min_p before top_p), λ = N·Σ(p'−p)²/p is at least 10× that config's critical value on at least one config.
 
@@ -583,7 +589,7 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
   | C2 | T 1, top_p 1, k 64 | N(0, 2.5) | (the draw only) |
   | C3 | T 0.3, top_p 0.5, k 20, min_p 0.05 | N(0, 2.5), +4 on 30 head ids | top_k, top_p |
   | C4 | T 2.5, top_p 0.95, k 64 | N(0, 1) | top_p |
-  | C5 | T 0.6, top_p 0.85, k 64, min_p 0.2 | k list = ln p for p = [0.40, 0.20, 0.12, 0.09, 0.07] + 59 entries of 0.12/59; the other 936 ids at ln(0.12/59) − 3 | top_p and min_p. The correct chain keeps 4 ids; M1 and M3 keep 3; M2 keeps 2 |
+  | C5 | T 0.6, top_p 0.85, k 64, min_p 0.2 | k list = ln p for p = [0.40, 0.20, 0.12, 0.09, 0.07] + 59 entries of 0.12/59; the other 936 ids at ln(0.12/59) − 3 | top_p (64 → 5: cum 0.81, then 0.88) and min_p (5 → 4: threshold ln 0.08). The correct chain keeps 4 ids; M1 and M3 keep 3; M2 keeps 2 |
 - **T5. Exact truncation.**
   - Across the T4 draws, zero draws fall outside the kept set.
   - k = 1: every draw is the argmax.
@@ -600,6 +606,8 @@ bool window_sample_row_batch(void* w, int row, const strata::kernels::SamplerPar
   - A negative `penalty_repeat` is finite and must equal the reference.
   - D9 cases return `list.id[0]` and set `nonfinite`: a +inf logit; `penalty_repeat 0` on a seen positive logit; T = 1e-38 and 1e-45 on N(0, 2.5) logits.
   - An all-NaN row returns 0.
+  - min_p > 1 (1.5, 2, inf) keeps nothing: `list.id[0]` is returned and `nonfinite` stays false.
+  - A null row, n_vocab 0 or negative, and an empty list return `kInvalid` (-1).
 - **T8. Toy speculative loop.**
   - Setup: a vocabulary of 32, a deterministic logits function of the last 2 tokens, and a deterministic greedy drafter that is right about 60% of the time.
   - Plain decode is compared with T = 3 windows using the acceptance rule copied from generate.cpp:12683.
@@ -791,11 +799,24 @@ The review raised 26 issues. Each was checked against the code: mb-core `1f75fbd
 - The local run config has no `sampling` block and passes `--spec 2 --mtp`.
 - The engine clamps only min_p and penalty_last_n.
 
+### SM1 implementation review
+
+Six issues, each checked against `host_sampler.h` and `host_sampler_test.cpp` on mb-sm1 (ebbce34). All valid; fixed in the SM1 review commit.
+
+| # | issue | verdict | what changed |
+|---|---|---|---|
+| R1 | T3's V = 248,320 section drew its logits kind at random (224 gauss / 176 quantized), not 200 per kind | Valid. | Case i takes kind i % 2 (exactly 200 each). Every T3 section prints its gauss/quantized split. The 300 penalty points keep a random split (156/144); 8.1 asks for no per-kind count there. |
+| R2 | The IEEE guard caught only -ffast-math | Valid. -ffinite-math-only sets `__FINITE_MATH_ONLY__` 1; -fno-honor-nans and -fno-honor-infinities alone set no macro. | `#error` also under `__FINITE_MATH_ONLY__`; a clang 18+ `static_assert` probe with `-Wnan-infinity-disabled` as an error refuses the other two (checked: all four flags fail to compile, the default flags and `-std=c++17 -Wall -Wextra -pedantic` compile cleanly). 6.1, 3.5. |
+| R3 | D9 fired falsely for min_p > 1 (n_keep 0, sum 0) | Valid. The pick (`list.id[0]`) already matched the kernel's `sel_ids[0]`; only the flag was wrong. | `tail` returns `list.id[0]` when n_keep == 0, before the D9 check. T7 case for min_p 1.5, 2 and inf. 3.2, D9. |
+| R4 | A null row returned token 0, indistinguishable from a draw | Valid. | `hs::kInvalid` (-1) for a null row, n_vocab ≤ 0 and an empty list; `Window::sample_row` fails the row on a negative id (6.2, SM2). T7 case. |
+| R5 | Two places where 8.1 was wrong and the test followed the math | Valid. (a) Overlapping pairs: a plain 64×64 chi-square is not χ²(4095). (b) C5 cannot "bind top_p" if binding means that removing the stage changes the result. | 8.1 T1 names Good's statistic (df 4032) plus the non-overlapping χ²(4095); 8.1 T4 defines binding per stage, and the C5 row gives the cuts. |
+| R6 | `kGrid`'s comment said 10,368 | Valid. kGrid = 5,184. | Comment: 5,184 grid points, 10,368 cases per V with both kinds. |
+
 ## Steps
 
 - **SM0** Commit the revised Metal sampling spec (files: /Users/tenev/Projects/Github.Trustos/Strata/docs/METAL_SAMPLING_SPEC.md; after: -). Done when: docs/METAL_SAMPLING_SPEC.md is committed on metal-batch with this text, Review log included. No other file changes in that commit; the edits to METAL_BATCH_SPEC.md land with SM7.
-- **SM1** Host sampler header and its CPU-only test (with mutation harness) (files: /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/host_sampler.h, /Users/tenev/Projects/Github.Trustos/Strata/metal/tests/host_sampler_test.cpp; after: -). Done when: host_sampler.h: includes only std headers (plus arm_neon under __ARM_NEON with a scalar fallback); #error under __FAST_MATH__; select skips a 16-float block only when bmax <= thr, so NaN blocks are scanned; the D9 guard returns list.id[0] and sets nonfinite; Scratch::prepare exists; the test-only mutation template parameter is present, and production instantiates kNone only. host_sampler_test: builds from the existing tests glob with no CMake edit; includes sampler.hpp by relative path; copies sampler_parity.cpp:137-244 verbatim as one block with a source comment. The default run exits 0 in under 60 s and prints every statistic, with all chi-square tails from the regularized incomplete gamma. T1: 5 goldens, 1e6 pairs, serial-pair p >= 1e-4. T2: brute-force match, including NaN with the row max in one block (list empty and list full) and NaN in the V%16 tail. T3: zero mismatches (full grid at V<=4096 without penalties, 200 fixed-seed points per logits kind at V=248320, 300 penalty points; the reference gets the last min(penalty_last_n,H) history entries; finite logits only). T4: p >= 1e-4 on C1-C5, after the binding, margin and power (lambda >= 10x critical per order mutant) assertions. T5: including the exact 4-way tie boundary (only ids 7 and 9 drawn) and min_keep 3. T6: <= 30/1000 agreements for seeds differing in bit 0/31/32/63. T7: including +inf, repeat 0, negative repeat, T=1e-38 and 1e-45, an all-NaN row. T8: identity for 1e4 seeds with the 60% and always-wrong drafters. T9: median and p99 < 0.3 ms/row at V=248320, k=20/64, with no history and with 64/4096-entry histories. T10: mutants M1-M9 each caught, and the catching check printed. host_sampler_test --full (the whole T3 grid) passes once under a 30-minute deadline.
-- **SM2** Window hook: window_sample.h/.inc, switch, prepare, timing, dump, window.cpp includes (files: /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_sample.h, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_sample.inc, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window.cpp; after: SM1, W2). Done when: strata builds on the Mac. The window.cpp diff is limited to: the three includes; host_view added to the strata::gpu declaration line (anchor: purge_device_allocations); hs::Scratch smp_ and bool sample_row(...) in the public part of class Window; #include "window_sample.inc" after #include "window_batch.inc". No change to run/finish/encode/cache keys/buffers. window_sample.h declares sampling_on, sampling_off_note, window_sample_prepare and window_sample_row. window_sample.inc implements them: the solo row check row < last_T_ over lm_; STRATA_METAL_SAMPLE_TIMING (mean, p99, max); STRATA_METAL_SAMPLE_DUMP; the D6/D8/D9 notes under their stated conditions. host_sampler_test and sample_parity pass. Real-weight smoke, on its own free port with the memory check and never on the live LocalLane ports: 3 prompts x 128 tokens at temperature 0 are token-identical to the base build with STRATA_METAL_SAMPLING unset and =1. No token_chain claim.
+- **SM1** Host sampler header and its CPU-only test (with mutation harness) (files: /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/host_sampler.h, /Users/tenev/Projects/Github.Trustos/Strata/metal/tests/host_sampler_test.cpp; after: -). Done when: host_sampler.h: includes only std headers (plus arm_neon under __ARM_NEON with a scalar fallback); #error under __FAST_MATH__ or __FINITE_MATH_ONLY__, plus the clang -Wnan-infinity-disabled probe; select skips a 16-float block only when bmax <= thr, so NaN blocks are scanned; the D9 guard returns list.id[0] and sets nonfinite; Scratch::prepare exists; the test-only mutation template parameter is present, and production instantiates kNone only. host_sampler_test: builds from the existing tests glob with no CMake edit; includes sampler.hpp by relative path; copies sampler_parity.cpp:137-244 verbatim as one block with a source comment. The default run exits 0 in under 60 s and prints every statistic, with all chi-square tails from the regularized incomplete gamma. T1: 5 goldens, 1e6 pairs, serial-pair p >= 1e-4 (Good's overlapping statistic, df 4032, and a non-overlapping chi2, df 4095). T2: brute-force match, including NaN with the row max in one block (list empty and list full) and NaN in the V%16 tail. T3: zero mismatches (full grid at V<=4096 without penalties, 200 fixed-seed points per logits kind at V=248320, 300 penalty points; the reference gets the last min(penalty_last_n,H) history entries; finite logits only). T4: p >= 1e-4 on C1-C5, after the binding (defined per stage, 8.1 T4), margin and power (lambda >= 10x critical per order mutant) assertions. T5: including the exact 4-way tie boundary (only ids 7 and 9 drawn) and min_keep 3. T6: <= 30/1000 agreements for seeds differing in bit 0/31/32/63. T7: including +inf, repeat 0, negative repeat, T=1e-38 and 1e-45, an all-NaN row, min_p > 1 (list.id[0], no D9), invalid input (kInvalid). T8: identity for 1e4 seeds with the 60% and always-wrong drafters. T9: median and p99 < 0.3 ms/row at V=248320, k=20/64, with no history and with 64/4096-entry histories. T10: mutants M1-M9 each caught, and the catching check printed. host_sampler_test --full (the whole T3 grid) passes once under a 30-minute deadline.
+- **SM2** Window hook: window_sample.h/.inc, switch, prepare, timing, dump, window.cpp includes (files: /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_sample.h, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_sample.inc, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window.cpp; after: SM1, W2). Done when: strata builds on the Mac. The window.cpp diff is limited to: the three includes; host_view added to the strata::gpu declaration line (anchor: purge_device_allocations); hs::Scratch smp_ and bool sample_row(...) in the public part of class Window; #include "window_sample.inc" after #include "window_batch.inc". No change to run/finish/encode/cache keys/buffers. window_sample.h declares sampling_on, sampling_off_note, window_sample_prepare and window_sample_row. window_sample.inc implements them: the solo row check row < last_T_ over lm_; a negative hs::sample id (hs::kInvalid) fails the row; STRATA_METAL_SAMPLE_TIMING (mean, p99, max); STRATA_METAL_SAMPLE_DUMP; the D6/D8/D9 notes under their stated conditions. host_sampler_test and sample_parity pass. Real-weight smoke, on its own free port with the memory check and never on the live LocalLane ports: 3 prompts x 128 tokens at temperature 0 are token-identical to the base build with STRATA_METAL_SAMPLING unset and =1. No token_chain claim.
 - **SM3** Solo and MTP sampling in Verifier::init/run (Metal branches, on V1 as built) (files: /Users/tenev/Projects/Github.Trustos/Strata/src/core/verify.cpp; after: SM2, V1). Done when: Built on mb-core 1f75fbd. verify.cpp includes ../../metal/src/engine/window_sample.h inside #if defined(STRATA_GPU_METAL). The Metal branch of Verifier::init calls window_sample_prepare after a successful window_init when sampling_on(). The Metal branch of Verifier::run: returns false on a failed window_run without touching last_batch_; clears last_batch_ only after success; draws every row with window_sample_row (counter pos0+t, hist_d_/hist_len_) when head_sampling_ && !greedy && temperature > 0 && sampling_on(); calls sampling_off_note() when the switch is off; on a sampling failure returns false without touching batch state. Real-weight daytime checks (free port, memory check, --deadline 1800, never the live LocalLane ports): 8.2 greedy unchanged, i.e. 3 prompts x 512 tokens for temperature absent, 0, and 0 with penalty keys, with the switch off and on, tok/s +/-2%; with the switch off, temperature 0.6 is identical to the base and the D3 note prints once. 8.3: top_k=1 at T 0.6 is token-identical to greedy in solo T=1 and in MTP+suffix as deployed. 8.4: the greedy MTP-vs-no-MTP precondition holds, then 50/50 seeds x 24 tokens are identical at P_dep, and 50/50 x 64 tokens with penalties (presence 1.5, frequency 0.5, repeat 1.1, T 1.0) at penalty_last_n 64 and at 4096; any mismatch is bisected with STRATA_METAL_SAMPLE_DUMP. The unifdef -USTRATA_GPU_METAL -U__APPLE__ diff of verify.cpp against the base prints nothing.
 - **SM4** Per-slot sampling for Metal batch rows (on V1 as built) (files: /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_sample.inc, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window.cpp, /Users/tenev/Projects/Github.Trustos/Strata/metal/src/engine/window_batch.inc, /Users/tenev/Projects/Github.Trustos/Strata/src/core/verify.cpp; after: SM3, V1, W2). Done when: Window::batch_logits_row is declared in class Window and defined in window_batch.inc from W2's row lookup. window_copy_logits_batch is a memcpy from it, and window_sample_row_batch reads through it. In the Metal branch of run_slot_rows, sampling runs after last_batch_/last_t_/nf_mask_/last_rows_/last_pos_b_/last_tokens_ are recorded; it reads slot_sp_[last_rows_[t]] and counter last_pos_b_[t], applies no penalties, and calls sampling_off_note() when the switch is off. On a failure it returns false and leaves the record as it is. No notice-removal step. The real comments are rewritten: init_slots' 'Metal windows (solo and batch) are greedy' and run_slot_rows' 'picks greedily'. Checks: 4 batch slots at T 0.6, top_k 1, including a mixed greedy/sampled window, are token-identical to greedy. 4 concurrent sampled slots (P_dep, distinct seeds, no penalties) each equal the same request alone on a --batch 0 server; this is required when W2's greedy batch parity holds, and a mismatch is bisected. Greedy slots are unchanged against W2's batch_e2e results. Timing log p99 < 0.3 ms/row at S=8, max reported. The unifdef check of verify.cpp prints nothing.
 - **SM5** Metal INFO line: logit_bias=0 and metal_sampling state (deliberate default-path fix) (files: /Users/tenev/Projects/Github.Trustos/Strata/src/program/generate.cpp; after: SM2, G1). Done when: G1's Metal include block also includes ../../metal/src/engine/window_sample.h. Inside the block that prints the shared INFO line, right after the printf anchored on std::printf("INFO logit_bias=1 context=%lld ..., the Metal engine prints 'INFO logit_bias=0 metal_sampling=<0|1>' under #if defined(STRATA_GPU_METAL). engine.info on the server shows logit_bias 0 and metal_sampling as set. A request with a non-empty logit_bias gets the existing refusal from serve/logit_bias.py:44-52 and the engine keeps running (checked by sampling_e2e.py, 8.9). The unifdef diff of generate.cpp against the base prints nothing, and git diff --stat BASE -- include src/kernels serve is empty.
