@@ -650,17 +650,11 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
         err = "metal window: the batch row bindings are not set";
         return false;
     }
-    if (stream_ && !st_->ready() && !stream_arena(err)) return false;
-    flush_fold();   // sequence 0's lazy fold reads the scratch rows this window overwrites
+    if (stream_ && !st_->ready() && !stream_arena(err)) return false;   // (as run(): the arena, planned once)
     const double t0 = now_ms();
-    // ---- the embeddings (the token rows dequantized into R_, broadcast to the streams); text only
-    const size_t rbytes = ref::row_bytes(te.type, N);
-    for (int s = 0; s < S; ++s) {
-        float* r = R_.as<float>() + (size_t) s * HC * N;
-        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tk[s] * rbytes, r, N);
-        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
-    }
-    // ---- the PLE rows: each row's n-grams from its own sequence's token window, the main session's table
+    // ---- the PLE rows: each row's n-grams from its own sequence's token window, the main session's table.  The last
+    // step that can refuse, so it comes first: a refused window has changed no state (window_batch.h) - emb_ is
+    // scratch every window writes before it reads it, and nothing below it fails
     if (ple_on_) {
         uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
         for (int s = 0; s < S; ++s) {
@@ -669,6 +663,17 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
             strata::kernels::ngram_rows(&tk[s], prev, 1, ss_->ple.consts, rows + s * strata::kernels::PLE_N_HEADS);
         }
         if (!ss_->ple.table->gather_batch(rows, (size_t) S, emb_.as<float>(), err)) return false;
+    }
+    const double tf = now_ms();
+    flush_fold();   // sequence 0's lazy fold reads the scratch rows this window overwrites
+    const double fold_ms = now_ms() - tf;   // (not the window's time: bms_ below)
+    // ---- the embeddings (the token rows dequantized into R_, broadcast to the streams); text only.  From here R_ holds
+    // this window's rows, not the last solo window's: mtp_draft / mtp_prefill refuse to read them (bwin_ below)
+    const size_t rbytes = ref::row_bytes(te.type, N);
+    for (int s = 0; s < S; ++s) {
+        float* r = R_.as<float>() + (size_t) s * HC * N;
+        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tk[s] * rbytes, r, N);
+        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
     // ---- the rows' buffers (struct copies into the vectors the cached dispatches point at)
     for (int s = 0; s < S; ++s) {
@@ -741,9 +746,11 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     }
     brows_ = S;
     bpending_ = true;
-    last_T_ = 0;   // a solo commit now fails
-    bwin_ = solo_windows();
-    bms_ = now_ms() - t0;
+    // a solo commit now fails ("commit count out of range"), and with it commit()'s indexer tail repair, which reads the
+    // last solo verify window's tsnap_ and ikr_ slices: a batch window must leave last_T_ = 0
+    last_T_ = 0;
+    bwin_ = solo_windows();   // R_ and lm_ hold this window's rows until the next solo window (copy_logits_batch, mtp_*)
+    bms_ = now_ms() - t0 - fold_ms;
     static const bool trace = std::getenv("STRATA_METAL_TRACE") != nullptr;
     if (trace) {
         std::string rows;
@@ -1424,6 +1431,18 @@ int Window::selftest() {
            "8: while a batch window is pending, run, prompt, prompt_chunk, checkpoint_save/restore, seq_copy/_kv, seq_reset, "
            "seq_checkpoint_save/restore, mtp_prefill, mtp_draft, run_batch, commit and commit_batch(keep 0) refuse; reset logs; "
            "the state is unchanged and its logits readable; commit_batch clears it");
+        {   // committed, R_ still holds the batch window's rows: the draft layer refuses to read them (no solo window since)
+            auto refused_r = [&](bool r) { const bool g2 = !r && e == kBatchRowsInR; e.clear(); return g2; };
+            bool rr = batch_rows_in_R();
+            const bool ndrafter = !mtp_on_;
+            if (!ndrafter) {
+                rr = refused_r(mtp_draft(1, tk, at, 0, 1, dr, prb, 0.f, &nd, e)) && rr;
+                if (mpsrc_ == nullptr && mtp_src_ == nullptr) rr = refused_r(mtp_prefill(tk, 1, at, e)) && rr;
+            }
+            e.clear();
+            ok(rr && state_hash(0) == hz && !bpending_, std::string("8: committed, R_ holds the batch rows: mtp_draft and mtp_prefill "
+               "(no prompt rows named) refuse to read them, nothing changes") + (ndrafter ? " (no drafter loaded: the flag only)" : ""));
+        }
         d = bstep({q}, true);
         ok(d.empty(), "8: the sequence goes on after the guard: its next window equals the reference" + (d.empty() ? "" : ": " + d));
     }
@@ -1505,7 +1524,8 @@ int Window::selftest() {
             ++c;
         }
         const int solo_disp = last_n_disp_;
-        ok(!copy_logits_batch(0, lrow.data()), "9: a solo window ends the batch rows' logits (copy_logits_batch false)");
+        ok(!copy_logits_batch(0, lrow.data()) && !batch_rows_in_R(),
+           "9: a solo window ends the batch rows' logits (copy_logits_batch false) and gives R_ back to the draft layer");
         const double t1 = med(ms), g1 = med(gp);
         std::fprintf(stderr, "strata metal: self-test: 9: window times at cells %lld..%lld (median of %d; host included / GPU): solo T=1 "
                              "%.2f / %.2f ms (%d dispatches); batch %s\n",

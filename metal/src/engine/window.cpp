@@ -344,6 +344,11 @@ private:
     void build_batch(BCached& b, int S, bool sel);
     void bkprof(const std::vector<mtl::Dispatch>& ds, int S);   // STRATA_METAL_KPROF_BATCH=S (test tooling)
     int solo_windows() const { int n = 0; for (int t = 1; t <= MAXT; ++t) n += win_n_[t]; return n; }
+    // EN2: R_ holds the last batch window's rows (committed or not), not the last solo window's: the draft layer must not
+    // read them (mtp_draft always reads R_; mtp_prefill when no prompt chunk's rows are named).  Cleared by the next solo
+    // window (finish() counts it).  Never true without batch slots (bwin_ stays -1)
+    bool batch_rows_in_R() const { return bwin_ >= 0 && bwin_ == solo_windows(); }
+    static constexpr const char* kBatchRowsInR = "metal window: R_ holds a batch window's rows (a solo window runs before the draft layer reads it)";
     SeqView view(int q);
     void flush_fold();
     int selftest();
@@ -2011,6 +2016,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    if (mpsrc_ == nullptr && mtp_src_ == nullptr && batch_rows_in_R()) { err = kBatchRowsInR; return false; }
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -2060,6 +2066,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
                        float min_p, int* n_drafts, std::string& err) {
     if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    if (batch_rows_in_R()) { err = kBatchRowsInR; return false; }
     (void) Tn;
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
