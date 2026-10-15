@@ -1335,21 +1335,41 @@ def stage_agent(run: Run) -> None:
         base = answers.get(0) or next(iter(answers.values()))
         data["same_answers_as_b0"] = {f"b{n}": sum(1 for k, v in a.items() if base.get(k) == v)
                                       for n, a in answers.items()}
-    # every conversation as each server saw it, replayed alone on --batch 0: the batch turns must equal it
+    # every conversation as each server saw it, replayed alone on --batch 0 (its turns in order).  A turn's greedy
+    # answer depends on where its prompt read started, even on --batch 0 alone: the reuse point (a turn checkpoint)
+    # sets the read's chunk boundaries and so the rounding of what is read.  So a turn is compared when its read and
+    # every earlier read of its conversation started at the same point under load as in the replay ("comparable"); the
+    # others are counted (the --batch 0 load is the baseline: the same engine path with other reuse points).
     for n, (msgs_of, res) in sent.items():
         convs = [[(f"b{n}-c{c}t{t}", msgs_of[(c, t)], 300) for t in range(4) if (c, t) in res] for c in range(8)]
         refs = conversation_refs(run, st, [cv for cv in convs if cv])
-        eq = {f"c{c}t{t}": run.same(refs[f"b{n}-c{c}t{t}"], r, allow_empty=True) for (c, t), r in sorted(res.items())}
-        bad = {k: v for k, v in eq.items() if not v["equal"]}
-        data[f"agent-b{n}"]["alone"] = {"equal": len(eq) - len(bad), "of": len(eq),
-                                        "cached": {k: [refs[f"b{n}-{k}"].get("cached_tokens"),
-                                                       res[(int(k[1]), int(k[3]))].get("cached_tokens")] for k in eq}}
-        say(f"  agent-b{n}: {len(eq) - len(bad)} of {len(eq)} turns equal the conversation replayed alone on --batch 0")
-        if n > 0:
-            run.check(st, f"--batch {n}: every turn equals its conversation replayed alone on --batch 0",
-                      len(eq) == 32 and not bad, {k: v for k, v in list(bad.items())[:3]} or f"{len(eq)} of {len(eq)} equal")
-        else:
-            data["b0_load_vs_alone"] = {k: v for k, v in list(bad.items())[:4]}
+        turns = {}
+        for c in range(8):
+            same_so_far = True
+            for t in range(4):
+                if (c, t) not in res:
+                    continue
+                ref, r = refs[f"b{n}-c{c}t{t}"], res[(c, t)]
+                e = run.same(ref, r, allow_empty=True)
+                reuse = [ref.get("cached_tokens"), r.get("cached_tokens")]
+                same_so_far = same_so_far and reuse[0] == reuse[1]
+                turns[f"c{c}t{t}"] = {"equal": e["equal"], "reuse_alone_load": reuse, "comparable": same_so_far,
+                                      "tokens": e["tokens"], "finish": [ref.get("finish"), r.get("finish")],
+                                      **({k: e[k] for k in ("parts_at_char", "ref_at", "got_at")} if not e["equal"] else {})}
+        comp = {k: v for k, v in turns.items() if v["comparable"]}
+        comp_bad = {k: v for k, v in comp.items() if not v["equal"]}
+        other = {k: v for k, v in turns.items() if not v["comparable"]}
+        summary = {"equal": sum(v["equal"] for v in turns.values()), "of": len(turns),
+                   "comparable_equal": len(comp) - len(comp_bad), "comparable": len(comp),
+                   "other_equal": sum(v["equal"] for v in other.values()), "other": len(other)}
+        data[f"agent-b{n}"]["alone"] = {**summary, "turns": turns}
+        say(f"  agent-b{n}: {summary['equal']} of {summary['of']} turns equal the conversation replayed alone on "
+            f"--batch 0; comparable (same reuse points): {summary['comparable_equal']} of {summary['comparable']}; "
+            f"the others: {summary['other_equal']} of {summary['other']}")
+        who = f"--batch {n}" if n > 0 else "--batch 0 under load (the method's baseline)"
+        run.check(st, f"{who}: every turn read from the same points as its replay alone on --batch 0 equals it "
+                      "(at least 4 such turns)", len(turns) == 32 and len(comp) >= 4 and not comp_bad,
+                  {"summary": summary, "differ": dict(list(comp_bad.items())[:3])})
     run.stage_result(st, data)
 
 
