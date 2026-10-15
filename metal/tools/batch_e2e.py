@@ -37,6 +37,9 @@ Stages:
               must equal its replay (the --batch 0 load's agreement with its replay is recorded).
   solospeed   One request at a time on --batch 8 (no slot active) and on --batch 0, the servers interleaved, the same
               prompts: the solo path's decode tok/s with --batch 8 within 2% of --batch 0, and the same answers.
+  drafts      The solo path's answers do not depend on its MTP drafts: a two-turn conversation (the agent stage's
+              conversation 7, whose second turn rejects drafts across QSA block boundaries) on --batch 0 with MTP
+              equals the same turns decoded in --batch 8 slots (STRATA_METAL_SOLO_AGAIN=0, a companion beside them).
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -1233,6 +1236,13 @@ def stage_soloagain(run: Run) -> None:
     run.stage_result(st, data)
 
 
+def agent_system(p: Prompts) -> dict:
+    """The agent stage's shared 2.6K-token system prompt."""
+    return p.fit(2600, lambda k, pad: [{"role": "system", "content": "Romeo agent. You are a coding agent working "
+                                        "in a repository. Read what the tools return and plan the next step.\n\n" +
+                                        p.text(6000, k) + pad}])[0]
+
+
 def agent_messages(p: Prompts, system: dict, client: int, turn: int, history: list) -> list:
     task = (f"{OPENERS[client]} task, step {turn + 1}. Below is the output of a tool call (a file of this repository). "
             "Read it, say what matters for the task, and what you would do next.")
@@ -1278,9 +1288,7 @@ def conversation_refs(run: Run, stage: str, convs: list) -> dict:
 def stage_agent(run: Run) -> None:
     st = "agent"
     p = run.prompts
-    system = p.fit(2600, lambda k, pad: [{"role": "system", "content": "Romeo agent. You are a coding agent working "
-                                          "in a repository. Read what the tools return and plan the next step.\n\n" +
-                                          p.text(6000, k) + pad}])[0]
+    system = agent_system(p)
     data = {}
     answers = {}
     sent: dict = {}
@@ -1474,15 +1482,60 @@ def stage_solospeed(run: Run) -> None:
     run.stage_result(st, data)
 
 
+def stage_drafts(run: Run) -> None:
+    """The solo path's answer must not depend on its drafts (MTP verify windows that keep a prefix).  The agent stage's
+    conversation 7 (two turns; the second reads from 4444 and its verify windows reject drafts across QSA block
+    boundaries: E1 found the indexer-tail bug with it, fixed in 48858ef) on --batch 0 with MTP, against the same turns
+    decoded in a --batch 8 slot (STRATA_METAL_SOLO_AGAIN=0, a companion decoding beside them: one-token rows, no
+    drafts).  Both turns must read from the same points and give the same answers."""
+    st = "drafts"
+    p = run.prompts
+    system = agent_system(p)
+    t0m = agent_messages(p, system, 7, 0, [])
+    data: dict = {}
+    with Server(run, "drafts-b0", 0) as srv:
+        srv.throwaway()
+        em = srv.elog.mark()
+        r0 = Req(srv.url, t0m, 300, "c7t0").start().wait()
+        t1m = agent_messages(p, system, 7, 1, t0m[1:] + [{"role": "assistant", "content": r0.get("text") or ""}])
+        r1 = Req(srv.url, t1m, 300, "c7t1").start().wait()
+        f = engine_figures(srv.elog.since(em))
+        data["b0"] = {"legs": f["legs"], "drafts": f["drafts"]}
+    with Server(run, "drafts-b8", 8, engine_env={"STRATA_METAL_SOLO_AGAIN": "0"}) as srv:
+        srv.throwaway()
+        comp = Req(srv.url, p.user(3000, 4242, "Golf"), 1200, "companion").start()
+        comp.wait_tokens(5, 120)
+        em = srv.elog.mark()
+        s0 = Req(srv.url, t0m, 300, "c7t0").start().wait()
+        s1 = Req(srv.url, t1m, 300, "c7t1").start().wait()
+        f = engine_figures(srv.elog.since(em))
+        companion_on = not comp.done.is_set()
+        rc = comp.wait()
+        turn_prompts = {s0.get("prompt_tokens"), s1.get("prompt_tokens")}
+        data["b8"] = {"batch_rows": f["batch_rows"], "companion_on": companion_on, "companion_tokens": rc.get("completion_tokens"),
+                      "turn_solo_legs": [x for x in f["legs"] if x["generated"] > 1 and x["prompt"] in turn_prompts]}
+    turns = {"c7t0": (r0, s0), "c7t1": (r1, s1)}
+    data["turns"] = {k: {"cached": [a.get("cached_tokens"), b.get("cached_tokens")], **run.same(a, b)}
+                     for k, (a, b) in turns.items()}
+    run.check(st, "the --batch 8 turns decoded in slots (no solo leg of theirs; the companion decoded until they ended)",
+              not data["b8"]["turn_solo_legs"] and companion_on and data["b8"]["batch_rows"] >= 600, data["b8"])
+    run.check(st, "the --batch 0 turns (MTP drafts, some rejected) equal the same turns in a slot, read from the same "
+              "points", all(completed(a) and completed(b) and v["equal"] and v["cached"][0] == v["cached"][1]
+                            for (a, b), v in zip(turns.values(), data["turns"].values())),
+              {"turns": data["turns"], "b0_drafts": data["b0"]["drafts"]})
+    run.stage_result(st, data)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
-          "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort}
+          "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
+          "drafts": stage_drafts}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
-          "solospeed": 240, "tputshort": 90}
+          "solospeed": 240, "tputshort": 90, "drafts": 120}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
