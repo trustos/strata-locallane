@@ -247,6 +247,22 @@ def _timeout_env(name: str, default: float) -> float | None:
     return None if v <= 0 else v
 
 
+def _seconds_env(name: str, default: float, least: float = 1.0) -> float:
+    """An optional tuning variable in seconds: unset or empty -> `default`; not a finite number (e.g. "5m") -> `default`
+    with one printed warning (the server still starts); otherwise at least `least`."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            raise ValueError(raw)
+    except ValueError:
+        print(f"[strata] {name}={raw!r} is not a number of seconds; using {default:g}", flush=True)
+        return default
+    return max(least, v)
+
+
 # #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
 # prompt chunk for minutes without a line.  But an engine that prints nothing for ENGINE_STALL_S and also uses no CPU time and
 # moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
@@ -944,6 +960,8 @@ class StrataEngine:
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
             self.solo_waiting = 0                       # EN2: requests with pictures waiting for the slots to drain
                                                         # (an engine whose slots take text only: INFO batch_vision=0)
+            self.vision_waiting = 0                     # EN2: ... those of `waiting` that are such requests (never
+                                                        # in wait_lens: they take no slot and no read gives way to them)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -1418,13 +1436,19 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, vision: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first.
+        `vision` (EN2): a request with pictures beside text-only slots.  It is counted in vision_waiting too and its
+        prompt length stays out of wait_lens: it never takes a slot, so a solo request is not STOPped into one for it
+        (`_text_waiting`) and no read gives way to it (`_shorter_waiting`); it waits for the solo request's DONE."""
         entry = [plen]
         with self.slot_cv:
             self.waiting += 1
-            self.wait_lens.append(entry)
+            if vision:
+                self.vision_waiting += 1
+            else:
+                self.wait_lens.append(entry)
         beat = time.monotonic()
         try:
             while True:
@@ -1451,7 +1475,9 @@ class StrataEngine:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
+                if vision:              # (its entry was never added: an equal one is another request's)
+                    self.vision_waiting = max(0, self.vision_waiting - 1)
+                elif entry in self.wait_lens:
                     self.wait_lens.remove(entry)
         with self.slot_cv:
             self.ctl_epoch += 1
@@ -1461,7 +1487,7 @@ class StrataEngine:
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
     # EN2: how long a request with pictures waits for text-only slots to drain before it is told to retry (503)
-    VISION_SOLO_WAIT_S = float(os.environ.get("STRATA_VISION_SOLO_WAIT_S") or 300)
+    VISION_SOLO_WAIT_S = _seconds_env("STRATA_VISION_SOLO_WAIT_S", 300.0)     # (at least 1 s; a bad value: 300)
 
     def _vision_batched(self) -> bool:
         """EN2: the engine's batch slots take requests with pictures (BGENI).  The Metal engine says batch_vision=0 on
@@ -1482,9 +1508,15 @@ class StrataEngine:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
+        (EN2: a request with pictures beside text-only slots is not in wait_lens: it would not take the slot.)"""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _text_waiting(self) -> int:
+        """The requests waiting for the control lines that would take a batch slot (the caller holds slot_cv): all
+        of them but those with pictures beside text-only slots (EN2), which wait for a solo request's DONE instead."""
+        return self.waiting - getattr(self, "vision_waiting", 0)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1505,7 +1537,13 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt))
+        # EN2: an engine whose slots take text only (INFO batch_vision=0, the Metal engine): a request with pictures
+        # runs alone on the solo path once no slot is busy, is never STOPped into a slot, and never sends BGENI.  While
+        # it waits for the control lines it is a picture waiter (_take_control's `vision`): a solo text request is not
+        # STOPped into a slot for it, and no read gives way to it.
+        vsolo = bool(embeddings) and not self._vision_batched()
+        vwait = False       # ... counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to solo)
+        ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1515,15 +1553,10 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
-        # EN2: an engine whose slots take text only (INFO batch_vision=0, the Metal engine): a request with pictures
-        # runs alone on the solo path once no slot is busy, is never STOPped into a slot, and never sends BGENI.
-        # vwait: it is counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to the solo path)
-        vsolo = bool(embeddings) and not self._vision_batched()
-        vwait = False
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1555,7 +1588,9 @@ class StrataEngine:
                                 yield None
                         continue                                # take the control lines again and look again
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and (vsolo or (self.waiting == 0 and self.solo_waiting == 0))
+                    # (EN2: a request with pictures waiting for the control lines takes no slot: not a reason to go
+                    # to one; it waits for this request's DONE)
+                    alone = not any(self.slot_busy) and (vsolo or (self._text_waiting() == 0 and self.solo_waiting == 0))
                 if alone and (left > 1 or vsolo):
                     if vwait:                               # it goes now: the slots may be claimed again
                         with self.slot_cv:
@@ -1568,9 +1603,9 @@ class StrataEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
-                    def others():
+                    def others():     # (EN2: not for a request with pictures beside text-only slots: _text_waiting)
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return self._text_waiting() > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved

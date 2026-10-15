@@ -309,6 +309,27 @@ class PickSlot(unittest.TestCase):
                            timeout=60)
         self.assertEqual(r.stdout.strip(), "300.0", r.stderr)   # the default: a busy slot's answer can take minutes
 
+    def test_a_bad_vision_wait_does_not_stop_the_server(self):
+        """An optional tuning variable that is not a number ("5m") leaves the default with one warning; the server
+        module still imports.  Below 1 s it is 1 s."""
+        import os, subprocess
+
+        def got(value):
+            r = subprocess.run([sys.executable, "-c",
+                                "from serve.server import StrataEngine as E; print('WAIT', E.VISION_SOLO_WAIT_S)"],
+                               capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent),
+                               env={**os.environ, "STRATA_VISION_SOLO_WAIT_S": value}, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [x for x in r.stdout.splitlines() if x.startswith("WAIT ")][0], r.stdout
+        for bad in ("5m", "nan", "inf", "five"):
+            line, out = got(bad)
+            self.assertEqual(line, "WAIT 300.0", out)
+            self.assertEqual(out.count("STRATA_VISION_SOLO_WAIT_S"), 1, out)   # said once
+        self.assertEqual(got("0")[0], "WAIT 1.0")
+        self.assertEqual(got("-5")[0], "WAIT 1.0")
+        self.assertEqual(got("  ")[0], "WAIT 300.0")
+        self.assertEqual(got("2.5")[0], "WAIT 2.5")
+
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
@@ -963,6 +984,79 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(sent.count("GEN"), 1, sent)      # no slot went back to the solo path while it waited
         self.assertEqual(e.solo_waiting, 0)
         self.wait_until(lambda: not any(e.slot_busy), what="the slots to be free")
+
+    def _record_sent(self):
+        """Every line the server writes to the engine, in order (BYIELD and BSTOP too, which the fake does not log), as
+        (line, the function that sent it), and at each GENI the DONE lines the control lines had read by then.  A STOP
+        from _control is one sent mid-request (stop_when: someone waits); one from generate_batched is the consumer's
+        own after the answer's last token (the chat handler stops reading at <|im_end|>)."""
+        e, lines, at_geni, dones = self.engine, [], [], []
+        orig, orig_done = e._send, e._parse_done
+
+        def send(line):
+            if line.startswith("GENI "):
+                at_geni.append(list(dones))
+            lines.append((line, sys._getframe(1).f_code.co_name))
+            return orig(line)
+
+        def parse_done(line):
+            dones.append(line.split())
+            return orig_done(line)
+        e._send, e._parse_done = send, parse_done
+        return lines, at_geni
+
+    def _picture_behind_a_solo_text_request(self, text, during):
+        """EN2: a text request runs alone on the solo path (no slot busy) and a request with pictures arrives during
+        its read (`during` "read") or its answer ("answer").  The slots take text only, so the picture never takes one:
+        the text request is not STOPped into a slot for it (it would then decode there without MTP, solo-again off,
+        and the picture would wait for that slot) and its read does not give way to it (BYIELD).  The picture waits
+        for the text request's DONE, then runs alone (GENI)."""
+        self.start(2, more=["--metal-info", "1", "--log-stop"])
+        e = self.engine
+        lines, at_geni = self._record_sent()
+        res, errs = {}, []
+
+        def go(k, fn):
+            try:
+                res[k] = fn()
+            except Exception as ex:     # noqa: BLE001 - reported below
+                errs.append((k, repr(ex)))
+        tt = threading.Thread(target=go, args=("text", lambda: self.chat(text, max_tokens=200)))
+        tt.start()
+        self.wait_until(lambda: "GEN" in self.sent(), what="the text request on the solo path")
+        if during == "answer":
+            time.sleep(0.3)                               # its read is one chunk: it is answering now
+        tp = threading.Thread(target=go, args=("pic", self.picture_request))
+        tp.start()
+        self.wait_until(lambda: e.waiting == 1, what="the picture to wait for the control lines")
+        with e.slot_cv:
+            waiting = (getattr(e, "vision_waiting", None), list(e.wait_lens))
+        self.assertTrue(tt.is_alive(), "the text request ended before the picture arrived")
+        time.sleep(0.3)                                   # (a STOP or BYIELD would go out now)
+        for t in (tt, tp):
+            t.join(30)
+        self.assertFalse(tt.is_alive() or tp.is_alive(), "a request never finished")
+        self.assertEqual(errs, [])
+        self.assertEqual(res["text"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual(res["text"]["choices"][0]["finish_reason"], "stop")
+        toks, err = res["pic"]
+        self.assertIsNone(err)
+        self.assertEqual(bytes(t for t in toks if t < 256), b"ok, done.")
+        heads = [x.split()[0] for x, by in lines if not (x == "STOP" and by == "generate_batched")]
+        self.assertEqual(heads, ["GEN", "GENI"], lines)   # no STOP, no BYIELD, no BGEN: the text request ran to its end
+        self.assertEqual(waiting, (1, []))                # counted as a picture waiter; no read gives way to it
+        self.assertEqual([x for x in self.sent() if x != "STOP"], ["GEN", "GENI"])
+        self.assertEqual(len(at_geni), 1)
+        done = at_geni[0][-1] if at_geni[0] else []             # GENI after the text request's DONE: its whole answer
+        self.assertEqual(done[1:2] + done[5:6], [str(len("ok, " + "la " * 15 + "done.") + 1), "stop"], at_geni)
+        self.assertEqual((e.waiting, e.vision_waiting, e.solo_waiting, e.wait_lens), (0, 0, 0, []))
+        self.assertEqual(e.slot_busy, [False, False])
+
+    def test_pictures_wait_for_a_solo_text_answer_instead_of_stopping_it(self):
+        self._picture_behind_a_solo_text_request("LONGREPLY please", during="answer")
+
+    def test_a_long_solo_read_does_not_give_way_to_pictures(self):
+        self._picture_behind_a_solo_text_request("LONGREPLY " + "long " * 600, during="read")
 
     def test_pictures_get_a_retryable_503_when_the_slots_never_drain(self):
         """EN2: the wait is bounded (STRATA_VISION_SOLO_WAIT_S): then GpuBusy with retry_after 5, nothing sent, and
