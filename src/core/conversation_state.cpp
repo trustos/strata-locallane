@@ -159,14 +159,19 @@ namespace strata::metal_engine {
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& error);
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& error);
 }  // namespace strata::metal_engine
+// EN2: window_seq_of / window_seq_checkpoint_* (a batch slot's session has its own sequence in the window)
+#include "../../metal/src/engine/window_batch.h"
 namespace strata::core {
 #endif
 
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
 #if defined(STRATA_GPU_METAL)
-    (void) ss; (void) g;
-    return strata::metal_engine::window_checkpoint_save(c, error);
+    (void) g;
+    // EN2: a batch slot's session saves its own sequence; the main session (0) and any other (-1) the window's own
+    const int q = strata::metal_engine::window_seq_of(&ss);
+    return q > 0 ? strata::metal_engine::window_seq_checkpoint_save(q, c, error)
+                 : strata::metal_engine::window_checkpoint_save(c, error);
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
@@ -188,7 +193,12 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                                      const ModelGeometry& g, std::string& error) {
 #if defined(STRATA_GPU_METAL)
     (void) g;
-    if (!strata::metal_engine::window_checkpoint_restore(c, error)) return false;
+    {
+        // EN2: into a batch slot's own sequence, or (0, -1) the window's own as before
+        const int q = strata::metal_engine::window_seq_of(&ss);
+        if (!(q > 0 ? strata::metal_engine::window_seq_checkpoint_restore(q, c, error)
+                    : strata::metal_engine::window_checkpoint_restore(c, error))) return false;
+    }
     ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
     ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
     return true;
