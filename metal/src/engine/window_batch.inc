@@ -96,7 +96,13 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     if (!stream_ && !env_is("STRATA_METAL_PROMPT", "window")) {
         const double a0 = (double) cx_->allocated();
         const int C = prompt_chunk_cap();
-        if (!pc_setup(C)) { err = "metal window: the prompt buffers do not fit"; return -1; }
+        if (!pc_setup(C)) {
+            // (pc_setup has no failing return today - mtl::Context::alloc exits the process when Metal has no memory -
+            // but a refusal here is a memory outcome, not a programming error: no slots, --batch off, the server
+            // starts; -1 stays for the programming errors above)
+            std::fprintf(stderr, "strata metal: batch slots: none (the prompt buffers at %d rows were not made); --batch is off\n", C);
+            return 0;
+        }
         std::fprintf(stderr, "strata metal: batch slots: the prompt buffers made at %d rows before the measurement (%.2f GB more, "
                              "%.2f GB allocated)\n", pb_.C, ((double) cx_->allocated() - a0) / gb, (double) cx_->allocated() / gb);
     }

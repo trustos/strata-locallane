@@ -60,8 +60,9 @@ uint64_t window_seq_bytes(int64_t max_cells);
 /// STRATA_METAL_SLOTS_FORCE=1 skips the rule.  Fewer than 2 fit: nothing is allocated, no owner is kept, and it
 /// returns 0 (the driver then turns --batch off).  New sequences are zeroed; each owner's ple_prev = {-1, -1},
 /// ple_token = -1.
-/// Returns the number allocated (0, or 2..min(slots.size(), 8)), or -1 with err (window not initialized, called a
-/// second time, a null slot or the main session as a slot, the prompt buffers do not fit).
+/// Returns the number allocated (0, or 2..min(slots.size(), 8)), or -1 with err for a programming error only (window
+/// not initialized, called a second time, a null slot, a slot given twice or the main session as a slot): every
+/// memory outcome (the rule, a prompt-buffer refusal, an allocation that falls short) is a count, 0 at worst.
 /// With STRATA_METAL_BATCH_SELFTEST=1 and at least 2 allocated it runs the batch self-test and exits the process
 /// (0 PASS, 3 FAIL).  `w`: the Verifier's window handle (window_create()).
 int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
