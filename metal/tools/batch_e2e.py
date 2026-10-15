@@ -1,0 +1,1368 @@
+#!/usr/bin/env python3
+"""E1 (EN2, docs/METAL_BATCH_SPEC.md 5.3): the Metal batch slots end to end on the real weights, through serve/server.py.
+
+Run it with the checkout's venv, inside a pause of the live engine: it refuses to start a server while the live engine
+listens on --live-port (8004), or while free memory does not cover the engine plus its slots.  Each stage starts its own
+servers (serve/server.py --engine strata with "parallel": N) on free ports of --ports, one server at a time, and stops
+each one before the next (also on SIGALRM/SIGTERM/SIGINT).
+
+  .venv/bin/python metal/tools/batch_e2e.py --exe build-metal/strata --out OUT --deadline 1500 parity paths ...
+
+Stages:
+  parity      Eight prompts (the spec's 50, 900, 1040, 2100, 8208 and 20000 tokens, plus 300 and 4100 to make eight),
+              each its own content from the first content token after the shared chat header, greedy, 256 tokens.
+              Each alone on a --batch 0 server (the reference, MTP on), then all eight at once (0.25 s apart) on
+              --batch 2, 4 and 8.  Every answer must equal its reference (text and token count).
+  paths       On --batch 8: park + solo-again (A decodes alone, B arrives: A is STOPped into a slot, B ends at 32
+              tokens, A goes back to the solo path); BYIELD (a 20K read gives way to a 50-token request); slot cache
+              (a conversation's second turn continues from the slot that holds its first); cancel mid-decode (a client
+              leaves, BSTOP; a later request reuses the slot); a request arriving while slots decode (8208 tokens:
+              read in 4 pieces between batch windows).  Answers equal their references; the logs show each path.
+  pictures    A synthetic image encoder (this script with --mmproj: deterministic SVE1 records, 8x8 grid) and --vision
+              servers: text slots drain, then the picture runs solo and a text request that came after it waits for it;
+              BYIELD-parked read + picture (no deadlock); a solo text answer is not STOPped for a picture; the bounded
+              wait (STRATA_VISION_SOLO_WAIT_S=5) ends in GpuBusy (503 + Retry-After 5; streamed: retry_after 5).
+              Every answer, the pictures' too, equals a --vision --batch 0 reference.
+  throughput  1, 2, 4 and 8 clients on --batch 8, short prompts (300-1200 tokens) and ~32K contexts (a shared 31.5K
+              system prompt, distinct questions), 256 tokens each; plus --batch 0 at 1 and 8 clients (short).  Reported
+              as the total with prompt reads (tokens / wall) and as the batch windows' decode rate (rows / window time),
+              with the median window ms per S against spec 1.7.  The process footprint after the first 20K prompt and
+              at 8 busy slots, against the cap init_slots printed.
+  soloagain   Two requests start together, one ends at 32 tokens and the other runs to 1024: the long one's tail tok/s
+              with STRATA_METAL_SOLO_AGAIN=1 (back to the solo path with MTP) and =0 (stays in its slot).
+  agent       Agent-like load: 8 clients, each a 4-turn conversation (a shared 2.6K system prompt, ~1,500 new tokens a
+              turn, ~300 tokens asked), staggered starts, on --batch 8, --batch 4 and --batch 0 (one at a time): wall
+              time, tokens written, prompt tokens read vs reused.
+  soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
+              cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
+
+References are kept in --refs (keyed by the build, its arguments and the request), so a later run reuses them.
+Results: OUT/results.json (every check, every figure) and one folder per server with its server.log (with
+STRATA_BATCH_TRACE=1) and engine.log (STRATA_METAL_TRACE=1).  Exit status 0 when every check passed.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+# ---- the synthetic image encoder (serve/server.py's Vision starts `exe --mmproj X --model Y`) ----------------------
+
+
+def fake_vision_main() -> None:
+    """strata-vision's protocol: READY, then `ENC <image> <out>` -> one SVE1 record (int32 'SVE1', n, nx, ny, n_embd,
+    then n x n_embd floats) and `OK <n>`.  The rows are a deterministic function of the image bytes."""
+    import array
+    import hashlib
+    import random
+    import struct
+    width = int(os.environ.get("STRATA_FAKE_VISION_WIDTH", "2560"))
+    grid = int(os.environ.get("STRATA_FAKE_VISION_GRID", "8"))
+    print("READY", flush=True)
+    for line in sys.stdin:
+        f = line.split()
+        if len(f) != 3 or f[0] != "ENC":
+            print("ERR expected: ENC <image> <out>", flush=True)
+            continue
+        try:
+            data = open(f[1], "rb").read()
+        except OSError as e:
+            print(f"ERR {e}", flush=True)
+            continue
+        rnd = random.Random(int.from_bytes(hashlib.sha256(data).digest()[:8], "little"))
+        n = grid * grid
+        rows = array.array("f", (rnd.gauss(0.0, 0.02) for _ in range(n * width)))
+        with open(f[2], "wb") as o:
+            o.write(struct.pack("<5i", 0x31455653, n, grid, grid, width))
+            o.write(rows.tobytes())
+        print(f"OK {n}", flush=True)
+
+
+if __name__ == "__main__" and "--mmproj" in sys.argv[1:]:
+    fake_vision_main()
+    sys.exit(0)
+
+# ---- the test driver ----------------------------------------------------------------------------------------------
+
+import argparse  # noqa: E402
+import base64  # noqa: E402
+import ctypes  # noqa: E402
+import hashlib  # noqa: E402
+import http.client  # noqa: E402
+import json  # noqa: E402
+import random  # noqa: E402
+import re  # noqa: E402
+import signal  # noqa: E402
+import socket  # noqa: E402
+import statistics as stats  # noqa: E402
+import struct  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import zlib  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+GB = 1e9
+ASK = ("\n\nSummarize the text above in detail, section by section, then list three questions it leaves open.")
+OPENERS = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet", "Kilo", "Lima",
+           "Mike", "November", "Oscar", "Papa", "Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey",
+           "Yankee", "Zulu"]
+SPEC_WINDOW_MS = {2: 14.4, 4: 22.5, 8: 40.7}          # spec 1.7; the target is within +10%
+PARITY_LENGTHS = [50, 900, 1040, 2100, 8208, 20000, 300, 4100]
+PARITY_ORDER = [5, 0, 4, 1, 3, 2, 7, 6]               # arrival order: the 20K first (a 50 arrives during its read)
+STOP = threading.Event()                              # set by the signal handler: every wait ends
+
+
+def now() -> float:
+    return time.time()
+
+
+def say(*a) -> None:
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---- memory --------------------------------------------------------------------------------------------------------
+
+try:
+    _LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib")
+except OSError:
+    _LIBPROC = None
+
+
+def proc_mem(pid: int):
+    """(phys_footprint, resident) bytes of a process (proc_pid_rusage RUSAGE_INFO_V2), or None."""
+    if _LIBPROC is None:
+        return None
+    buf = ctypes.create_string_buffer(512)
+    if _LIBPROC.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(2), buf) != 0:
+        return None
+    v = struct.unpack_from("<16s18Q", buf.raw)
+    return v[1 + 7], v[1 + 6]
+
+
+def vm_available_gb() -> float:
+    """free + inactive + speculative + purgeable pages (what a new process can get without paging out)."""
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    page = int(re.search(r"page size of (\d+)", out).group(1))
+    tot = 0
+    for name in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+        m = re.search(rf"{name}:\s+(\d+)", out)
+        tot += int(m.group(1)) if m else 0
+    return tot * page / 2 ** 30
+
+
+def listening(port: int) -> list[int]:
+    r = subprocess.run(["lsof", f"-tiTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True)
+    return [int(x) for x in r.stdout.split()]
+
+
+def seq_bytes(max_cells: int) -> int:
+    """window_seq_bytes (window_batch.h): one slot sequence at max_cells."""
+    maxc = max(4096, (max_cells + 64) // 4 * 4 + 64)
+    mb = maxc // 4 + 2
+    return (36 * (4 * 128 * 48 * 128 + 2 * 4 * 10240 * 3) +
+            12 * (2 * maxc * 512 + 2 * maxc * 16 + 4 * 4 * 128 + 4 * 128 + 4 * mb * 128) + 4 * 9 * 10240)
+
+
+# ---- logs ----------------------------------------------------------------------------------------------------------
+
+
+class LogFile:
+    """A log another process writes: offsets (mark) and the lines since one."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def mark(self) -> int:
+        try:
+            return self.path.stat().st_size
+        except OSError:
+            return 0
+
+    def since(self, mark: int = 0, end: int | None = None) -> list[str]:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(mark)
+                data = f.read() if end is None else f.read(max(0, end - mark))
+        except OSError:
+            return []
+        return data.decode("utf-8", "replace").splitlines()
+
+    def wait_for(self, pattern: str, mark: int, timeout: float) -> str | None:
+        rx = re.compile(pattern)
+        end = now() + timeout
+        while now() < end and not STOP.is_set():
+            for line in self.since(mark):
+                if rx.search(line):
+                    return line
+            time.sleep(0.1)
+        return None
+
+
+RX_BWIN = re.compile(r"strata metal: batch window S=(\d+) \[(.*?)\] ([0-9.]+) ms \(GPU ([0-9.]+) ms, (\d+) dispatches"
+                     r"(, selecting)?")
+RX_SWIN = re.compile(r"strata metal: window pos (\d+) .*?\) ([0-9.]+) ms \(GPU ([0-9.]+) ms")
+RX_PREAD = re.compile(r"strata metal: prompt (\d+) tokens in ([0-9.]+) ms")
+RX_SERVE = re.compile(r"strata serve: prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms .*?, (\d+) generated "
+                      r"in (\d+) ms(?: \(([0-9.]+) tok/s\))?(?:, drafts accepted (\d+) of (\d+))?")
+
+
+def engine_figures(lines: list[str]) -> dict:
+    """What the engine's trace says about a span: batch windows by S, solo windows, prompt reads, solo legs."""
+    by = {}
+    rows = ms = 0.0
+    for ln in lines:
+        m = RX_BWIN.search(ln)
+        if m:
+            s = int(m.group(1))
+            pos = [int(x.split("@")[1].split()[0]) for x in m.group(2).split(", ") if "@" in x]
+            by.setdefault(s, []).append((float(m.group(3)), float(m.group(4)), max(pos) if pos else 0, bool(m.group(6))))
+            rows += s
+            ms += float(m.group(3))
+    win = {}
+    for s, v in sorted(by.items()):
+        h = stats.median(x[0] for x in v)
+        win[str(s)] = {"n": len(v), "ms_median": round(h, 2), "gpu_ms_median": round(stats.median(x[1] for x in v), 2),
+                       "ms_p90": round(sorted(x[0] for x in v)[min(len(v) - 1, int(0.9 * len(v)))], 2),
+                       "max_pos": max(x[2] for x in v), "selecting": sum(1 for x in v if x[3]),
+                       "agg_tok_s": round(s * 1000.0 / h, 1)}
+    solo = [(float(m.group(2)), float(m.group(3))) for m in map(RX_SWIN.search, lines) if m]
+    reads = [(int(m.group(1)), float(m.group(2))) for m in map(RX_PREAD.search, lines) if m]
+    legs = []
+    for m in map(RX_SERVE.search, lines):
+        if m:
+            legs.append({"prompt": int(m.group(1)), "reused": int(m.group(2)), "read": int(m.group(3)),
+                         "read_ms": int(m.group(4)), "generated": int(m.group(5)), "gen_ms": int(m.group(6)),
+                         "drafts": [int(m.group(8)), int(m.group(9))] if m.group(8) else None})
+    solo_legs = [x for x in legs if x["generated"] > 1]
+    return {
+        "batch_windows": win,
+        "batch_rows": int(rows), "batch_ms": round(ms, 1),
+        "batch_decode_tok_s": round(rows * 1000.0 / ms, 1) if ms else None,
+        "solo_windows": len(solo), "solo_window_ms": round(sum(x[0] for x in solo), 1),
+        "prompt_reads": len(reads), "prompt_read_tokens": sum(x[0] for x in reads),
+        "prompt_read_ms": round(sum(x[1] for x in reads), 1),
+        "solo_legs": len(solo_legs), "solo_generated": sum(x["generated"] for x in solo_legs),
+        "solo_gen_ms": sum(x["gen_ms"] for x in solo_legs),
+        "solo_decode_tok_s": round(sum(x["generated"] for x in solo_legs) * 1000.0 /
+                                   max(1, sum(x["gen_ms"] for x in solo_legs)), 1) if solo_legs else None,
+        "drafts": [sum(x["drafts"][0] for x in solo_legs if x["drafts"]), sum(x["drafts"][1] for x in solo_legs if x["drafts"])],
+        "legs": legs,
+    }
+
+
+def slot_caps(lines: list[str]) -> dict:
+    """The terms init_slots printed: resident and anonymous sums against their caps (GB = 1e9 B)."""
+    out = {}
+    for ln in lines:
+        if "strata metal: batch slots:" not in ln:
+            continue
+        m = re.search(r"(\d+) of (\d+) fit", ln)
+        if m:
+            out["fit"], out["asked"] = int(m.group(1)), int(m.group(2))
+        for kind in ("resident", "anonymous"):
+            m = re.search(kind + r" ([0-9.]+) \+ .*?= ([0-9.]+) (<=|>) cap ([0-9.]+) GB", ln)
+            if m:
+                out[kind] = {"base": float(m.group(1)), "sum": float(m.group(2)), "cap": float(m.group(4))}
+        m = re.search(r"process ([0-9.]+) GB", ln)
+        if m:
+            out["process_gb_at_init"] = float(m.group(1))
+        m = re.search(r"sequences made \(([0-9.]+) GB, ([0-9.]+) GB allocated now\)", ln)
+        if m:
+            out["slots_gb"], out["allocated_gb"] = float(m.group(1)), float(m.group(2))
+    return out
+
+
+# ---- prompts -------------------------------------------------------------------------------------------------------
+
+
+class Prompts:
+    """Chat prompts of exact token lengths, rendered and tokenized as serve/server.py does (thinking off)."""
+
+    def __init__(self, tokenizer_dir: str):
+        import strata_tokenizer as ST
+        from serve.frontend import ChatTemplate
+        tp = Path(tokenizer_dir)
+        vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
+        toks = [None] * len(vocab)
+        for t, i in vocab.items():
+            toks[i] = t
+        self.tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                                json.loads((tp / "token_type.json").read_text()))
+        tpl = tp / "chat_template.jinja"
+        self.tpl = ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+        docs = sorted(p for p in (ROOT / "docs").glob("*.md") if not p.name.startswith("METAL_"))
+        text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in docs)
+        self.corpus = self.tok.encode(text)
+
+    def ids(self, messages) -> list[int]:
+        s = self.tpl.render(messages, tools=None, add_generation_prompt=True, enable_thinking=False,
+                            reasoning_effort="none")
+        return self.tok.encode(s, parse_special=True)
+
+    def count(self, messages) -> int:
+        return len(self.ids(messages))
+
+    def text(self, seed: int, n: int) -> str:
+        """About n tokens of the docs corpus, from an offset the seed picks."""
+        n = max(0, n)
+        off = random.Random(seed).randrange(0, max(1, len(self.corpus) - n - 1))
+        return self.tok.decode(self.corpus[off:off + n])
+
+    def fit(self, total: int, make) -> list:
+        """make(k, pad) -> messages whose body holds k corpus tokens followed by the string pad: the messages that
+        render to exactly `total` tokens (k first, then a pad of one-token words for the last few)."""
+        k = max(0, total - self.count(make(0, "")) - 8)
+        for _ in range(60):
+            c = self.count(make(k, ""))
+            if c > total:
+                k = max(0, k - (c - total) - 4)
+                continue
+            if total - c > 48:
+                k += total - c - 8
+                continue
+            j = total - c
+            for _ in range(12):
+                m = make(k, " ok" * j)
+                cj = self.count(m)
+                if cj == total:
+                    return m
+                j += total - cj
+                if j < 0:
+                    break
+            k = max(0, k - 16)
+        raise RuntimeError(f"no body length renders to exactly {total} tokens")
+
+    def user(self, total: int, seed: int, opener: str, ask: str = ASK) -> list:
+        return self.fit(total, lambda k, pad: [{"role": "user",
+                                                "content": f"{opener} report.\n\n{self.text(seed, k)}{pad}{ask}"}])
+
+
+def first_content_token(p: Prompts, messages) -> int:
+    ids = p.ids(messages)
+    return ids[3] if len(ids) > 3 else -1
+
+
+def png(seed: int, w: int = 16, h: int = 16) -> bytes:
+    rnd = random.Random(seed)
+    raw = b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(w * 3)) for _ in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def picture_message(p: Prompts, seed: int, opener: str, n_text: int = 200) -> list:
+    url = "data:image/png;base64," + base64.b64encode(png(seed)).decode()
+    return [{"role": "user", "content": [
+        {"type": "text", "text": f"{opener} picture.\n\n{p.text(seed, n_text)}\n\nDescribe the picture, then summarize the text."},
+        {"type": "image_url", "image_url": {"url": url}}]}]
+
+
+# ---- HTTP client ---------------------------------------------------------------------------------------------------
+
+
+class Req:
+    """One chat completion on its own thread (streamed unless stream=False).  .n counts content chunks as they come;
+    cancel_after=k closes the connection after k chunks (the client leaves)."""
+
+    def __init__(self, url: str, messages, max_tokens: int, label: str = "", stream: bool = True,
+                 cancel_after: int | None = None, timeout: float = 900.0):
+        self.url, self.messages, self.max_tokens, self.label = url, messages, max_tokens, label
+        self.stream, self.cancel_after, self.timeout = stream, cancel_after, timeout
+        self.n = 0
+        self.r: dict = {"label": label, "max_tokens": max_tokens}
+        self.done = threading.Event()
+        self.th = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "Req":
+        self.th.start()
+        return self
+
+    def wait_tokens(self, k: int, timeout: float) -> bool:
+        end = now() + timeout
+        while now() < end and not STOP.is_set():
+            if self.n >= k or self.done.is_set():
+                return self.n >= k
+            time.sleep(0.02)
+        return False
+
+    def wait(self, timeout: float | None = None) -> dict:
+        self.done.wait(timeout if timeout is not None else self.timeout + 60)
+        return self.r
+
+    def _run(self) -> None:
+        body = {"model": "strata", "messages": self.messages, "max_tokens": self.max_tokens, "temperature": 0,
+                "stream": self.stream, "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}
+        if self.stream:
+            body["stream_options"] = {"include_usage": True}
+        host, port = self.url.split("//", 1)[1].split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=self.timeout)
+        r = self.r
+        t0 = r["t_start"] = now()
+        times, text, usage = [], "", {}
+        try:
+            conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+                         headers={"content-type": "application/json"})
+            resp = conn.getresponse()
+            r["status"] = resp.status
+            r["retry_after_header"] = resp.getheader("Retry-After")
+            if not self.stream or resp.status != 200:
+                raw = resp.read().decode("utf-8", "replace")
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    d = {"raw": raw[:500]}
+                if "error" in d:
+                    r["error"] = d["error"]
+                for ch in d.get("choices") or []:
+                    text += ((ch.get("message") or {}).get("content") or "")
+                    r["finish"] = ch.get("finish_reason")
+                usage = d.get("usage") or {}
+                r["t_first"] = now() - t0
+            else:
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    line = line.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    if line == "data: [DONE]":
+                        break
+                    d = json.loads(line[5:])
+                    if "error" in d:
+                        r["error_event"] = d["error"]
+                        continue
+                    usage = d.get("usage") or usage
+                    for ch in d.get("choices") or []:
+                        piece = (ch.get("delta") or {}).get("content") or ""
+                        if ch.get("finish_reason"):
+                            r["finish"] = ch["finish_reason"]
+                        if piece:
+                            if "t_first" not in r:
+                                r["t_first"] = now() - t0
+                            text += piece
+                            times.append(round(now() - t0, 3))
+                            self.n += 1
+                    if self.cancel_after is not None and self.n >= self.cancel_after:
+                        r["cancelled"] = True
+                        try:
+                            conn.sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        break
+        except Exception as e:   # noqa: BLE001 - recorded, the check says what it means
+            r["exception"] = f"{type(e).__name__}: {e}"[:300]
+        finally:
+            conn.close()
+            r["t_end"] = now() - t0
+            r["text"] = text
+            r["chunk_times"] = times
+            r["completion_tokens"] = usage.get("completion_tokens")
+            r["prompt_tokens"] = usage.get("prompt_tokens")
+            r["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            self.done.set()
+
+
+def ok_answer(r: dict) -> bool:
+    return bool(r.get("text")) and r.get("status") == 200 and not r.get("exception") and not r.get("error_event")
+
+
+def brief(r: dict) -> dict:
+    return {k: r.get(k) for k in ("label", "status", "prompt_tokens", "cached_tokens", "completion_tokens", "finish",
+                                  "t_first", "t_end", "cancelled", "exception", "error_event", "error")}
+
+
+# ---- servers -------------------------------------------------------------------------------------------------------
+
+
+class Server:
+    LIVE: list["Server"] = []
+
+    def __init__(self, run: "Run", name: str, parallel: int = 0, engine_env: dict | None = None,
+                 server_env: dict | None = None, vision: bool = False, extra_args=()):
+        self.run, self.name, self.parallel, self.vision = run, name, parallel, vision
+        self.dir = run.out / name
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.engine_env = {"STRATA_METAL_TRACE": "1", **(engine_env or {})}
+        self.server_env = {"STRATA_BATCH_TRACE": "1", **(server_env or {})}
+        self.extra_args = list(extra_args)
+        self.proc = None
+        self.port = None
+        self.engine_pid = None
+        self.mem: list[tuple[float, float, float]] = []    # (t, footprint GB, resident GB)
+        self.slog = LogFile(self.dir / "server.log")
+        self.elog = LogFile(self.dir / "engine.log")
+        self._stop = threading.Event()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> "Server":
+        run = self.run
+        if listening(run.a.live_port):
+            raise SystemExit(f"the live engine listens on :{run.a.live_port}: run this inside tests/engine-pause.sh")
+        need = run.anon_gb + max(self.parallel, 0) * seq_bytes(run.max_context + 128) / 2 ** 30 + 2.0
+        avail = vm_available_gb()
+        if avail < need:
+            raise SystemExit(f"{avail:.1f} GiB free (free + inactive + speculative + purgeable) does not cover the "
+                             f"engine and its slots ({need:.1f} GiB): not starting {self.name}")
+        self.port = run.free_port()
+        cfg = json.loads(json.dumps(run.cfg))
+        cfg["exe"] = str(run.exe)
+        cfg["args"] = list(cfg["args"]) + self.extra_args
+        cfg.pop("parallel", None)
+        if self.parallel:
+            cfg["parallel"] = self.parallel
+        cfg["env"] = {**(cfg.get("env") or {}), **self.engine_env}
+        cfg["log"] = str(self.dir / "engine.log")
+        cfg["port"] = self.port
+        if self.vision:
+            me = str(Path(__file__).resolve())
+            cfg["vision"] = {"exe": me, "mmproj": me, "model": me}
+        (self.dir / "strata.json").write_text(json.dumps(cfg, indent=1))
+        env = dict(os.environ)
+        env.update(self.server_env)
+        env["STRATA_FAKE_VISION_WIDTH"] = str(run.n_embd)
+        say(f"[{self.name}] starting: parallel {self.parallel}, port {self.port}, vision {self.vision}, "
+            f"engine env {self.engine_env}, server env {self.server_env} ({avail:.0f} GiB available)")
+        log = open(self.dir / "server.log", "a")
+        self.proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--engine", "strata", "--config",
+                                      str(self.dir / "strata.json"), "--port", str(self.port)], cwd=ROOT, stdout=log,
+                                     stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        Server.LIVE.append(self)
+        (run.out / "servers.pids").open("a").write(f"{self.proc.pid} {self.name} {self.port}\n")
+        t0 = now()
+        while now() - t0 < 900 and not STOP.is_set():
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"[{self.name}] the server exited ({self.proc.returncode}) while loading; see {self.dir}")
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                c.request("GET", "/health")
+                d = json.loads(c.getresponse().read())
+                c.close()
+                if d.get("loaded"):
+                    break
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            time.sleep(1.0)
+        else:
+            self.stop()
+            raise RuntimeError(f"[{self.name}] did not load")
+        self.load_s = round(now() - t0, 1)
+        self.engine_pid = self._engine_pid()
+        threading.Thread(target=self._sample, daemon=True).start()
+        say(f"[{self.name}] up in {self.load_s} s (engine pid {self.engine_pid})")
+        return self
+
+    def _engine_pid(self) -> int | None:
+        kids = subprocess.run(["pgrep", "-P", str(self.proc.pid)], capture_output=True, text=True).stdout.split()
+        for k in kids:
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", k], capture_output=True, text=True).stdout.strip()
+            if cmd.startswith(str(self.run.exe)):
+                return int(k)
+        return None
+
+    def _sample(self) -> None:
+        while not self._stop.is_set() and self.engine_pid:
+            m = proc_mem(self.engine_pid)
+            if m:
+                self.mem.append((now(), m[0] / GB, m[1] / GB))
+            self._stop.wait(0.5)
+
+    def footprint(self) -> float | None:
+        m = proc_mem(self.engine_pid) if self.engine_pid else None
+        return m[0] / GB if m else None
+
+    def mem_between(self, t0: float, t1: float) -> dict:
+        xs = [m for m in self.mem if t0 <= m[0] <= t1]
+        if not xs:
+            return {}
+        return {"footprint_gb_max": round(max(x[1] for x in xs), 2), "footprint_gb_min": round(min(x[1] for x in xs), 2),
+                "resident_gb_max": round(max(x[2] for x in xs), 2), "samples": len(xs)}
+
+    def throwaway(self) -> None:
+        r = Req(self.url, [{"role": "user", "content": "Zulu warm-up. Say hello."}], 8, "throwaway").start().wait(300)
+        if not ok_answer(r):
+            raise RuntimeError(f"[{self.name}] the throwaway request failed: {brief(r)}")
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self.proc is None:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            self.proc.wait(60)
+        except ProcessLookupError:
+            pass
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.proc.wait(30)
+        for pid in listening(self.port):            # anything left on its port: killed by its PID
+            say(f"[{self.name}] killing pid {pid}, still listening on :{self.port}")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if self.engine_pid:
+            try:
+                os.kill(self.engine_pid, 0)
+                say(f"[{self.name}] the engine (pid {self.engine_pid}) outlived its server: killing it")
+                os.kill(self.engine_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if self in Server.LIVE:
+            Server.LIVE.remove(self)
+        self.proc = None
+        say(f"[{self.name}] stopped")
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+
+# ---- the run -------------------------------------------------------------------------------------------------------
+
+
+class Run:
+    def __init__(self, a):
+        self.a = a
+        self.out = Path(a.out).resolve()
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+        self.exe = Path(a.exe).resolve()
+        args = self.cfg["args"]
+        self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 32768
+        self.anon_gb = a.anon_gb
+        self.n_embd = self._n_embd()
+        self.deadline = now() + a.deadline
+        lo, hi = (int(x) for x in a.ports.split("-"))
+        self.ports = list(range(lo, hi + 1))
+        self._pi = 0
+        self.prompts = Prompts(self.cfg["tokenizer"])
+        self.refs_path = Path(a.refs).resolve() if a.refs else self.out / "refs.json"
+        self.refs = json.loads(self.refs_path.read_text()) if self.refs_path.exists() else {}
+        res = self.out / "results.json"
+        self.results = json.loads(res.read_text()) if res.exists() else {"stages": {}, "checks": []}
+        st = self.exe.stat()
+        self.exe_id = f"{self.exe}:{st.st_size}:{int(st.st_mtime)}"
+
+    def _n_embd(self) -> int:
+        try:
+            from gguf_reader import GGUFFile
+            args = self.cfg["args"]
+            g = GGUFFile(Path(args[args.index("--native") + 1]))
+            return int(next(v for k, v in g.metadata.items() if k.endswith(".embedding_length")))
+        except Exception:   # noqa: BLE001
+            return 2560
+
+    def free_port(self) -> int:
+        for _ in range(len(self.ports)):
+            p = self.ports[self._pi % len(self.ports)]
+            self._pi += 1
+            if not listening(p):
+                return p
+        raise SystemExit(f"no free port in {self.a.ports}")
+
+    def left(self) -> float:
+        return self.deadline - now()
+
+    def check(self, stage: str, name: str, ok: bool, detail=None) -> bool:
+        self.results["checks"].append({"stage": stage, "name": name, "ok": bool(ok), "detail": detail,
+                                       "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        say(f"  {'PASS' if ok else 'FAIL'} {stage}: {name}" + (f" - {json.dumps(detail)[:400]}" if detail is not None else ""))
+        self.save()
+        return ok
+
+    def stage_result(self, stage: str, data: dict) -> None:
+        self.results["stages"][stage] = data
+        self.save()
+
+    def save(self) -> None:
+        (self.out / "results.json").write_text(json.dumps(self.results, indent=1))
+        self.refs_path.write_text(json.dumps(self.refs, indent=1))
+
+    # references: the same request alone on a --batch 0 server of this build
+    def ref_key(self, messages, max_tokens: int, vision: bool, after: str | None) -> str:
+        h = hashlib.sha1(json.dumps([self.exe_id, self.cfg["args"], vision, messages, max_tokens, after],
+                                    sort_keys=True).encode()).hexdigest()
+        return h[:20]
+
+    def ensure_refs(self, stage: str, items: list, vision: bool = False) -> dict:
+        """items: (name, messages, max_tokens[, after_name]) in the order they are sent alone; returns name -> ref.
+        Any missing: a --batch 0 server sends all of them again, in order (a chained item follows its first turn)."""
+        keys = {}
+        for it in items:
+            after = keys.get(it[3]) if len(it) > 3 and it[3] else None
+            keys[it[0]] = self.ref_key(it[1], it[2], vision, after)
+        if not all(k in self.refs for k in keys.values()):
+            with Server(self, f"{stage}-ref", 0, vision=vision) as srv:
+                srv.throwaway()
+                for it in items:
+                    r = Req(srv.url, it[1], it[2], it[0]).start().wait()
+                    if not ok_answer(r):
+                        raise RuntimeError(f"reference {it[0]} failed: {brief(r)}")
+                    self.refs[keys[it[0]]] = {k: r.get(k) for k in ("text", "completion_tokens", "prompt_tokens",
+                                                                     "cached_tokens", "finish")}
+                    say(f"  ref {it[0]}: {r['prompt_tokens']} prompt ({r['cached_tokens']} cached), "
+                        f"{r['completion_tokens']} tokens, {r['t_end']:.1f} s")
+                self.save()
+        return {name: self.refs[k] for name, k in keys.items()}
+
+    def same(self, ref: dict, got: dict) -> dict:
+        a, b = ref.get("text") or "", got.get("text") or ""
+        eq = bool(a) and a == b and ref.get("completion_tokens") == got.get("completion_tokens")
+        d = {"equal": eq, "tokens": [ref.get("completion_tokens"), got.get("completion_tokens")]}
+        if not eq:
+            k = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
+            d.update(parts_at_char=k, ref_at=a[max(0, k - 30):k + 30], got_at=b[max(0, k - 30):k + 30],
+                     got=brief(got))
+        return d
+
+
+# ---- stages --------------------------------------------------------------------------------------------------------
+
+
+def parity_items(run: Run) -> list:
+    p = run.prompts
+    items = []
+    for i, n in enumerate(PARITY_LENGTHS):
+        items.append((f"p{n}", p.user(n, 100 + i, OPENERS[i]), 256))
+    firsts = [first_content_token(p, it[1]) for it in items]
+    if len(set(firsts)) != len(firsts):
+        raise RuntimeError(f"the parity prompts' first content tokens are not distinct: {firsts}")
+    return items
+
+
+def stage_parity(run: Run) -> None:
+    st = "parity"
+    items = parity_items(run)
+    refs = run.ensure_refs(st, items)
+    for it in items:   # the lengths are what they say
+        n = int(it[0][1:])
+        run.check(st, f"{it[0]} renders to {n} tokens", refs[it[0]]["prompt_tokens"] == n,
+                  {"server": refs[it[0]]["prompt_tokens"], "local": run.prompts.count(it[1])})
+    data = {"refs": {k: {x: v[x] for x in ("prompt_tokens", "cached_tokens", "completion_tokens")} for k, v in refs.items()}}
+    for n in run.a.parity_n:
+        if run.left() < 240:
+            run.check(st, f"--batch {n}: run", False, "skipped: the deadline")
+            continue
+        with Server(run, f"parity-b{n}", n) as srv:
+            srv.throwaway()
+            em, t0 = srv.elog.mark(), now()
+            reqs = []
+            for i in PARITY_ORDER:
+                reqs.append(Req(srv.url, items[i][1], items[i][2], items[i][0]).start())
+                time.sleep(0.25)
+            res = {r.label: r.wait() for r in reqs}
+            wall = now() - t0
+            fig = engine_figures(srv.elog.since(em))
+            caps = slot_caps(srv.elog.since(0))
+            toks = sum(r.get("completion_tokens") or 0 for r in res.values())
+            eq = {k: run.same(refs[k], v) for k, v in res.items()}
+            run.check(st, f"--batch {n}: every answer equals its --batch 0 reference",
+                      all(e["equal"] for e in eq.values()), {k: v for k, v in eq.items() if not v["equal"]} or
+                      f"{len(eq)} of {len(eq)} equal")
+            smax = max((int(s) for s in fig["batch_windows"]), default=0)
+            run.check(st, f"--batch {n}: batch windows ran (S up to {n})", smax == n and fig["batch_rows"] > 0,
+                      {"S_max": smax, "windows": {s: w["n"] for s, w in fig["batch_windows"].items()}})
+            data[f"b{n}"] = {"wall_s": round(wall, 1), "tokens": toks, "total_tok_s": round(toks / wall, 1),
+                             "engine": {k: v for k, v in fig.items() if k != "legs"}, "caps": caps,
+                             "mem": srv.mem_between(t0, now()), "answers": {k: brief(v) for k, v in res.items()}}
+            say(f"  --batch {n}: {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s; batch windows "
+                f"{fig['batch_decode_tok_s']} tok/s; prompt reads {fig['prompt_read_tokens']} tokens in "
+                f"{fig['prompt_read_ms'] / 1000:.1f} s")
+    run.stage_result(st, data)
+
+
+def stage_paths(run: Run) -> None:
+    st = "paths"
+    p = run.prompts
+    A = p.user(1500, 201, "Alpha")
+    B = p.user(900, 202, "Bravo")
+    C = p.user(20000, 203, "Charlie")
+    D = p.user(50, 204, "Delta")
+    E1 = p.user(2100, 205, "Echo")
+    F = p.user(900, 206, "Foxtrot")
+    G = p.user(1200, 207, "Golf")
+    H1, H2, H3 = p.user(900, 208, "Hotel"), p.user(1500, 209, "India"), p.user(2100, 210, "Juliet")
+    H4 = p.user(600, 211, "Kilo")
+    I1, I2 = p.user(700, 212, "Lima"), p.user(1100, 213, "Mike")
+    J = p.user(8215, 214, "November")      # 8208 rows before its turn checkpoint (the last 7 tokens: the reply's head)
+    items = [("A", A, 400), ("B", B, 32), ("C", C, 64), ("D", D, 64), ("E1", E1, 160), ("F", F, 200),
+             ("G", G, 200), ("H1", H1, 300), ("H3", H3, 300), ("H4", H4, 64), ("I1", I1, 256), ("I2", I2, 256),
+             ("J", J, 128)]
+    refs = run.ensure_refs(st, items)
+    E2 = E1 + [{"role": "assistant", "content": refs["E1"]["text"]},
+               {"role": "user", "content": f"Oscar follow-up.\n\n{p.text(215, 300)}\n\nHow does this relate to the "
+                                           "text before? Answer in detail."}]
+    refs.update(run.ensure_refs(st + "-turn2", [("E1", E1, 160), ("E2", E2, 160, "E1")]))
+    data = {}
+    with Server(run, "paths-b8", 8) as srv:
+        srv.throwaway()
+
+        def step(name):
+            return name, srv.slog.mark(), srv.elog.mark(), now()
+
+        def logs(mk):
+            return srv.slog.since(mk[1]), srv.elog.since(mk[2])
+
+        # 1. park + solo-again: A alone (solo, MTP), B arrives (A STOPped into a slot), B ends at 32, A back to solo
+        mk = step("park")
+        ra = Req(srv.url, A, 400, "A").start()
+        ra.wait_tokens(20, 120)
+        rb = Req(srv.url, B, 32, "B").start()
+        a, b = ra.wait(), rb.wait()
+        sl, el = logs(mk)
+        run.check(st, "park + solo-again: answers equal their references",
+                  run.same(refs["A"], a)["equal"] and run.same(refs["B"], b)["equal"],
+                  {"A": run.same(refs["A"], a), "B": run.same(refs["B"], b)})
+        stop_i = next((i for i, l in enumerate(sl) if "send> STOP" in l), None)
+        bgen_i = next((i for i, l in enumerate(sl) if "send> BGEN" in l and i > (stop_i or 0)), None)
+        back = any("back to the solo path" in l for l in sl)
+        run.check(st, "park: the solo request was STOPped and continued in a slot (BGEN, its prefix reused)",
+                  stop_i is not None and bgen_i is not None and any("slot" in l and "takes" in l for l in el),
+                  {"stop": stop_i, "bgen": bgen_i})
+        run.check(st, "solo-again: A, alone in its slot after B, went back to the solo path", back,
+                  [l for l in sl if "back to the solo path" in l or "gave back" in l][:3] +
+                  [l for l in el if "gave back" in l][:3])
+        data["park"] = {"A": brief(a), "B": brief(b)}
+
+        # 2. BYIELD: a 20K read gives way to a 50-token request at a piece boundary
+        mk = step("byield")
+        rc = Req(srv.url, C, 64, "C").start()
+        srv.elog.wait_for(r"strata metal: prompt \d+ tokens in", mk[2], 60)    # its first piece is read
+        rd = Req(srv.url, D, 64, "D").start()
+        c, d = rc.wait(), rd.wait()
+        sl, el = logs(mk)
+        run.check(st, "BYIELD: answers equal their references",
+                  run.same(refs["C"], c)["equal"] and run.same(refs["D"], d)["equal"],
+                  {"C": run.same(refs["C"], c), "D": run.same(refs["D"], d)})
+        gave = [l for l in el if "gives way" in l]
+        run.check(st, "BYIELD: the 20K read gave way (YIELDED) and went on from its slot",
+                  bool(gave) and any("YIELDED" in l for l in sl), gave[:2])
+        data["byield"] = {"C": brief(c), "D": brief(d), "engine": gave[:3]}
+
+        # 3. slot cache: E1 in a slot (beside F), then its second turn E2 continues from that slot (beside G)
+        mk = step("slotcache")
+        re1 = Req(srv.url, E1, 160, "E1").start()
+        re1.wait_tokens(5, 120)
+        rf = Req(srv.url, F, 200, "F").start()
+        e1, f = re1.wait(), rf.wait()
+        rg = Req(srv.url, G, 200, "G").start()
+        rg.wait_tokens(5, 120)
+        re2 = Req(srv.url, E2, 160, "E2").start()
+        e2, g = re2.wait(), rg.wait()
+        sl, el = logs(mk)
+        okeq = all(run.same(refs[k], v)["equal"] for k, v in (("E1", e1), ("F", f), ("G", g), ("E2", e2)))
+        run.check(st, "slot cache: every answer (E1, its second turn E2, F, G) equals its reference", okeq,
+                  {k: run.same(refs[k], v) for k, v in (("E1", e1), ("F", f), ("G", g), ("E2", e2))})
+        run.check(st, "slot cache: E2 read only its new part (reused as many tokens as alone after E1)",
+                  (e2.get("cached_tokens") or 0) >= (e1.get("prompt_tokens") or 1) - 8 and
+                  e2.get("cached_tokens") == refs["E2"].get("cached_tokens"),
+                  {"E2_cached": e2.get("cached_tokens"), "ref_cached": refs["E2"].get("cached_tokens"),
+                   "E1_prompt": e1.get("prompt_tokens"), "engine": [l for l in el if "gave back" in l][:3]})
+        data["slotcache"] = {k: brief(v) for k, v in (("E1", e1), ("F", f), ("G", g), ("E2", e2))}
+
+        # 4. cancel mid-decode: three in slots, the middle client leaves after 40 tokens; then a fourth request
+        mk = step("cancel")
+        rh1 = Req(srv.url, H1, 300, "H1").start()
+        rh1.wait_tokens(3, 120)
+        rh2 = Req(srv.url, H2, 300, "H2", cancel_after=40).start()
+        time.sleep(0.2)
+        rh3 = Req(srv.url, H3, 300, "H3").start()
+        h2 = rh2.wait()
+        left_at = srv.slog.mark()            # the client left: its slot is BSTOPped while H1 and H3 still decode
+        bstop = srv.slog.wait_for(r"send> BSTOP", left_at, 15)
+        others_busy = not rh1.done.is_set() and not rh3.done.is_set()
+        h1, h3 = rh1.wait(), rh3.wait()
+        h4 = Req(srv.url, H4, 64, "H4").start().wait()
+        sl, el = logs(mk)
+        run.check(st, "cancel: the others (and a request after it) equal their references",
+                  all(run.same(refs[k], v)["equal"] for k, v in (("H1", h1), ("H3", h3), ("H4", h4))),
+                  {k: run.same(refs[k], v) for k, v in (("H1", h1), ("H3", h3), ("H4", h4))})
+        run.check(st, "cancel: the leaving client's slot was stopped (BSTOP) while the other two still decoded",
+                  bool(h2.get("cancelled")) and bstop is not None and others_busy,
+                  {"H2": brief(h2), "bstop": bstop, "others_busy": others_busy})
+        data["cancel"] = {k: brief(v) for k, v in (("H1", h1), ("H2", h2), ("H3", h3), ("H4", h4))}
+
+        # 5. a request arriving while slots decode: J (8208 = 4 x 2048 + 16) read in 4 pieces between batch windows
+        mk = step("arrive")
+        ri1 = Req(srv.url, I1, 256, "I1").start()
+        ri1.wait_tokens(3, 120)
+        ri2 = Req(srv.url, I2, 256, "I2").start()
+        ri2.wait_tokens(20, 120)
+        rj = Req(srv.url, J, 128, "J").start()
+        i1, i2, j = ri1.wait(), ri2.wait(), rj.wait()
+        sl, el = logs(mk)
+        run.check(st, "arrival while slots decode: every answer equals its reference",
+                  all(run.same(refs[k], v)["equal"] for k, v in (("I1", i1), ("I2", i2), ("J", j))),
+                  {k: run.same(refs[k], v) for k, v in (("I1", i1), ("I2", i2), ("J", j))})
+        parts = [l for l in el if "the prompt was read in" in l]
+        pieces = [int(m.group(1)) for m in map(RX_PREAD.search, el) if m]
+        run.check(st, "arrival: J's 8208 rows (8215 tokens) were read in 4 pieces (2048, 2048, 2048, 2064) between "
+                  "batch windows",
+                  any("read in 4 parts" in l for l in parts) and [x for x in pieces if x >= 1024][-4:] ==
+                  [2048, 2048, 2048, 2064], {"engine": parts[-2:], "prompt pieces": pieces[-6:]})
+        data["arrive"] = {k: brief(v) for k, v in (("I1", i1), ("I2", i2), ("J", j))}
+        data["caps"] = slot_caps(srv.elog.since(0))
+        data["mem"] = srv.mem_between(0, now())
+    run.stage_result(st, data)
+
+
+def stage_pictures(run: Run) -> None:
+    st = "pictures"
+    p = run.prompts
+    K1, K2, K3 = p.user(900, 301, "Alpha"), p.user(1300, 302, "Bravo"), p.user(500, 303, "Charlie")
+    L, M = p.user(20000, 304, "Delta"), p.user(50, 305, "Echo")
+    N = p.user(900, 306, "Foxtrot")
+    P1, P2, P3 = picture_message(p, 311, "Golf"), picture_message(p, 312, "Hotel"), picture_message(p, 313, "India")
+    items = [("K1", K1, 300), ("K2", K2, 300), ("K3", K3, 77), ("P1", P1, 64), ("L", L, 64), ("M", M, 200),
+             ("P2", P2, 64), ("N", N, 300), ("P3", P3, 64)]
+    refs = run.ensure_refs(st, items, vision=True)
+    data = {}
+    with Server(run, "pictures-b8", 8, vision=True) as srv:
+        srv.throwaway()
+        # V1: two text requests in slots, a picture arrives (waits for them to drain, without the control lines),
+        # a text request after it waits behind it
+        sm, em = srv.slog.mark(), srv.elog.mark()
+        rk1 = Req(srv.url, K1, 300, "K1").start()
+        rk1.wait_tokens(3, 120)
+        rk2 = Req(srv.url, K2, 300, "K2").start()
+        rk2.wait_tokens(10, 120)
+        rp1 = Req(srv.url, P1, 64, "P1").start()
+        srv.slog.wait_for("pictures: waiting for the slots to drain", sm, 60)
+        rk3 = Req(srv.url, K3, 77, "K3").start()
+        res = {"K1": rk1.wait(), "K2": rk2.wait(), "P1": rp1.wait(), "K3": rk3.wait()}
+        sl, el = srv.slog.since(sm), srv.elog.since(em)
+        run.check(st, "slots drain, then the picture runs solo: every answer equals its reference",
+                  all(run.same(refs[k], v)["equal"] for k, v in res.items()),
+                  {k: run.same(refs[k], v) for k, v in res.items()})
+        wait_i = next((i for i, l in enumerate(sl) if "pictures: waiting for the slots to drain" in l), None)
+        geni_i = next((i for i, l in enumerate(sl) if "send> GENI" in l), None)
+        k3_i = next((i for i, l in enumerate(sl) if re.search(r"send> (GEN|BGEN \d+) 77[ ,]", l)), None)
+        run.check(st, "the picture waited for the slots (no BGENI), and the text request after it went after its GENI",
+                  wait_i is not None and geni_i is not None and k3_i is not None and wait_i < geni_i < k3_i and
+                  not any("BGENI" in l for l in sl + el),
+                  {"wait": wait_i, "GENI": geni_i, "K3": k3_i, "BGENI": [l for l in sl + el if "BGENI" in l][:2]})
+        data["drain"] = {k: brief(v) for k, v in res.items()}
+
+        # V2: a 20K read BYIELDs to a 50-token request, then a picture arrives: no deadlock, all complete
+        sm, em = srv.slog.mark(), srv.elog.mark()
+        rl = Req(srv.url, L, 64, "L").start()
+        srv.elog.wait_for(r"strata metal: prompt \d+ tokens in", em, 60)
+        rm = Req(srv.url, M, 200, "M").start()
+        gave = srv.elog.wait_for("gives way", em, 60)
+        rp2 = Req(srv.url, P2, 64, "P2").start()
+        t0 = now()
+        res = {"L": rl.wait(400), "M": rm.wait(400), "P2": rp2.wait(400)}
+        sl, el = srv.slog.since(sm), srv.elog.since(em)
+        run.check(st, "BYIELD-parked read + picture: everything completes (no deadlock) and equals its reference",
+                  all(r.done.is_set() for r in (rl, rm, rp2)) and all(run.same(refs[k], v)["equal"] for k, v in res.items()),
+                  {"gave_way": gave, "s": round(now() - t0, 1), **{k: run.same(refs[k], v) for k, v in res.items()}})
+        run.check(st, "BYIELD + picture: the picture ran solo (GENI) and nothing sent BGENI",
+                  any("send> GENI" in l for l in sl) and not any("BGENI" in l for l in sl + el) and gave is not None,
+                  {"waited": any("pictures: waiting" in l for l in sl)})
+        data["byield_picture"] = {k: brief(v) for k, v in res.items()}
+
+        # V3: a solo text answer is not STOPped (no BYIELD, no BGEN) for a picture; its GENI follows the text's DONE
+        sm = srv.slog.mark()
+        rn = Req(srv.url, N, 300, "N").start()
+        rn.wait_tokens(20, 120)
+        rp3 = Req(srv.url, P3, 64, "P3").start()
+        res = {"N": rn.wait(), "P3": rp3.wait()}
+        sl = srv.slog.since(sm)
+        gen_i = next((i for i, l in enumerate(sl) if re.search(r"send> GEN 300[ ,]", l)), None)
+        geni_i = next((i for i, l in enumerate(sl) if "send> GENI" in l), None)
+        between = sl[gen_i + 1:geni_i] if gen_i is not None and geni_i is not None else sl
+        run.check(st, "solo text + picture: both equal their references",
+                  all(run.same(refs[k], v)["equal"] for k, v in res.items()),
+                  {k: run.same(refs[k], v) for k, v in res.items()})
+        run.check(st, "solo text + picture: no STOP, BYIELD or BGEN; the GENI follows the text's DONE",
+                  gen_i is not None and geni_i is not None and gen_i < geni_i and
+                  not any(re.search(r"send> (STOP|BYIELD|BGEN)", l) for l in between),
+                  {"GEN": gen_i, "GENI": geni_i, "between": [l for l in between if "send>" in l][:5]})
+        data["solo_text_picture"] = {k: brief(v) for k, v in res.items()}
+        data["caps"] = slot_caps(srv.elog.since(0))
+
+    # V4: the bounded wait
+    with Server(run, "pictures-wait5", 8, vision=True, server_env={"STRATA_VISION_SOLO_WAIT_S": "5"}) as srv:
+        srv.throwaway()
+        q1 = Req(srv.url, p.user(900, 321, "Juliet"), 1500, "Q1").start()
+        q1.wait_tokens(3, 120)
+        q2 = Req(srv.url, p.user(700, 322, "Kilo"), 1500, "Q2").start()
+        q2.wait_tokens(10, 120)
+        t0 = now()
+        p4 = Req(srv.url, picture_message(p, 323, "Lima"), 64, "P4 (not streamed)", stream=False).start().wait(120)
+        t4 = now() - t0
+        t0 = now()
+        p5 = Req(srv.url, picture_message(p, 324, "Mike"), 64, "P5 (streamed)").start().wait(120)
+        t5 = now() - t0
+        busy = q1.n < 1500 and not q1.done.is_set()
+        run.check(st, "bounded wait, not streamed: 503 with Retry-After 5 after ~5 s",
+                  p4.get("status") == 503 and str(p4.get("retry_after_header")) == "5" and 4.0 <= t4 <= 30.0,
+                  {"status": p4.get("status"), "retry_after": p4.get("retry_after_header"), "s": round(t4, 1),
+                   "error": p4.get("error"), "slots_still_busy": busy})
+        ev = p5.get("error_event") or {}
+        run.check(st, "bounded wait, streamed: the error event carries retry_after 5",
+                  ev.get("retry_after") == 5 and ev.get("code") == "server_busy" and 4.0 <= t5 <= 30.0,
+                  {"status": p5.get("status"), "event": ev, "s": round(t5, 1)})
+        for q in (q1, q2):
+            q.cancel_after = 0       # leave: the slots are BSTOPped at their next token
+        q1.wait(120)
+        q2.wait(120)
+        data["bounded_wait"] = {"P4": brief(p4), "P5": brief(p5), "t4": round(t4, 1), "t5": round(t5, 1)}
+    run.stage_result(st, data)
+
+
+def run_clients(srv: Server, reqs: list[tuple], stagger: float = 0.0) -> tuple[dict, float, dict, dict]:
+    """reqs: (label, messages, max_tokens) all at once (stagger s apart) -> (answers, wall, engine figures, memory)."""
+    em, t0 = srv.elog.mark(), now()
+    rs = []
+    for lab, msg, n in reqs:
+        rs.append(Req(srv.url, msg, n, lab).start())
+        if stagger:
+            time.sleep(stagger)
+    res = {r.label: r.wait() for r in rs}
+    t1 = now()
+    return res, t1 - t0, engine_figures(srv.elog.since(em)), srv.mem_between(t0, t1)
+
+
+def tput_row(name: str, n: int, res: dict, wall: float, fig: dict, mem: dict) -> dict:
+    toks = sum(r.get("completion_tokens") or 0 for r in res.values())
+    per = [round((r.get("completion_tokens") or 0) / max(1e-6, r["t_end"] - (r.get("t_first") or 0)), 1)
+           for r in res.values()]
+    row = {"server": name, "clients": n, "wall_s": round(wall, 2), "tokens": toks, "total_tok_s": round(toks / wall, 1),
+           "per_stream_tok_s": per, "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in res.values()),
+           "cached_tokens": sum(r.get("cached_tokens") or 0 for r in res.values()),
+           "batch_decode_tok_s": fig["batch_decode_tok_s"], "batch_ms": fig["batch_ms"],
+           "solo_decode_tok_s": fig["solo_decode_tok_s"], "prompt_read_s": round(fig["prompt_read_ms"] / 1000, 2),
+           "prompt_read_tokens": fig["prompt_read_tokens"],
+           "windows": {s: {k: w[k] for k in ("n", "ms_median", "gpu_ms_median", "agg_tok_s", "max_pos")}
+                       for s, w in fig["batch_windows"].items()},
+           "errors": [brief(r) for r in res.values() if not ok_answer(r)], "mem": mem}
+    say(f"  {name} {n} clients: {toks} tokens in {wall:.1f} s = {row['total_tok_s']} tok/s total; batch windows "
+        f"{fig['batch_decode_tok_s']} tok/s ({fig['batch_ms'] / 1000:.1f} s), solo {fig['solo_decode_tok_s']} tok/s, "
+        f"prompt reads {row['prompt_read_tokens']} tokens in {row['prompt_read_s']} s; windows " +
+        ", ".join(f"S={s} {w['ms_median']} ms" for s, w in sorted(fig["batch_windows"].items(), key=lambda x: int(x[0]))))
+    return row
+
+
+def short_set(p: Prompts, n: int, base: int) -> list:
+    return [(f"s{n}-{i}", p.user(300 + (900 * i) // max(1, n - 1) if n > 1 else 700, base + i, OPENERS[i % 25]), 256)
+            for i in range(n)]
+
+
+def stage_throughput(run: Run) -> None:
+    st = "throughput"
+    p = run.prompts
+    rows = []
+    data = {"rows": rows}
+    with Server(run, "tput-b8", 8) as srv:
+        srv.throwaway()
+        for n in (1, 2, 4, 8):
+            res, wall, fig, mem = run_clients(srv, short_set(p, n, 1000 + 10 * n))
+            rows.append({"context": "short", **tput_row("b8", n, res, wall, fig, mem)})
+        data["caps_short"] = slot_caps(srv.elog.since(0))
+    # windows per S over the short runs, against spec 1.7
+    allw = {}
+    for r in rows:
+        for s, w in r["windows"].items():
+            allw.setdefault(int(s), []).extend([w["ms_median"]] * w["n"])
+    data["short_window_ms"] = {s: round(stats.median(v), 2) for s, v in sorted(allw.items())}
+    for s, target in SPEC_WINDOW_MS.items():
+        got = data["short_window_ms"].get(s)
+        run.check(st, f"short contexts: the S={s} window within +10% of spec 1.7 ({target} ms -> {target * 1.1:.1f})",
+                  got is not None and got <= target * 1.1, {"median_ms": got, "agg_tok_s": round(s * 1000 / got, 1) if got else None})
+
+    # long contexts: the first 20K prompt (footprint after it), then ~32K contexts sharing a 31.5K system prompt
+    system = p.fit(31500, lambda k, pad: [{"role": "system", "content": "Papa reference.\n\n" + p.text(4000, k) + pad}])
+    sys_msg = system[0]
+    with Server(run, "tput-long-b8", 8) as srv:
+        srv.throwaway()
+        caps = slot_caps(srv.elog.since(0))
+        r20 = Req(srv.url, p.user(20000, 4001, "Quebec"), 16, "first-20K").start().wait()
+        fp20 = srv.footprint()
+        data["first_20k"] = {"answer": brief(r20), "footprint_gb": round(fp20 or 0, 2), "caps": caps}
+        cap = (caps.get("anonymous") or {}).get("cap")
+        run.check(st, "the footprint after the first 20K prompt stays under the cap init_slots printed",
+                  ok_answer(r20) and fp20 is not None and cap is not None and fp20 <= cap,
+                  {"footprint_gb": round(fp20 or 0, 2), "anonymous_cap_gb": cap,
+                   "rule_sum_gb": (caps.get("anonymous") or {}).get("sum")})
+        for n in (1, 2, 4, 8):
+            reqs = [(f"l{n}-{i}", [sys_msg, {"role": "user", "content":
+                                             f"{OPENERS[i]} question.\n\n{p.text(4100 + 10 * n + i, 300)}\n\nHow does "
+                                             "this passage relate to the reference above? Answer in detail."}], 256)
+                    for i in range(n)]
+            res, wall, fig, mem = run_clients(srv, reqs)
+            rows.append({"context": "long", **tput_row("b8", n, res, wall, fig, mem)})
+            if n == 8:
+                busy_fp = mem.get("footprint_gb_max")
+                run.check(st, "the footprint at 8 busy slots (~32K contexts) stays under the cap init_slots printed",
+                          busy_fp is not None and cap is not None and busy_fp <= cap and
+                          "8" in fig["batch_windows"],
+                          {"footprint_gb_max": busy_fp, "anonymous_cap_gb": cap,
+                           "rule_sum_gb": (caps.get("anonymous") or {}).get("sum"),
+                           "S8_windows": (fig["batch_windows"].get("8") or {}).get("n")})
+    with Server(run, "tput-b0", 0) as srv:
+        srv.throwaway()
+        for n in (1, 8):
+            res, wall, fig, mem = run_clients(srv, short_set(p, n, 1000 + 10 * n))
+            rows.append({"context": "short", **tput_row("b0", n, res, wall, fig, mem)})
+    run.stage_result(st, data)
+
+
+def tail_rate(long_r: dict, short_end: float) -> float | None:
+    """The long request's tokens per second after the short one ended (its chunks after that moment)."""
+    ts = [t for t in long_r.get("chunk_times") or [] if t > short_end]
+    if len(ts) < 10:
+        return None
+    return round((len(ts) - 1) / (ts[-1] - ts[0]), 1)
+
+
+def stage_soloagain(run: Run) -> None:
+    st = "soloagain"
+    p = run.prompts
+    reps = [(p.user(900, 500 + k, OPENERS[k]), p.user(600, 520 + k, OPENERS[k + 10])) for k in range(run.a.sa_reps)]
+    data = {}
+    for val in ("1", "0"):
+        out = []
+        with Server(run, f"soloagain-{val}", 8, engine_env={"STRATA_METAL_SOLO_AGAIN": val}) as srv:
+            srv.throwaway()
+            for k, (lm, sm) in enumerate(reps):
+                em, sm0 = srv.elog.mark(), srv.slog.mark()
+                rl = Req(srv.url, lm, 1024, f"long{k}").start()
+                time.sleep(0.2)
+                rs = Req(srv.url, sm, 32, f"short{k}").start()
+                s, l_ = rs.wait(), rl.wait()
+                short_end = s["t_end"] + (s["t_start"] - l_["t_start"])
+                fig = engine_figures(srv.elog.since(em))
+                back = any("back to the solo path" in x for x in srv.slog.since(sm0))
+                out.append({"tail_tok_s": tail_rate(l_, short_end), "long": brief(l_), "short": brief(s),
+                            "went_solo": back, "solo_legs": [x for x in fig["legs"] if x["generated"] > 1],
+                            "batch_decode_tok_s": fig["batch_decode_tok_s"], "text": l_.get("text")})
+                say(f"  SOLO_AGAIN={val} rep {k}: tail {out[-1]['tail_tok_s']} tok/s, back to solo {back}, "
+                    f"long {l_.get('completion_tokens')} tokens in {l_['t_end']:.1f} s")
+        data[val] = out
+    t1 = [x["tail_tok_s"] for x in data["1"] if x["tail_tok_s"]]
+    t0 = [x["tail_tok_s"] for x in data["0"] if x["tail_tok_s"]]
+    data["tail_mean"] = {"1": round(stats.mean(t1), 1) if t1 else None, "0": round(stats.mean(t0), 1) if t0 else None}
+    data["default"] = "1" if t1 and t0 and stats.mean(t1) >= stats.mean(t0) else "0"
+    run.check(st, "solo-again vs stay-in-slot measured (the faster one is the default)", bool(t1 and t0),
+              {"tail_tok_s": data["tail_mean"], "default": data["default"],
+               "went_solo_with_1": [x["went_solo"] for x in data["1"]], "went_solo_with_0": [x["went_solo"] for x in data["0"]]})
+    run.check(st, "solo-again and stay-in-slot give the same long answers",
+              all(a["text"] == b["text"] for a, b in zip(data["1"], data["0"])), None)
+    for v in ("1", "0"):
+        for x in data[v]:
+            x.pop("text", None)
+    run.stage_result(st, data)
+
+
+def agent_messages(p: Prompts, system: dict, client: int, turn: int, history: list) -> list:
+    task = (f"{OPENERS[client]} task, step {turn + 1}. Below is the output of a tool call (a file of this repository). "
+            "Read it, say what matters for the task, and what you would do next.")
+    msg = {"role": "user", "content": f"{task}\n\n{p.text(7000 + 97 * client + turn, 1500)}"}
+    return [system] + history + [msg]
+
+
+def stage_agent(run: Run) -> None:
+    st = "agent"
+    p = run.prompts
+    system = p.fit(2600, lambda k, pad: [{"role": "system", "content": "Romeo agent. You are a coding agent working "
+                                          "in a repository. Read what the tools return and plan the next step.\n\n" +
+                                          p.text(6000, k) + pad}])[0]
+    data = {}
+    answers = {}
+    for n in run.a.agent_n:
+        name = f"agent-b{n}"
+        with Server(run, name, n) as srv:
+            srv.throwaway()
+            em, t0 = srv.elog.mark(), now()
+            turns: dict = {c: [] for c in range(8)}
+            res: dict = {}
+
+            def client(c):
+                time.sleep(c * run.a.agent_stagger)
+                hist = []
+                for t in range(4):
+                    msgs = agent_messages(p, system, c, t, hist)
+                    r = Req(srv.url, msgs, 300, f"c{c}t{t}").start().wait()
+                    res[(c, t)] = r
+                    if not ok_answer(r):
+                        return
+                    hist = msgs[1:] + [{"role": "assistant", "content": r["text"]}]
+            th = [threading.Thread(target=client, args=(c,), daemon=True) for c in range(8)]
+            for x in th:
+                x.start()
+            for x in th:
+                x.join(1500)
+            wall = now() - t0
+            fig = engine_figures(srv.elog.since(em))
+            vals = list(res.values())
+            prompt = sum(r.get("prompt_tokens") or 0 for r in vals)
+            cached = sum(r.get("cached_tokens") or 0 for r in vals)
+            toks = sum(r.get("completion_tokens") or 0 for r in vals)
+            fails = [brief(r) for r in vals if not ok_answer(r)]
+            data[name] = {"wall_s": round(wall, 1), "requests": len(vals), "tokens": toks,
+                          "total_tok_s": round(toks / wall, 1), "prompt_tokens": prompt, "reused_tokens": cached,
+                          "read_tokens": prompt - cached, "engine_prompt_read_s": round(fig["prompt_read_ms"] / 1000, 1),
+                          "batch_decode_tok_s": fig["batch_decode_tok_s"], "batch_s": round(fig["batch_ms"] / 1000, 1),
+                          "solo_decode_tok_s": fig["solo_decode_tok_s"], "failures": fails,
+                          "ttft_s_median": round(stats.median(r.get("t_first") or 0 for r in vals), 2) if vals else None,
+                          "windows": {s: {k: w[k] for k in ("n", "ms_median", "agg_tok_s")}
+                                      for s, w in fig["batch_windows"].items()},
+                          "mem": srv.mem_between(t0, now())}
+            answers[n] = {f"c{c}t{t}": r.get("text") for (c, t), r in res.items()}
+            say(f"  {name}: {len(vals)} requests, {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s; prompt "
+                f"{prompt} tokens: {cached} reused, {prompt - cached} read ({fig['prompt_read_ms'] / 1000:.1f} s)")
+            run.check(st, f"--batch {n}: all 32 turns answered", len(vals) == 32 and not fails, fails[:3] or None)
+    if len(answers) > 1:
+        base = answers.get(0) or next(iter(answers.values()))
+        data["same_answers_as_b0"] = {f"b{n}": sum(1 for k, v in a.items() if base.get(k) == v)
+                                      for n, a in answers.items()}
+    run.stage_result(st, data)
+
+
+def stage_soak(run: Run, seconds: int) -> None:
+    st = "soak"
+    p = run.prompts
+    lens = [50, 300, 900, 2100, 4100, 8208]
+    plan = [2, 8, 1, 4, 8, 3, 6, 8, 2, 5]
+    data = {"seconds": seconds}
+    with Server(run, "soak-b8", 8) as srv:
+        srv.throwaway()
+        sm, em, t0 = srv.slog.mark(), srv.elog.mark(), now()
+        done: list = []
+        lock = threading.Lock()
+        target = [plan[0]]
+        stop_at = t0 + seconds
+
+        def worker(w):
+            rnd = random.Random(9000 + w)
+            hist = None
+            k = 0
+            while now() < stop_at and not STOP.is_set():
+                if w >= target[0]:
+                    time.sleep(0.5)
+                    continue
+                k += 1
+                if hist and rnd.random() < 0.2:
+                    msgs = hist + [{"role": "user", "content": f"{OPENERS[w]} next.\n\n{p.text(rnd.randrange(10 ** 6), 400)}"
+                                                               "\n\nAnd this?"}]
+                else:
+                    msgs = p.user(rnd.choice(lens), rnd.randrange(10 ** 6), OPENERS[(w * 3 + k) % 25])
+                cancel = rnd.randrange(5, 60) if rnd.random() < 0.1 else None
+                r = Req(srv.url, msgs, rnd.randrange(16, 384), f"w{w}-{k}", cancel_after=cancel).start().wait()
+                with lock:
+                    done.append(r)
+                if ok_answer(r) and not r.get("cancelled"):
+                    hist = msgs + [{"role": "assistant", "content": r["text"]}]
+                    if p.count(hist) > 12000:
+                        hist = None
+        th = [threading.Thread(target=worker, args=(w,), daemon=True) for w in range(8)]
+        for x in th:
+            x.start()
+        i = 0
+        while now() < stop_at and not STOP.is_set():
+            target[0] = plan[i % len(plan)]
+            i += 1
+            time.sleep(min(30, max(0.1, stop_at - now())))
+        for x in th:
+            x.join(600)
+        t1 = now()
+        sl, el = srv.slog.since(sm), srv.elog.since(em)
+        bad = [brief(r) for r in done if not r.get("cancelled") and not ok_answer(r)]
+        errs = [l for l in el + sl if re.search(r"(^|\s)ERR\b|Traceback|non-finite|failed", l) and
+                "PCIe probe failed" not in l]
+        mem = [m for m in srv.mem if t0 <= m[0] <= t1]
+        first = [m[1] for m in mem if m[0] <= t0 + 60]
+        last = [m[1] for m in mem if m[0] >= t1 - 60]
+        caps = slot_caps(srv.elog.since(0))
+        cap = (caps.get("anonymous") or {}).get("cap")
+        data.update({"requests": len(done), "cancelled": sum(1 for r in done if r.get("cancelled")),
+                     "tokens": sum(r.get("completion_tokens") or 0 for r in done), "failed": bad[:10],
+                     "err_lines": errs[:10], "footprint_first_min_gb": round(max(first), 2) if first else None,
+                     "footprint_last_min_gb": round(max(last), 2) if last else None,
+                     "footprint_max_gb": round(max(m[1] for m in mem), 2) if mem else None, "caps": caps,
+                     "engine": {k: v for k, v in engine_figures(el).items() if k != "legs"}})
+        run.check(st, f"{seconds} s soak: every request answered (or cancelled by its client), no ERR lines",
+                  not bad and not errs and len(done) > 0, {"requests": len(done), "failed": bad[:3], "err": errs[:3]})
+        run.check(st, "soak: no footprint growth (the last minute's peak within 0.5 GB of the first's), under the cap",
+                  bool(first and last) and max(last) <= max(first) + 0.5 and (cap is None or max(m[1] for m in mem) <= cap),
+                  {k: data[k] for k in ("footprint_first_min_gb", "footprint_last_min_gb", "footprint_max_gb")})
+    run.stage_result(st, data)
+
+
+STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
+          "soloagain": stage_soloagain, "agent": stage_agent}
+NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 900}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent soak[:SECONDS]")
+    ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
+    ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--refs", default="", help="the reference answers' file (default OUT/refs.json)")
+    ap.add_argument("--ports", default="8040-8049")
+    ap.add_argument("--live-port", type=int, default=8004, help="the live engine's port: refuse to run while it listens")
+    ap.add_argument("--deadline", type=float, default=1500, help="seconds for this whole run")
+    ap.add_argument("--anon-gb", type=float, default=16.0, help="the engine's own anonymous memory (GiB) the check counts")
+    ap.add_argument("--parity-n", type=int, nargs="+", default=[2, 4, 8])
+    ap.add_argument("--agent-n", type=int, nargs="+", default=[8, 4, 0])
+    ap.add_argument("--agent-stagger", type=float, default=2.0)
+    ap.add_argument("--sa-reps", type=int, default=2)
+    a = ap.parse_args()
+    run = Run(a)
+
+    def on_signal(sig, frame):
+        STOP.set()
+        raise SystemExit(f"signal {sig}: stopping")
+    for s in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    try:
+        for stage in a.stages:
+            name, _, arg = stage.partition(":")
+            need = int(arg or 300) + 120 if name == "soak" else NEED_S.get(name, 300)
+            if run.left() < need:
+                run.check(name, "run", False, f"skipped: {run.left():.0f} s left of the deadline, {need} s needed")
+                continue
+            say(f"== {stage} ({run.left():.0f} s left)")
+            t0 = now()
+            try:
+                if name == "soak":
+                    stage_soak(run, int(arg or 300))
+                else:
+                    STAGES[name](run)
+            except (RuntimeError, OSError, ValueError, KeyError) as e:
+                import traceback
+                traceback.print_exc()
+                run.check(name, "run", False, f"{type(e).__name__}: {e}")
+            say(f"== {stage} done in {now() - t0:.0f} s")
+    finally:
+        for srv in list(Server.LIVE):
+            srv.stop()
+        run.save()
+    checks = [c for c in run.results["checks"]]
+    failed = [c for c in checks if not c["ok"]]
+    say(f"{len(checks) - len(failed)} of {len(checks)} checks passed; results in {run.out / 'results.json'}")
+    for c in failed:
+        say(f"  FAIL {c['stage']}: {c['name']}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
