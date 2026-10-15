@@ -142,6 +142,8 @@ void session_release(SessionState& s) {
 namespace strata::metal_engine {
 void window_reset();   // metal/src/engine/window.cpp: the decode window's running state back to a new sequence's
 }  // namespace strata::metal_engine
+// EN2: window_seq_of / window_seq_reset (a batch slot's session has its own sequence in the window)
+#include "../../metal/src/engine/window_batch.h"
 namespace strata::core {
 #endif
 
@@ -149,7 +151,18 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
-    strata::metal_engine::window_reset();
+    {
+        // EN2: a batch slot's session resets its own sequence; the main session (0), and any session the window does
+        // not know or before the window is up (-1: session_zero runs long before it exists), reset the window's own
+        const int q = strata::metal_engine::window_seq_of(&s);
+        std::string e;
+        if (q > 0) {
+            if (!strata::metal_engine::window_seq_reset(q, e))
+                std::fprintf(stderr, "strata metal: slot sequence %d reset refused: %s\n", q, e.c_str());
+        } else {
+            strata::metal_engine::window_reset();
+        }
+    }
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
