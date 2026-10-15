@@ -738,6 +738,7 @@ bool Window::copy_logits_batch(int row, float* host) const {
 // ---- the batch self-test (STRATA_METAL_BATCH_SELFTEST=1, docs/METAL_BATCH_SPEC.md 5.2): run by init_slots on the
 // real weights, then the process exits (0 PASS, 3 FAIL).  W1's part (A-N): the sequence copies, resets and checkpoints,
 // byte for byte and through solo decodes that must reproduce a reference, the pending guard and the prompt pieces.
+// W2's part (1-9): the batch window against solo one-token windows, bitwise, and its window times.
 int Window::selftest() {
     const double gb = 1e9;
     int checks = 0, fails = 0;
@@ -764,7 +765,7 @@ int Window::selftest() {
         std::fprintf(stderr, "strata metal: self-test: skip \"%s\": %s leaves no fold pending\n", what.c_str(), fold_mode.c_str());
         return ok(cond && pend_fold_ == 0, what.substr(0, what.find(':') + 1) + " the step ran, no fold pending (" + fold_mode + ")");
     };
-    std::fprintf(stderr, "strata metal: self-test (W1): %d slots, %lld cells, %s, %s, hp_ %d\n", n, (long long) max_cells_,
+    std::fprintf(stderr, "strata metal: self-test (W1 + W2): %d slots, %lld cells, %s, %s, hp_ %d\n", n, (long long) max_cells_,
                  stream_ ? "streamed" : "wrapped", fold_mode.c_str(), hp_);
     if (n < 2) { ok(false, "at least 2 slots"); return 3; }
     const int64_t L = 2040;   // the prompt: a decode from it crosses the 2051-cell selection threshold
@@ -1053,8 +1054,341 @@ int Window::selftest() {
     }
     std::fprintf(stderr, "strata metal: self-test: a copy of %lld cells %.1f ms, of %lld cells (%.2f GB) %.1f ms; all %.1f s\n",
                  (long long) L, copy_ms, (long long) (max_cells_ - 1), seq_bytes_at(max_cells_) / gb, full_ms, (now_ms() - t_all) / 1000.0);
+    // ================================================================================================ W2: the batch
+    // window against solo one-token windows, bitwise (docs/METAL_BATCH_SPEC.md 5.2 steps 1-9): every row's greedy token
+    // and its logits row (FNV-1a over the n_vocab floats) must equal the solo T=1 reference's at the same step.
+    const double t_w2 = now_ms();
+    const int Pn = n / 2;    // prompts: slot i + 1 holds prompt i, slot Pn + i + 1 its twin
+    const int NREF = 64;     // reference steps per prompt (5.2's 56, and 8 more for the S = n step)
+    const size_t vb = (size_t) n_vocab_ * 4;
+    std::vector<std::vector<int32_t>> pr((size_t) Pn);
+    std::vector<int64_t> plen((size_t) Pn);
+    std::vector<int32_t> px0((size_t) Pn);
+    for (int i = 0; i < Pn; ++i) {
+        static const int64_t lens[4] = {9, 64, 2040, 777};   // 2040: the decode crosses the 2051-cell selection threshold
+        plen[(size_t) i] = lens[i % 4];
+        auto& p = pr[(size_t) i];
+        p.resize((size_t) plen[(size_t) i]);
+        uint32_t sd = (uint32_t) (101 + i) * 2654435761u + 12345u;
+        const uint32_t range = (uint32_t) std::min<int64_t>(n_vocab_ - 1000, 140000);
+        for (auto& t : p) { sd = sd * 1664525u + 1013904223u; t = (int32_t) ((sd >> 8) % range) + 100; }
+        px0[(size_t) i] = p.back() ^ 0x55;
+    }
+    auto readp = [&](const std::vector<int32_t>& p) -> bool {   // solo windows of up to 8 rows, no head, each committed
+        int32_t o[MAXT];
+        const int64_t len = (int64_t) p.size();
+        for (int64_t c = 0; c < len; c += MAXT) {
+            const int k = (int) std::min<int64_t>(MAXT, len - c);
+            if (!run(k, p.data() + c, c, false, o, err) || !commit(k, err)) return false;
+        }
+        return true;
+    };
+    auto list = [](const std::vector<int>& qs) {
+        std::string r;
+        for (size_t i = 0; i < qs.size(); ++i) r += (i ? "," : "") + std::to_string(qs[i]);
+        return r;
+    };
+    std::fprintf(stderr, "strata metal: self-test (W2): %d prompts of", Pn);
+    for (int i = 0; i < Pn; ++i) std::fprintf(stderr, " %lld", (long long) plen[(size_t) i]);
+    std::fprintf(stderr, " tokens in slots 1..%d, their twins in %d..%d\n", Pn, Pn + 1, 2 * Pn);
+    // 1. prepare: each prompt read into sequence 0 (reset first), copied to its slot, the slot copied to a twin
+    for (int i = 0; i < Pn; ++i) {
+        if (!step_ok(seq_reset(0, err) && readp(pr[(size_t) i]) && seq_copy(0, i + 1, plen[(size_t) i], true, err) &&
+                         seq_copy(i + 1, Pn + i + 1, plen[(size_t) i], true, err),
+                     "1: prompt read and copies"))
+            return 3;
+        d = diff(i + 1, Pn + i + 1, plen[(size_t) i], true);
+        if (!d.empty()) ok(false, "1: the twin of slot " + std::to_string(i + 1) + " byte-equal: " + d + " differs");
+    }
+    ok(true, "1: " + std::to_string(Pn) + " prompts read, copied to their slots and twins (byte-equal)");
+    // 2. the reference: NREF solo one-token windows with the head from each prompt, in sequence 0 (copied from its slot)
+    std::vector<Dec> rf((size_t) Pn);
+    for (int i = 0; i < Pn; ++i) {
+        if (!step_ok(seq_copy(i + 1, 0, plen[(size_t) i], true, err), "2: seq_copy(slot -> 0)")) return 3;
+        int32_t x = px0[(size_t) i], o[MAXT];
+        for (int k = 0; k < NREF; ++k) {
+            if (!step_ok(run(1, &x, plen[(size_t) i] + k, true, o, err), "2: reference window")) return 3;
+            rf[(size_t) i].h.push_back(fnv(lm_.ptr, vb));
+            if (!step_ok(commit(1, err), "2: reference commit")) return 3;
+            rf[(size_t) i].tok.push_back(o[0]);
+            x = o[0];
+        }
+        std::string toks;
+        for (int k = 0; k < 12; ++k) toks += (k ? " " : "") + std::to_string(rf[(size_t) i].tok[(size_t) k]);
+        std::fprintf(stderr, "strata metal: self-test: reference %d from cell %lld: %s ...\n", i, (long long) plen[(size_t) i], toks.c_str());
+    }
+    // per sequence: its prompt and the step its next row runs (its input: the reference token before that step)
+    std::vector<int> tp((size_t) n + 1, -1), ts((size_t) n + 1, 0);
+    for (int i = 0; i < Pn; ++i) tp[(size_t) i + 1] = tp[(size_t) (Pn + i + 1)] = i;
+    std::vector<float> lrow((size_t) n_vocab_);
+    uint64_t bh[MAXT] = {};   // the last batch window's row hashes
+    // one batch window over the rows qs, every row checked against its reference step; committed (keep 1) with commit_it
+    auto bstep = [&](const std::vector<int>& qs, bool commit_it) -> std::string {
+        const int S = (int) qs.size();
+        int32_t tk[MAXT], o[MAXT];
+        int64_t ps[MAXT];
+        int keep[MAXT];
+        for (int s = 0; s < S; ++s) {
+            const int q = qs[(size_t) s], i = tp[(size_t) q], k = ts[(size_t) q];
+            if (i < 0 || k >= NREF) return "sequence " + std::to_string(q) + " has no reference step";
+            tk[s] = k == 0 ? px0[(size_t) i] : rf[(size_t) i].tok[(size_t) k - 1];
+            ps[s] = plen[(size_t) i] + k;
+            keep[s] = 1;
+        }
+        if (!run_batch(qs.data(), S, tk, ps, o, err)) return "run_batch: " + err;
+        std::string bad;
+        for (int s = 0; s < S; ++s) {
+            const int q = qs[(size_t) s], i = tp[(size_t) q], k = ts[(size_t) q];
+            const bool got = copy_logits_batch(s, lrow.data());
+            bh[s] = fnv(lrow.data(), vb);
+            if (!got || bh[s] != fnv(lm_.as<float>() + (size_t) s * n_vocab_, vb)) {
+                bad += "row " + std::to_string(s) + ": copy_logits_batch failed; ";
+            } else if (o[s] != rf[(size_t) i].tok[(size_t) k] || bh[s] != rf[(size_t) i].h[(size_t) k]) {
+                bad += "row " + std::to_string(s) + " (sequence " + std::to_string(q) + ", prompt " + std::to_string(i) + ", step " +
+                       std::to_string(k) + "): token " + std::to_string(o[s]) + " vs " + std::to_string(rf[(size_t) i].tok[(size_t) k]) +
+                       (bh[s] != rf[(size_t) i].h[(size_t) k] ? ", logits differ; " : ", logits equal; ");
+            }
+        }
+        if (copy_logits_batch(S, lrow.data())) bad += "copy_logits_batch reads a row past the window; ";
+        if (commit_it) {
+            if (!commit_batch(keep, err)) return bad + "commit_batch: " + err;
+            for (int s = 0; s < S; ++s) ++ts[(size_t) qs[(size_t) s]];
+        }
+        return bad;
+    };
+    auto bsteps = [&](const std::vector<int>& qs, int windows) -> std::string {
+        for (int j = 0; j < windows; ++j) {
+            const std::string b = bstep(qs, true);
+            if (!b.empty()) return "window " + std::to_string(j) + ": " + b;
+        }
+        return "";
+    };
+    // 3. S = Pn: the slots in order, 48 windows
+    {
+        std::vector<int> rows;
+        for (int i = 0; i < Pn; ++i) rows.push_back(i + 1);
+        d = bsteps(rows, 48);
+        ok(d.empty(), "3: S=" + std::to_string(Pn) + " [" + list(rows) + "], 48 windows: every row's token and logits equal solo T=1" +
+                          (d.empty() ? "" : ": " + d));
+    }
+    // 4. the interleave: sequence 0 (a twin's copy) runs a T=2 window with the head and commits it, which leaves its
+    // fold pending; a batch window over the other twins runs between (flushing that fold before it overwrites the
+    // scratch rows the fold reads); then sequence 0's next solo window
+    {
+        if (!step_ok(seq_copy(Pn + 1, 0, plen[0], true, err), "4: seq_copy(twin -> 0)")) return 3;
+        tp[0] = 0;
+        ts[0] = 0;
+        const int mt = max_t_;
+        max_t_ = MAXT;   // the engine's head windows may be capped below 2 (--mtp-max-t)
+        int32_t two[2] = {px0[0], rf[0].tok[0]}, o[MAXT];
+        bool g = run(2, two, plen[0], true, o, err);
+        max_t_ = mt;
+        const bool t2 = g && o[0] == rf[0].tok[0] && o[1] == rf[0].tok[1] && fnv(lm_.ptr, vb) == rf[0].h[0] &&
+                        fnv(lm_.as<float>() + n_vocab_, vb) == rf[0].h[1];
+        ok(t2, "4: a T=2 window's two rows (tokens, logits) equal T=1's" + (g ? "" : ": " + err));
+        g = g && commit(2, err);
+        ts[0] = 2;
+        if (lazy) {
+            ok(g && pend_fold_ > 0, "4: commit(2) leaves sequence 0's fold pending (" + std::to_string(pend_fold_) + " rows)");
+        } else {
+            ++skipped;
+            std::fprintf(stderr, "strata metal: self-test: skip \"4: commit(2) leaves a fold pending\": %s\n", fold_mode.c_str());
+            ok(g && pend_fold_ == 0, "4: commit(2) ran, no fold pending (" + fold_mode + ")");
+        }
+        if (!g) return 3;
+        std::vector<int> others;
+        for (int i = 1; i < Pn; ++i) others.push_back(Pn + i + 1);
+        if (others.empty()) others.push_back(1);
+        d = bstep(others, true);
+        ok(d.empty() && pend_fold_ == 0, "4: a batch window [" + list(others) + "] between: the fold flushed first, its rows equal the reference" +
+                                             (d.empty() ? "" : ": " + d));
+        int32_t x = rf[0].tok[1];
+        g = run(1, &x, plen[0] + 2, true, o, err);
+        ok(g && o[0] == rf[0].tok[2] && fnv(lm_.ptr, vb) == rf[0].h[2],
+           "4: sequence 0's next solo window (after the T=2 commit and the batch window) equals the reference" + (g ? "" : ": " + err));
+        if (!step_ok(g && commit(1, err), "4: commit(1)")) return 3;
+        ts[0] = 3;
+    }
+    // 5. the twins in reverse order with sequence 0 as the last row
+    {
+        std::vector<int> rows;
+        for (int i = Pn - 1; i >= 1; --i) rows.push_back(Pn + i + 1);
+        rows.push_back(0);
+        d = bsteps(rows, 8);
+        ok(d.empty(), "5: S=" + std::to_string(rows.size()) + " [" + list(rows) + "] (reversed twins, sequence 0 a row), 8 windows: equal the reference" +
+                          (d.empty() ? "" : ": " + d));
+    }
+    // 6. S = 1 on slot 1: reference steps 48-55
+    d = bsteps({1}, 8);
+    ok(d.empty() && ts[1] == 56, "6: S=1 [1], 8 windows: reference steps 48-55" + (d.empty() ? "" : ": " + d));
+    // 7. checkpoints around a batch window (a slot and sequence 0 as its rows): save, a window, restore, the same window
+    {
+        const int q = Pn >= 2 ? 2 : 1;
+        strata::core::ConversationCheckpoint cq, cz;
+        SeqView vq = view(q);
+        const int32_t pq[2] = {vq.owner->ple_prev[0], vq.owner->ple_prev[1]}, pz[2] = {ss_->ple_prev[0], ss_->ple_prev[1]};
+        const int kq = ts[(size_t) q], kz = ts[0];
+        bool g = seq_checkpoint_save(q, cq, err) && seq_checkpoint_save(0, cz, err);
+        const std::vector<int> rows = {q, 0};
+        const std::string d1 = g ? bstep(rows, true) : "checkpoint_save: " + err;
+        const uint64_t h1q = bh[0], h1z = bh[1];
+        g = g && seq_checkpoint_restore(q, cq, err) && seq_checkpoint_restore(0, cz, err);
+        vq.owner->ple_prev[0] = pq[0];   // the token window is the caller's (conversation_checkpoint_restore: from c.ids)
+        vq.owner->ple_prev[1] = pq[1];
+        ss_->ple_prev[0] = pz[0];
+        ss_->ple_prev[1] = pz[1];
+        ts[(size_t) q] = kq;
+        ts[0] = kz;
+        const std::string d2 = g ? bstep(rows, true) : "checkpoint_restore: " + err;
+        ok(g && d1.empty() && d2.empty() && bh[0] == h1q && bh[1] == h1z,
+           "7: seq_checkpoint_save(" + std::to_string(q) + ", 0), a window [" + list(rows) + "], restore, the window again: the same tokens "
+           "and logits, both the reference's" + (d1.empty() ? "" : ": " + d1) + (d2.empty() ? "" : ": " + d2));
+    }
+    // 8. the pending guard on a real batch window; bad windows refused first
+    {
+        const int q = Pn >= 3 ? 3 : 1;
+        {
+            std::string e;
+            const uint64_t hq0 = state_hash(q), hz0 = state_hash(0);
+            int sq[MAXT + 1] = {q, q}, keep1[MAXT] = {1, 1};
+            int32_t tk[MAXT + 1] = {px0[0], px0[0]}, o[MAXT + 1];
+            int64_t ps[MAXT + 1] = {plen[(size_t) tp[(size_t) q]] + ts[(size_t) q], plen[(size_t) tp[(size_t) q]] + ts[(size_t) q]};
+            bool r = !run_batch(sq, 0, tk, ps, o, e) && !run_batch(sq, MAXT + 1, tk, ps, o, e) && !run_batch(sq, 2, tk, ps, o, e);
+            int none[1] = {n + 1}, neg_q[1] = {-1};
+            r = r && !run_batch(none, 1, tk, ps, o, e) && !run_batch(neg_q, 1, tk, ps, o, e);
+            int64_t far[1] = {max_cells_ - 2}, neg[1] = {-1};
+            r = r && !run_batch(sq, 1, tk, far, o, e) && !run_batch(sq, 1, tk, neg, o, e);
+            int32_t badtok[1] = {-5};
+            r = r && !run_batch(sq, 1, badtok, ps, o, e) && !commit_batch(keep1, e) && !copy_logits_batch(0, nullptr);
+            ok(r && !bpending_ && state_hash(q) == hq0 && state_hash(0) == hz0,
+               "8: bad batch windows (0 or 9 rows, a sequence twice, no such sequence, past the context, a negative cell, a bad "
+               "token) and commit_batch without a window fail and change nothing (last: " + e + ")");
+        }
+        d = bstep({q}, false);   // run, not committed
+        ok(d.empty() && bpending_, "8: the window before the guard checks [" + std::to_string(q) + "] equals the reference" + (d.empty() ? "" : ": " + d));
+        const uint64_t hz = state_hash(0), hq = state_hash(q);
+        std::string e;
+        auto refused = [&](bool r) { const bool g = !r && e == kBatchPending; e.clear(); return g; };
+        int32_t o[MAXT], tk[1] = {px0[0]}, dr[8];
+        int64_t tk64[1] = {px0[0]};
+        float prb[8];
+        int nd = 0;
+        strata::core::ConversationCheckpoint cc;
+        const int64_t at = plen[0] + ts[0];
+        bool g = refused(run(1, tk, at, true, o, e));
+        g = refused(prompt(tk64, 1, at, nullptr, e)) && g;
+        g = refused(prompt_chunk(tk, 1, at, e)) && g;
+        g = refused(checkpoint_save(cc, e)) && g;
+        g = refused(checkpoint_restore(cs, e)) && g;
+        g = refused(seq_copy(q, 0, 10, true, e)) && g;
+        g = refused(seq_copy(0, q, 10, false, e)) && g;
+        g = refused(seq_reset(q, e)) && g;
+        g = refused(seq_checkpoint_save(q, cc, e)) && g;
+        g = refused(seq_checkpoint_restore(q, cs, e)) && g;
+        g = refused(mtp_prefill(tk, 1, 0, e)) && g;
+        g = refused(mtp_draft(1, tk, 0, 0, 1, dr, prb, 0.f, &nd, e)) && g;
+        {
+            int sq[1] = {q};
+            int64_t ps[1] = {plen[(size_t) tp[(size_t) q]] + ts[(size_t) q]};
+            g = !run_batch(sq, 1, tk, ps, o, e) && e.find("not committed") != std::string::npos && g;
+            e.clear();
+        }
+        g = !commit(1, e) && g;   // last_T_ 0
+        e.clear();
+        reset();   // logs, changes nothing
+        const bool pend = window_batch_pending(this);
+        const bool cl = copy_logits_batch(0, lrow.data()) && fnv(lrow.data(), vb) == bh[0] && !copy_logits_batch(1, lrow.data());
+        int k0[1] = {0}, k1[1] = {1};
+        g = !commit_batch(k0, e) && bpending_ && g;   // a row keeps its one token
+        e.clear();
+        const bool same = state_hash(0) == hz && state_hash(q) == hq;
+        const bool cm = commit_batch(k1, err) && !bpending_ && !window_batch_pending(this);
+        if (cm) ++ts[(size_t) q];
+        ok(g && pend && cl && same && cm,
+           "8: while a batch window is pending, run, prompt, prompt_chunk, checkpoint_save/restore, seq_copy/_kv, seq_reset, "
+           "seq_checkpoint_save/restore, mtp_prefill, mtp_draft, run_batch, commit and commit_batch(keep 0) refuse; reset logs; "
+           "the state is unchanged and its logits readable; commit_batch clears it");
+        d = bstep({q}, true);
+        ok(d.empty(), "8: the sequence goes on after the guard: its next window equals the reference" + (d.empty() ? "" : ": " + d));
+    }
+    // 8b. S = n rows: sequence 0 as row 0, every slot but the pristine twin, at mixed cells (9 .. 2104)
+    {
+        std::vector<int> rows = {0};
+        for (int i = 1; i <= Pn; ++i) rows.push_back(i);
+        for (int i = 1; i < Pn; ++i) rows.push_back(Pn + i + 1);
+        if ((int) rows.size() > MAXT) rows.resize(MAXT);
+        d = bsteps(rows, 4);
+        ok(d.empty(), "8b: S=" + std::to_string(rows.size()) + " [" + list(rows) + "], 4 windows: equal the reference" + (d.empty() ? "" : ": " + d));
+    }
+    const double check_s = (now_ms() - t_w2) / 1000.0;
+    // 9. timings at short contexts (under 2K cells): one sequence's state (prompt 3 of 777 tokens when there are 4)
+    // copied into every sequence; windows of S = 1, 2, 4, 8 rows and solo T = 1, the median of 20 after 4 warm-ups
+    {
+        const int src = Pn >= 4 ? 4 : 1;
+        const int64_t c0 = plen[(size_t) tp[(size_t) src]] + ts[(size_t) src];
+        for (int q = 0; q <= n; ++q)
+            if (q != src && !step_ok(seq_copy(src, q, c0, true, err), "9: seq_copy for the timings")) return 3;
+        const int32_t x0s = rf[(size_t) tp[(size_t) src]].tok[(size_t) ts[(size_t) src] - 1];
+        const int W = 24, WARM = 4;
+        auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
+        std::vector<int64_t> cp((size_t) n + 1, c0);
+        std::vector<int32_t> ct((size_t) n + 1, x0s);
+        std::string line;
+        double tS[MAXT + 1] = {}, gS[MAXT + 1] = {};
+        int64_t cmax = c0;
+        for (int S : {1, 2, 4, 8}) {
+            if (S > n) break;
+            std::vector<double> ms, gp;
+            int rows[MAXT], keep[MAXT];
+            for (int s = 0; s < S; ++s) { rows[s] = s + 1; keep[s] = 1; }
+            for (int w = 0; w < W; ++w) {
+                int32_t tk[MAXT], o[MAXT];
+                int64_t ps[MAXT];
+                for (int s = 0; s < S; ++s) { tk[s] = ct[(size_t) rows[s]]; ps[s] = cp[(size_t) rows[s]]; }
+                if (!step_ok(run_batch(rows, S, tk, ps, o, err) && commit_batch(keep, err), "9: timed batch window")) return 3;
+                if (w >= WARM) { ms.push_back(bms_); gp.push_back(last_gpu_ms_); }
+                for (int s = 0; s < S; ++s) { ct[(size_t) rows[s]] = o[s]; cmax = std::max(cmax, ++cp[(size_t) rows[s]]); }
+            }
+            tS[S] = med(ms);
+            gS[S] = med(gp);
+            char b[160];
+            std::snprintf(b, sizeof b, "%sS=%d %.2f / %.2f ms (%zu dispatches)", line.empty() ? "" : ", ", S, tS[S], gS[S],
+                          bcache_[S].c.ds.size());
+            line += b;
+        }
+        std::vector<double> ms, gp;
+        int32_t x = x0s, o[MAXT];
+        int64_t c = c0;
+        for (int w = 0; w < W; ++w) {
+            const double a = now_ms();
+            if (!step_ok(run(1, &x, c, true, o, err), "9: timed solo window")) return 3;
+            const double b = now_ms() - a;
+            if (w >= WARM) { ms.push_back(b); gp.push_back(last_gpu_ms_); }
+            if (!step_ok(commit(1, err), "9: solo commit")) return 3;
+            x = o[0];
+            ++c;
+        }
+        const int solo_disp = last_n_disp_;
+        ok(!copy_logits_batch(0, lrow.data()), "9: a solo window ends the batch rows' logits (copy_logits_batch false)");
+        const double t1 = med(ms), g1 = med(gp);
+        std::fprintf(stderr, "strata metal: self-test: 9: window times at cells %lld..%lld (median of %d; host included / GPU): solo T=1 "
+                             "%.2f / %.2f ms (%d dispatches); batch %s\n",
+                     (long long) c0, (long long) std::max(cmax, c), W - WARM, t1, g1, solo_disp, line.c_str());
+        static const double target[MAXT + 1] = {0, 0, 15.9, 0, 24.8, 0, 0, 0, 44.7};
+        std::string verdict;
+        for (int S : {2, 4, 8}) {
+            if (S > n) break;
+            char b[128];
+            std::snprintf(b, sizeof b, "%sS=%d %.2f %s %.1f", verdict.empty() ? "" : ", ", S, tS[S], tS[S] <= target[S] ? "<=" : "> (OVER)",
+                          target[S]);
+            verdict += b;
+        }
+        std::fprintf(stderr, "strata metal: self-test: 9: batch window targets (host included, under 2K cells): %s; per row S=8 %.2f ms "
+                             "vs solo T=1 %.2f ms\n", verdict.c_str(), n >= 8 ? tS[8] / 8 : 0.0, t1);
+    }
+    std::fprintf(stderr, "strata metal: self-test: the W2 checks %.1f s, all %.1f s\n", check_s, (now_ms() - t_w2) / 1000.0);
     const std::string skips = skipped ? ": " + std::to_string(skipped) + " pending-fold checks skipped" : "";
-    std::fprintf(stderr, "strata metal: batch self-test (W1): %s (%d checks, %d failed; %s%s)\n", fails ? "FAIL" : "PASS", checks,
+    std::fprintf(stderr, "strata metal: batch self-test (W1 + W2): %s (%d checks, %d failed; %s%s)\n", fails ? "FAIL" : "PASS", checks,
                  fails, fold_mode.c_str(), skips.c_str());
     return fails ? 3 : 0;
 }
