@@ -549,6 +549,7 @@ private:
     bool pc_setup(int C);
     bool pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& err);
     double pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0, double emb_ms, double ple_ms, double build_ms);   // STRATA_METAL_KPROF_PROMPT
+    void pc_hash(int nT, int64_t pos0);   // STRATA_METAL_PC_HASH=1 (tooling): one line of hashes of what a chunk left
     // the draft round in one command buffer (msl/mtp_chain.metal): STRATA_METAL_MTP_CHAIN=0 runs a command buffer
     // per step with the host's pick and embedding (as before)
     int lchain_ = -1;

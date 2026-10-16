@@ -40,6 +40,11 @@ int ple_ahead_mode() {
     }();
     return m;
 }
+// Read study 2's switches (docs/METAL_READ2_SPEC.md): on only when set to exactly "1"
+bool pc_env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 }  // namespace
 
 bool Window::coop_k4() {
@@ -449,6 +454,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         }
     }
     const double g = kpr > 0 && nT >= kpr ? pc_kprof(ds, nT, pos0, th1 - th0, th2 - th1, now_ms() - th2) : cx_->run(ds);
+    static const bool hash_on = pc_env_on("STRATA_METAL_PC_HASH");
+    if (hash_on) pc_hash(nT, pos0);
     if (ahead) {
         pa_.join_ms += ple_ahead_.join();
         pa_.helper_ms += ple_ahead_.gather_ms();
@@ -476,6 +483,46 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     last_T_ = 0;   // nothing to commit
     return true;
+}
+
+// STRATA_METAL_PC_HASH=1 (tooling, read study 2): after each chunk, one line of hashes of what it left - the rows' final
+// residual streams and their norm (R, xn), the QSA K/V, scales and indexer keys of its cells, every GDN state - so two
+// builds or flag settings that read the same prompt from the same point can be compared byte for byte.  Host only,
+// after the chunk's command buffer (about 15 ms a 2,048-row chunk); off: nothing runs.
+static uint64_t pc_hash_bytes(const void* p, size_t n, uint64_t h) {
+    const uint8_t* b = (const uint8_t*) p;
+    uint64_t l[4] = {h ^ 0x9e3779b97f4a7c15ull, h + 1, h + 2, h + 3};
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32)
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            std::memcpy(&w, b + i + 8 * k, 8);
+            l[k] = (l[k] ^ w) * 0x100000001b3ull;
+            l[k] ^= l[k] >> 29;
+        }
+    for (; i < n; ++i) l[0] = (l[0] ^ b[i]) * 0x100000001b3ull;
+    uint64_t r = 0;
+    for (int k = 0; k < 4; ++k) r = (r ^ l[k]) * 0xff51afd7ed558ccdull;
+    return r;
+}
+
+void Window::pc_hash(int nT, int64_t pos0) {
+    PromptBufs& b = pb_;
+    const double t0 = now_ms();
+    const size_t rows = (size_t) nT * HC * N * 4;
+    const uint64_t hr = pc_hash_bytes(b.R.as<uint8_t>(), rows, 1), hx = pc_hash_bytes(b.xn.as<uint8_t>(), rows, 2);
+    uint64_t hk = 3, hg = 4;
+    for (size_t q = 0; q < kq_.size(); ++q) {
+        hk = pc_hash_bytes(kq_[q].as<uint8_t>() + (size_t) pos0 * 512, (size_t) nT * 512, hk);
+        hk = pc_hash_bytes(vq_[q].as<uint8_t>() + (size_t) pos0 * 512, (size_t) nT * 512, hk);
+        hk = pc_hash_bytes(ksc_[q].as<uint8_t>() + (size_t) pos0 * 16, (size_t) nT * 16, hk);
+        hk = pc_hash_bytes(vsc_[q].as<uint8_t>() + (size_t) pos0 * 16, (size_t) nT * 16, hk);
+        hk = pc_hash_bytes(pooled_[q].as<uint8_t>() + (size_t) (pos0 / 4) * 512, (size_t) (nT / 4) * 512, hk);
+    }
+    for (size_t g = 0; g < gst_.size(); ++g) hg = pc_hash_bytes(gst_[g].as<uint8_t>(), gst_[g].bytes, hg);
+    std::fprintf(stderr, "strata metal: pc hash: %d rows at cell %lld: R %016llx xn %016llx kv %016llx gdn %016llx (%.0f ms)\n", nT,
+                 (long long) pos0, (unsigned long long) hr, (unsigned long long) hx, (unsigned long long) hk,
+                 (unsigned long long) hg, now_ms() - t0);
 }
 
 // STRATA_METAL_KPROF_PROMPT: the chunk's dispatches through run_timed, then one line a kernel class (the pipeline; a
