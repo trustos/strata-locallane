@@ -523,6 +523,18 @@ run then.
 solo request runs on and the waiter waits in order. This is what keeps a running solo request from being stopped into
 a slot it cannot get.
 
+**No slot can come** (`_no_slot_coming`, added after the B2 review). The state: no slot present, none busy (no add
+claimed, no read parked by `BYIELD`, none parked after a refusal), and `addable − absent_claims = 0`. A daily build
+reaches it: `KEEP_PRESENT` is 0, so idle retires bring present to 0, and a deficit or WARN reading sets addable 0.
+Nothing will then free or add a slot, perhaps for as long as the memory stays taken. So the oldest request waiting
+(D1: no earlier ticket waits for a slot) goes to the solo path:
+- in the `alone` decision, even with others waiting for the control lines;
+- from the wait for a slot: it leaves `admitting` and the slot queue, and goes solo with the control lines it holds.
+
+The requests behind it wait their turn for the control lines, so they follow on the solo path one at a time, in
+arrival order. Nothing changes while a request with pictures waits for the slots to drain (EN2: it goes first). Once
+the engine says `addable > 0` again, the slot path comes back.
+
 **The race.** `addable` can fall between the server's look and the engine's `BGEN`. Then a promoted request waits for a
 slot with its state live in sequence 0. If another request takes sequence 0 meanwhile, that state is parked when the
 cache takes it, and it is restored at the promoted request's `BGEN`. Under a withdrawn budget the park can be skipped
@@ -876,8 +888,8 @@ Not built: §5.4's growth. It is B4's: without `STRATA_METAL_CC_MMAP` a withdraw
   - the solo rule, both ways;
   - §8.2's order;
   - `/health` without the switch keeps D1's keys.
-- The server's other tests: 496 in 44 modules (11 skipped) and 314 in `test_server` (`StartCrashReported` left out).
-  All pass.
+- The server's other tests: 491 in 44 modules (11 skipped) and 314 in `test_server` (`StartCrashReported` left out),
+  805 in all. All pass. (The first report said 496; the review counted 491, and 805 ran.)
 
 ### 16.2 Real weights
 
@@ -956,3 +968,70 @@ A touch that reads instead of writes could skip the joins before a copy. That is
 - **B6's touch.** It waits 13 ms when the first use comes right after the add (16.2).
 - Parts of §13.3 not yet run on the real weights: 1 (few slots fit at the start), 4 (B3), 5 (the idle retire), and 6
   (the solo rule; the fake engine covers it).
+- `batch_e2e.py elastic0` (16.5): built, not yet run on the real weights.
+
+### 16.5 The review's blocking finding: no slot can come (fixed)
+
+**The finding.** With the switch on, no slot present and `addable` 0, two or more concurrent requests hung. None was
+`alone`, because each saw the others waiting, so all of them waited for a slot that could not come. A daily build
+reaches this state:
+- `KEEP_PRESENT` defaults to 0, so idle retires bring present to 0;
+- a pressure retire takes every idle slot;
+- a deficit or WARN reading sets `addable` 0.
+
+That is the 8-way local fan-out under memory pressure. The gateway's D2 `room()` only lowers the risk: its reading is
+up to 3 s old, and clients that call the port directly are not gated.
+
+**The fix** (`826c261`, server only): `_no_slot_coming` (§8.2). The oldest request waiting goes to the solo path. It
+does so in the `alone` decision and also from the wait for a slot. The others follow one at a time, in arrival order.
+Once `addable > 0`, the slot path comes back.
+
+**Tests, failing first.** `test_parallel_elastic.NoSlotCanCome` (start: 2 slots, 0 present, 0 addable):
+- 3 requests and 5 requests with D1: all end on the solo path in arrival order, with no `BGEN` and no 503;
+- 5 requests without D1's order: all end;
+- `addable` going 0 to 1 mid-wait: a slot is added and `BGEN` is used again, with no `NOROOM`.
+
+Results:
+- Run against `2eac33b`'s `server.py`, 3 of the 4 fail. With 3 requests, request 1 times out (only 0 and 2 end). With
+  5 requests, requests 1 to 4 time out. The room-back test passes there, because it guards the slot path.
+- With the fix: `test_parallel_elastic` 12 of 12. The whole serve suite: 809 tests, 0 failed, 11 skipped
+  (`StartCrashReported` left out).
+
+**Real weights.** No run is needed, because the C++ side did not change. `39b61a0` adds `batch_e2e.py elastic0`, the
+same case on the real weights:
+- the sim file's keep is set beyond the Mac, so every idle slot retires and none can be added;
+- 5 concurrent requests go solo in arrival order;
+- the keep is lowered, and the slot path comes back;
+- every answer is checked against the same request alone on `--batch 0`.
+
+It is not yet run.
+
+**What the review confirmed:**
+- 0 lines in the `unifdef` diff for the 5 shared files;
+- `arena_budget_test` (120 ok);
+- `conversation_cache_test` (4,231 / 4,219 checks), clean under ASan and UBSan;
+- the switch-off self-test logs match B1 and `67ce601` once times and addresses are masked;
+- the binary matches `2eac33b`, and the report's numbers match the logs.
+
+### 16.6 Known limits (the review's minor points, not fixed)
+
+- **A pressure retire can drop a conversation.** `el_tick` calls `elastic_pick(v, retire_min_idle_s, 4)`, so a rank-4
+  slot can go, and until B3 its cache is dropped. The cost is a re-prefill on the next turn, never a wrong answer or a
+  cut. An idle retire takes rank 4 only with `STRATA_METAL_SLOTS_IDLE_CACHED_S`, which is 0 by default.
+- **Rank 2 is not re-ranked.** "Held elsewhere" is read at the tick. If that holder is retired or evicted later, the
+  slot is not re-ranked to 4 first (the cost: a re-prefill).
+- **The cache budget only goes down.** A withdraw (4096 to 2579 MiB) is never given back, so on a long day the cache
+  shrinks until restart. `ConversationCache::configured()` exists, but nothing grows the budget back (B4, §5.4).
+- **The 30 GB jump in the RAM term (16.2) has no known cause yet.** The `addable` and deficit readings swing with it.
+- **`warm_join`'s numbering is a trap.** `warm_join(0)` means every slot, while `1..n` means one slot, 1-based
+  (`b+1` at the call sites; slots are 0-based elsewhere). A named `warm_join_all()` would be safer.
+- **B6 saves no time in serving yet.** `warm_us` is counted in `Us`, and the first use still waits 13 ms (16.2).
+- **The real weights did not cover these paths** (only the fake engine does): site (c) BYIELD-add, BROOM after
+  `ERR BGEN: no room`, a WARN-only gate, and a pressure retire under real memory pressure.
+- **No stored parity goldens.** The 24/24 check compares with a solo decode from the same run, so a change that moves
+  both paths the same way would not show.
+- **A failed `el_read` is silent.** The tick returns with no stderr line and no `/health` counter, so a stuck reading
+  looks like "no change".
+- **A real add failure is untested.** `generate.cpp:10208` prints `ERR BGEN: slot %d: ...` when `window_slot_add`
+  returns r<0. The server special-cases only `BGEN: no room`, so this goes out as a generic error, not a retry or
+  BROOM. That is right for a real fault.
