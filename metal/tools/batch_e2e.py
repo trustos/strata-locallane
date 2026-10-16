@@ -64,8 +64,9 @@ Stages:
   elastic3    B3 (spec 4.4, 13.3 part 4): two conversations' first turns decode in --batch 8 slots; the sim file's keep
               beyond the Mac retires every idle slot, a slot whose conversation is held nowhere else (rank 3) moved into
               sequence 0 first (the live one parked); each second turn must continue from its whole first turn
-              (cached_tokens = its reference alone) and equal it.  Then with STRATA_METAL_SLOTS_MOVE0=0 (B2): a second
-              turn reads its prompt again.
+              (cached_tokens = the length moved) and equal the same turn continued from its slot with no retire (B2's
+              slot_source path: the same read point).  Then with STRATA_METAL_SLOTS_MOVE0=0 (B2): a second turn reads
+              its prompt again.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -2208,6 +2209,7 @@ RX_MOVED = re.compile(r"strata batch: slot (\d+)'s conversation \((\d+) tokens\)
                       r"\(the live one before it: (\d+) tokens, its park ([0-9.]+) ms")
 RX_RETIRED = re.compile(r"strata batch: slot (\d+) retired \((\w+), site (\w); idle [0-9.]+ s, rank (\d): ([^)]*)\)")
 RX_REUSED = re.compile(r"strata serve: prompt (\d+) tokens = (\d+) reused")
+RX_GAVE_BACK = re.compile(r"strata batch: slot (\d+) gave back (\d+) tokens of this conversation")
 
 
 def two_turn_alone(run: Run, stage: str, convs: list, max_tokens: int) -> dict:
@@ -2258,10 +2260,14 @@ def stage_elastic3(run: Run) -> None:
     STRATA_METAL_SLOTS_ELASTIC=1, so they decode in batch slots (one of them may end on the solo path: solo-again).
     The sim file's keep beyond the Mac then retires every idle slot, one a tick, the empty ones first; a slot whose
     conversation is held nowhere else (rank 3) has it moved into sequence 0 first, the live one before it parked.  Each
-    second turn must then continue from its whole first turn (cached_tokens = the turn's reference alone on --batch 0,
-    which continues from the live first turn, and = the length moved) and equal that reference.  The same on a server
-    with STRATA_METAL_SLOTS_MOVE0=0 (B2: rank 3 retires as rank 4) shows what the move saves: there a second turn
-    reads its prompt again."""
+    second turn must then continue from its whole first turn: cached_tokens = the length moved, which is the first
+    turn less its last token (a slot never reads its last sampled token).  The control is the same two turns on the
+    same server settings with no retire: each second turn then continues from its slot by B2's slot_source path
+    (copy_from_slot, the steps the move takes), from the same point, and the moved turn must equal it.  The turn's
+    replay alone on --batch 0 reads from one token later (its live end has the last token), so it is not comparable
+    (convcache's E1: a turn's answer depends on where its read starts): it is recorded, not judged.  The same on a
+    server with STRATA_METAL_SLOTS_MOVE0=0 (B2: rank 3 retires as rank 4) shows what the move saves: there a second
+    turn reads its prompt again."""
     st = "elastic3"
     mt = CC_TOKENS
     convs = [("c", CC_CONVS[0]), ("d", CC_CONVS[1])]
@@ -2270,7 +2276,8 @@ def stage_elastic3(run: Run) -> None:
     k0 = max(7.0, 0.15 * phys)
     data: dict = {}
 
-    def one(name: str, move: bool) -> dict:
+    def one(name: str, move: bool, retire: bool = True) -> dict:
+        """retire False: the control - no keep raised, each second turn continues from its idle slot (slot_source)."""
         sim = SimFile(run.out / f"{name}-sim.txt")
         env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
                "STRATA_METAL_SLOTS_SIM": str(sim.path), **({} if move else {"STRATA_METAL_SLOTS_MOVE0": "0"})}
@@ -2286,11 +2293,12 @@ def stage_elastic3(run: Run) -> None:
                 d["turn1_same"] = {k: run.same(refs[k], v) for k, v in res.items()}
                 srv.idle(20)
                 d["present0"] = hl.last().get("present")
-                sim.set_keep(k0 + 400.0)        # far beyond the Mac: every idle slot retires
-                t_k = now()
-                empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 45)
-                time.sleep(0.5)                 # (the last retire's line)
-                d["empty"] = {"after_s": round(now() - t_k, 1), "ok": empty, "slots": hl.last()}
+                if retire:
+                    sim.set_keep(k0 + 400.0)    # far beyond the Mac: every idle slot retires
+                    t_k = now()
+                    empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 45)
+                    time.sleep(0.5)             # (the last retire's line)
+                    d["empty"] = {"after_s": round(now() - t_k, 1), "ok": empty, "slots": hl.last()}
                 lines = srv.elog.since(em)
                 d["moved"] = [{"slot": int(m.group(1)), "tokens": int(m.group(2)), "ms": float(m.group(3)),
                                "live_before": int(m.group(4)), "park_ms": float(m.group(5))}
@@ -2299,21 +2307,26 @@ def stage_elastic3(run: Run) -> None:
                                  "what": m.group(5)} for m in map(RX_RETIRED.search, lines) if m]
                 em2 = srv.elog.mark()
                 got = {}
-                for n, _ in convs:              # one at a time: each alone on the solo path (no slot can come)
+                for n, _ in convs:              # one at a time: each alone on the solo path (solo-again)
                     got[n + "t1"] = Req(srv.url, refs[n + "m1"], mt, n + "t1").start().wait(150)
                 lines2 = srv.elog.since(em2)
+                d["turn2_got"] = got
                 d["turn2"] = {k: brief(v) for k, v in got.items()}
                 d["turn2_same"] = {k: run.same(refs[k], v) for k, v in got.items()}
                 d["turn2_reads"] = [{"prompt": int(m.group(1)), "reused": int(m.group(2))}
                                     for m in map(RX_REUSED.search, lines2) if m]
                 d["turn2_restores"] = [x for x in lines2 if "conversation cache: restored" in x]
+                d["turn2_gave_back"] = [{"slot": int(m.group(1)), "tokens": int(m.group(2))}
+                                        for m in map(RX_GAVE_BACK.search, lines2) if m]
                 sim.set_keep(None)
             finally:
                 hl.stop()
         return d
 
     on = one("elastic3-on", True)
-    data["on"] = on
+    ctl = one("elastic3-slot", True, retire=False)
+    got_on, got_ctl = on.pop("turn2_got"), ctl.pop("turn2_got")
+    data["on"], data["slot"] = on, ctl
     full = {n: (refs[n + "t1"].get("cached_tokens") or 0) for n, _ in convs}
     t1_len = {n: (refs[n + "t0"].get("prompt_tokens") or 0) + (refs[n + "t0"].get("completion_tokens") or 0)
               for n, _ in convs}
@@ -2329,24 +2342,36 @@ def stage_elastic3(run: Run) -> None:
               {"moved": on["moved"], "retired": on["retired"], "empty": on["empty"]})
     moved_tokens = sorted(m["tokens"] for m in on["moved"])
     cached = {n: on["turn2"][n + "t1"].get("cached_tokens") for n, _ in convs}
-    run.check(st, "each second turn continues from its whole first turn: cached_tokens = the reference's alone "
-              "(= its first turn, less the last token), and the moved conversations' lengths are among them",
-              all(cached[n] == full[n] and full[n] >= t1_len[n] - 2 for n, _ in convs) and
-              all(t in cached.values() for t in moved_tokens),
-              {"cached": cached, "ref_cached": full, "turn1_len": t1_len, "moved_tokens": moved_tokens,
+    cached_ctl = {n: ctl["turn2"][n + "t1"].get("cached_tokens") for n, _ in convs}
+    run.check(st, "each second turn continues from its whole first turn: cached_tokens = the length moved (the first "
+              "turn less its last token), the point the control's second turn continues from its slot",
+              all(cached[n] == t1_len[n] - 1 == cached_ctl[n] for n, _ in convs) and
+              sorted(cached.values()) == moved_tokens,
+              {"cached": cached, "control_cached": cached_ctl, "turn1_len": t1_len, "moved_tokens": moved_tokens,
                "reads": on["turn2_reads"], "restores": on["turn2_restores"]})
-    run.check(st, "each second turn equals the same conversation decoded alone on --batch 0 (temperature 0)",
-              all(v["equal"] for v in on["turn2_same"].values()), on["turn2_same"])
+    run.check(st, "the control: turn 1 equals its reference alone, nothing retired, each second turn continued from "
+              "its idle slot (slot_source: 'gave back' the whole conversation)",
+              all(v["equal"] for v in ctl["turn1_same"].values()) and not ctl["retired"] and not ctl["moved"] and
+              sorted(x["tokens"] for x in ctl["turn2_gave_back"]) == sorted(cached_ctl.values()),
+              {"turn1_same": ctl["turn1_same"], "gave_back": ctl["turn2_gave_back"], "retired": ctl["retired"],
+               "reads": ctl["turn2_reads"]})
+    same_ctl = {n + "t1": run.same(got_ctl[n + "t1"], got_on[n + "t1"]) for n, _ in convs}
+    data["vs_alone"] = {"moved": on["turn2_same"], "control": ctl["turn2_same"], "alone_cached": full,
+                        "note": "the replay alone reads from one token later (not comparable, E1): recorded only"}
+    run.check(st, "each moved second turn equals the same turn continued from its slot (the control, the same read "
+              "point; temperature 0)", all(v["equal"] for v in same_ctl.values()),
+              {"vs_control": same_ctl, "vs_alone": data["vs_alone"]})
     if run.left() > 150:
         off = one("elastic3-off", False)
         data["off"] = off
         cached_off = {n: off["turn2"][n + "t1"].get("cached_tokens") for n, _ in convs}
         run.check(st, "without the move (STRATA_METAL_SLOTS_MOVE0=0, B2): the rank-4 retire drops a conversation - its "
-                  "second turn reads its prompt again; the answers still equal",
+                  "second turn reads its prompt again (its answer against the replay alone is recorded: another read "
+                  "point, E1)",
                   any(r["rank"] == 4 and "held only there" in r["what"] for r in off["retired"]) and not off["moved"] and
-                  any((cached_off[n] or 0) < full[n] - 64 for n, _ in convs) and
-                  all(v["equal"] for v in off["turn2_same"].values()),
-                  {"cached": cached_off, "ref_cached": full, "retired": off["retired"], "same": off["turn2_same"]})
+                  any((cached_off[n] or 0) < t1_len[n] - 64 for n, _ in convs),
+                  {"cached": cached_off, "turn1_len": t1_len, "retired": off["retired"], "vs_alone": off["turn2_same"]})
+        off.pop("turn2_got", None)
     run.stage_result(st, data)
 
 
