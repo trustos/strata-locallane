@@ -78,13 +78,33 @@ int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& s
 /// driver then keeps the budget asked.
 int64_t window_cc_budget_mib();
 
-/// The number of slot sequences (0 when none, or when the window is not up).
+/// The number of slot sequences (0 when none, or when the window is not up).  With elastic slots: the table's size
+/// (the range), present or not (window_slots_present).
 int window_slots();
 
 /// The sequence a session's running state lives in: 0 for the main session the window was initialized with, q for
 /// the owner of slot sequence q, -1 for any other session or when the window is not up (a caller then keeps today's
-/// sequence-0 behaviour).
+/// sequence-0 behaviour).  Elastic slots: the session of a slot that is not present aborts the process (a caller
+/// would otherwise run it as sequence 0's; METAL_ELASTIC_B_SPEC.md R12).
 int window_seq_of(const strata::core::SessionState* ss);
+
+/// Elastic slots (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md; in B1 the self-test alone uses them).
+/// Without the switch: window_slots_elastic false, every slot present, window_slot_add / _retire -1, window_slot_room
+/// false, each with err set.
+struct ElasticIn;     // arena_budget.h
+struct ElasticPlan;
+bool window_slots_elastic();
+bool window_slot_present(int seq);   // 1..window_slots(): its sequence exists now
+int window_slots_present();
+/// Slot sequence seq made (its buffers from Metal, the K/V not cleared, the state zeroed): 1; 0 when Metal had no
+/// memory for it (nothing changed; no add for STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S); -1 an error (no such slot, present
+/// already, a batch window pending).  The caller has checked the room (window_slot_room).
+int window_slot_add(int seq, std::string& err);
+/// Slot sequence seq's buffers given back: 1; -1 an error (absent, no such slot, a batch window pending).
+int window_slot_retire(int seq, std::string& err);
+/// The run-time reading and the ledger (arena_budget.h elastic_plan): the caller sets in's cache fields, idle and us;
+/// the window the rest.
+bool window_slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err);
 
 /// Sequence `to_seq` becomes a copy of `from_seq` holding cells [0, upto).  Copied:
 ///  - the GDN states;

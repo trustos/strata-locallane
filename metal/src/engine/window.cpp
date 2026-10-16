@@ -45,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <thread>
@@ -221,6 +222,16 @@ public:
     bool copy_logits_batch(int row, float* host) const;
     const float* batch_logits_row(int row) const;   // row `row` of the last batch window's logits; nullptr = no such row
     bool batch_pending() const { return bpending_; }
+    // ---- elastic slots (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md; B1: inside the self-test only):
+    // the table (n_slots(), the range) keeps an entry per slot asked, null while that slot is absent
+    bool slots_elastic() const { return elastic_; }
+    bool present(int q) const { return q >= 1 && q <= n_slots() && seqs_[(size_t) q - 1] != nullptr; }
+    bool seq_ok(int q) const { return q == 0 || present(q); }   // sequence 0 or a present slot (without the switch: 0..n)
+    int slots_present() const;
+    bool owner_absent(const strata::core::SessionState* ss) const;   // the session of a slot not present (R12)
+    int slot_add(int q, std::string& err);      // 1 added, 0 no memory (Metal refused), -1 an error
+    int slot_retire(int q, std::string& err);   // 1 retired, -1 an error
+    bool slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err);   // the reading + elastic_plan (in: the cache, idle, us)
     int64_t prompt_piece_rows() const;   // window_prompt_chunk
     int64_t prompt_piece_min() const;    // window_prompt_min_rows
     // ---- sampling (window_sample.inc; docs/METAL_SAMPLING_SPEC.md 6.2): a sampled row drawn again on the host from
@@ -372,6 +383,23 @@ private:
         mtl::Buffer pleHist;
     };
     std::vector<std::unique_ptr<Seq>> seqs_;   // seqs_[q-1] is sequence q; filled once by init_slots, never freed
+                                               // (elastic: null while slot q is absent; slot_add / slot_retire)
+    // elastic slots (STRATA_METAL_SLOTS_ELASTIC=1, METAL_ELASTIC_B_SPEC.md 3, 4, 13.1): the shells, the sim file, the back-off
+    bool elastic_ = false;
+    std::vector<strata::core::SessionState*> owners_;   // owners_[q-1]: slot q's session, present or not
+    struct ElasticSim {   // STRATA_METAL_SLOTS_SIM (test only): re-read when its inode, size or mtime changes
+        double keep_gb = -1;   // < 0: unset
+        int level = 0;         // 0: unset
+        int refuse_alloc = 0;  // > 0: the k-th buffer of the next slot_add is refused, once
+        uint64_t ino = 0;
+        int64_t size = -1, mtime_ns = -1;
+    } sim_;
+    double refused_ms_ = -1;   // now_ms() of Metal's last refusal of a slot's memory (< 0: none)
+    bool refusing_ = false;    // the refusal is logged once per streak
+    void sim_read();
+    bool fill_seq(Seq& s, bool run_time, int refuse_k);   // init_slots' buffers in its order (run_time: try_alloc, no clear)
+    void free_seq(Seq& s);
+    void zero_seq_state(Seq& s);   // what is read before it is written: GDN states, both histories, PLE history, tails, dead; hp 0
     RowBind rb_[MAXT];                         // vectors sized once in init_slots (36/12), never resized afterwards
     bool slots_asked_ = false;                 // init_slots ran (once only, whatever it allocated)
     bool bpending_ = false;                    // a batch window ran and is not committed (every state writer refuses)
