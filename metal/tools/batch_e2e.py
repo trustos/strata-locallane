@@ -2749,8 +2749,8 @@ def stage_elastic13(run: Run) -> None:
                              "added": sl1.get("added", 0) - a0, "retired": sl1.get("retired", 0) - r0}
             run.check(st, "13.3 part 1: few fit - 8 requests 0.25 s apart: present at most 3, addable 0, nothing added "
                       "or retired, the rest waiting", room is not None and pres_max <= 3 and add_max == 0 and
-                      sl1.get("added", 0) == a0 and sl1.get("retired", 0) == r0 and (sl1.get("waiting") or 0) >= 1,
-                      data["part1"])
+                      sl1.get("added", 0) == a0 and sl1.get("retired", 0) == r0 and (sl1.get("admitting") or 0) >= 1,
+                      data["part1"])   # /health's "admitting": the requests waiting for a slot ("waiting": for the control lines)
             # part 2: the room returns while they wait
             t_l = now()
             sim.set_keep(None)
