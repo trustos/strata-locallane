@@ -32,6 +32,7 @@ ctl = args[args.index("--ctl") + 1] if "--ctl" in args else None
 refuse_adds = int(args[args.index("--refuse-adds") + 1]) if "--refuse-adds" in args else 0
 added = retired = 0
 ctl_seen = None
+hold = False   # the control file's "hold": no batch window runs (the slots' decodes wait; solo decodes and reads go on)
 def slots_line(force_addable=None):
     a = addable if force_addable is None else force_addable
     print(f"SLOTS present={present} addable={a} room_mib={a * 2100} cache_mib=4096 held_mib=1000 level=1 pressure=0 "
@@ -54,17 +55,20 @@ def add(b, why):   # an admission to an absent slot (the engine's el_add); True:
     if why == "BGEN":
         print(f"ERR BGEN: no room for slot {b} (room 100 MiB, a slot needs 2030 MiB)", flush=True)
     return False
-def poll_ctl():   # the test's stand-in for memory: "addable N", "retire B" (an idle slot only)
-    global ctl_seen, present, addable, retired
+def poll_ctl():   # the test's stand-in for memory: "addable N", "retire B" (an idle slot only); "hold"
+    global ctl_seen, present, addable, retired, hold
     if not ctl or not os.path.exists(ctl):
         return
     text = open(ctl).read()
     if text == ctl_seen:
         return
     ctl_seen = text
+    hold = False
     for l in text.splitlines():
         f = l.split()
-        if f[:1] == ["addable"]:
+        if f[:1] == ["hold"]:
+            hold = True
+        elif f[:1] == ["addable"]:
             addable = int(f[1])
         elif f[:1] == ["retire"]:
             b = int(f[1])
@@ -80,6 +84,11 @@ FAKE_ELASTIC = _patch(FAKE_ELASTIC, '''print("READY 4096 stop", flush=True)''',
                       '''print(f"INFO slots_elastic=1 slots_present={present} slots_cc_configured_mib=8192 slots_cc_floor_mib=2048", flush=True)
 print("READY 4096 stop", flush=True)
 slots_line()   # (the engine's first tick says it within a second of READY)''')
+FAKE_ELASTIC = _patch(FAKE_ELASTIC, '''def window():        # one batch window: every active slot one token
+''', '''def window():        # one batch window: every active slot one token
+    if hold:
+        return
+''')
 FAKE_ELASTIC = _patch(FAKE_ELASTIC, '''    for b in sorted(active):
         left, max_new, produced = active[b]''', '''    for b in sorted(active):
         if not is_present(b):
@@ -340,6 +349,62 @@ class NoSlotCanCome(ElasticService):
         self.assertGreaterEqual(len(self.log_rows("BGEN")), 1, self.log.read_text())
         self.assertEqual(self.log_rows("NOROOM"), [])
         self.assertEqual(self.log_rows("WINDOW-ABSENT"), [])
+
+
+class D1AloneOrder(ElasticService):
+    """B2 review follow-up (b), D1 on: a request that arrives while an earlier one waits for a slot must not go to
+    the solo path ahead of it.  The window: the earlier request gave the control lines back to wait for a slot; the
+    slots free (their requests end) and, before it comes back for the lines, a later one takes them, sees no slot busy
+    and nobody waiting for the lines - alone - and reads its prompt first.  The test widens that window: the earlier
+    request's return to the lines is held back (1 s once every slot is free), as a descheduled thread would be."""
+
+    def test_a_later_request_does_not_go_solo_ahead_of_one_waiting_for_a_slot(self):
+        self.start(2, present=0b11, addable=0, env={"STRATA_PARALLEL_FIFO": "1", "STRATA_PARALLEL_SOLO": "0"})
+        e = self.engine
+        self.set_ctl("hold\n")                     # the slots' windows wait: X and Y stay busy until released
+        out, errors = {}, []
+
+        def go(k, text):
+            try:
+                out[k] = self.chat(text)["choices"][0]["message"]["content"]
+            except Exception as ex:   # noqa: BLE001 - reported below
+                errors.append((k, ex))
+        orig, held = e._take_control, {"done": False}
+        a_ticket = 3                                # X 1, Y 2, A 3, B 4 (they arrive one after the other)
+
+        def slow(cancel, plen, after_epoch=None, vision=False, ticket=None):
+            if ticket == a_ticket and not held["done"] and e.admitting and not all(e.slot_busy):
+                held["done"] = True                 # A's first return for the lines after a slot freed: late
+                t0 = time.monotonic()
+                while any(e.slot_busy) and time.monotonic() - t0 < 10:
+                    time.sleep(0.01)
+                time.sleep(1.0)
+            return (yield from orig(cancel, plen, after_epoch=after_epoch, vision=vision, ticket=ticket))
+        e._take_control = slow
+        ths = [threading.Thread(target=go, args=("x", "LONGREPLY X"), daemon=True)]
+        ths[0].start()
+        self.assertTrue(self.wait_for(lambda: len(self.log_rows("GEN ")) == 1))
+        ths.append(threading.Thread(target=go, args=("y", "LONGREPLY Y"), daemon=True))
+        ths[1].start()                              # X is STOPped into a slot, Y takes the other
+        self.assertTrue(self.wait_for(lambda: all(e.slot_busy) and len(self.log_rows("BGEN")) == 2), self.log.read_text())
+        ths.append(threading.Thread(target=go, args=("a", "A " + "a" * 40), daemon=True))
+        ths[2].start()                              # A: no slot free - it waits for one (D1's slot queue)
+        self.assertTrue(self.wait_for(lambda: e.slot_queue == [a_ticket]), (e.slot_queue, self.log.read_text()))
+        self.set_ctl("")                            # X and Y decode to their ends
+        self.assertTrue(self.wait_for(lambda: held["done"] and not any(e.slot_busy)), self.log.read_text())
+        ths.append(threading.Thread(target=go, args=("b", "B hi"), daemon=True))
+        ths[3].start()                              # B arrives while A is still on its way back to the lines
+        for th in ths:
+            th.join(30)
+        self.assertEqual(errors, [])
+        long_, short = "ok, " + "la " * 15 + "done.", "ok, done."
+        self.assertEqual(out, {"x": long_, "y": long_, "a": short, "b": short})
+        self.assertEqual(e.fifo_next, 4)
+        reads = [r for r in self.log_rows("") if r[:1] in (["GEN"], ["BGEN"])]
+        self.assertEqual(len([r for r in reads if r[0] == "GEN"]), 1, self.log.read_text())   # X's only: B not solo
+        la, lb = int(reads[-2][2]), int(reads[-1][2])
+        self.assertGreater(la, lb, self.log.read_text())    # A's prompt read before B's (A's prompt is the longer)
+        self.assertEqual((e.slot_queue, e.ctl_queue), ([], []))
 
 
 class PickSlotElastic(unittest.TestCase):

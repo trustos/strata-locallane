@@ -1702,10 +1702,15 @@ class StrataEngine:
                 with self.slot_cv:
                     # (EN2: a request with pictures waiting for the control lines takes no slot: not a reason to go
                     # to one; it waits for this request's DONE)
-                    # B2: with no slot that can come, the solo path even with others waiting (they follow in turn)
+                    # B2: with no slot that can come, the solo path even with others waiting (they follow in turn).
+                    # D1: not alone while a request that arrived earlier waits for a slot (_slot_turn: it gave the
+                    # control lines back to wait, so it is not in _text_waiting; the slots may have freed just now,
+                    # before it came back for the lines) - this one would read its prompt first (the B2 review's
+                    # reorder).  Without D1 (no ticket) as before.
                     nsc = self._no_slot_coming(ticket)
                     alone = not any(self.slot_busy) and (vsolo or nsc or
-                                                         (self._text_waiting() == 0 and self.solo_waiting == 0))
+                                                         (self._text_waiting() == 0 and self.solo_waiting == 0
+                                                          and self._slot_turn(ticket)))
                 if alone and (left > 1 or vsolo or nsc or (getattr(self, "elastic", False) and not any(self.slot_present)
                                                            and self._addable_now() == 0)):
                     if vwait:                               # it goes now: the slots may be claimed again
