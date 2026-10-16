@@ -2806,19 +2806,227 @@ def stage_elastic13(run: Run) -> None:
     run.stage_result(st, data)
 
 
+RX_NOT_PARKED = re.compile(r"strata batch: elastic: slot (\d+)'s conversation not moved into sequence 0: the live one \((\d+) "
+                           r"tokens, newer\) was not parked \(the park was skipped; the cache holds (-?\d+) of it\)")
+RX_BASE = re.compile(r"strata metal: elastic: the reading's base .*: file-backed ([0-9.]+) GB, inactive \+ speculative "
+                     r"([0-9.]+) GB")
+
+
+def el8_run(run: Run, name: str, own: bool) -> dict:
+    """elastic8's body (METAL_ELASTIC_B_SPEC.md 20.1): own False runs it with STRATA_METAL_SLOTS_OWN_FILE=0 (the
+    reading as before the fix: arena_avail)."""
+    p = run.prompts
+    per = seq_bytes(run.max_context) / GB
+    phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
+    k0 = max(7.0, 0.15 * phys)
+    target = EL_VM_GB - (1.0 + (EL_RETIRE - 0.5) * per)       # elastic's: the VM's keep then asks for 4 retires
+    W = [(f"e8w{i}", p.user(300 + 60 * i, 900 + i, OPENERS[i]), 192) for i in range(8)]
+    A = [(f"e8a{i}", p.user(320 + 60 * i, 910 + i, OPENERS[8 + i]), 256) for i in range(8)]
+    L = [(f"e8l{i}", p.user(500, 920 + i, OPENERS[16 + i], EL_LONG_ASK), 1024) for i in range(3)]
+    sim = SimFile(run.out / f"{name}-sim.txt")
+    env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
+           "STRATA_METAL_SLOTS_SIM": str(sim.path), **({} if own else {"STRATA_METAL_SLOTS_OWN_FILE": "0"})}
+    d: dict = {"own_file": own, "per_slot_gb": round(per, 3), "room_target_gb": round(target, 2)}
+    with Server(run, name, 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"}, extra_args=EL_CACHE) as srv:
+        hl = HealthLog(srv)
+        try:
+            srv.throwaway()
+            hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+            res, *_ = run_clients(srv, W, 0.05)   # the pack wired, then released once the wave is over
+            d["warm_ok"] = all(ok_answer(v) for v in res.values())
+            srv.idle(20)
+            time.sleep(8.0)                       # Metal releases the pack's pages 1-6 s after the last command buffer
+            room = el_converge(srv, sim, target, k0)
+            time.sleep(1.5)
+            s0 = hl.last()
+            d["set"] = {"room_gb": room, "keep_gb": round(sim.keep or k0, 2), "slots": s0}
+            r0, em, t0 = s0.get("retired", 0), srv.elog.mark(), now()
+            res, wall, *_ = run_clients(srv, A, 0.05)
+            t1 = now()
+            d["wave_ok"] = all(ok_answer(v) for v in res.values())
+            d["wave_s"] = round(wall, 1)
+            rows = [(t, s) for t, s, _ in hl.rows if t0 <= t <= t1]
+            rooms = [room_gb(s) for _, s in rows if room_gb(s) is not None]
+            pres = sorted({s.get("pressure") for _, s in rows})
+            trace = [x for x in slots_trace(srv.slog.since(0), t0) if 0 <= x["t"] <= t1 - t0 + 0.5]
+            lines = srv.elog.since(em)
+            d["wave"] = {"rows": len(rows), "pressure": pres, "room_gb_min": round(min(rooms), 2) if rooms else None,
+                         "room_gb_max": round(max(rooms), 2) if rooms else None,
+                         "present_min": min((s.get("present", 0) for _, s in rows), default=None),
+                         "retired": hl.last().get("retired", 0) - r0, "retire_lines": retires(lines),
+                         "withdraw_lines": [x for x in lines if "budget withdrawn" in x],
+                         "avail_mib": [x.get("avail_mib") for x in trace], "own_mib": [x.get("own_mib") for x in trace],
+                         "busy": [x.get("busy") for x in trace], "deficit": [x.get("deficit") for x in trace]}
+            srv.idle(20)
+            time.sleep(8.0)
+            el_converge(srv, sim, target, k0, tries=1)   # one more reading, idle with the pack released
+            s1 = hl.last()
+            idle_trace = slots_trace(srv.slog.since(0), t0)
+            d["after"] = {"room_gb": room_gb(s1), "slots": s1, "own_mib_max": max((x.get("own_mib") or 0 for x in idle_trace), default=0),
+                          "bases": [{"file_gb": float(m.group(1)), "queue_gb": float(m.group(2))}
+                                    for m in map(RX_BASE.search, srv.elog.since(0)) if m]}
+            # the VM: the keep raised by 17 GB while 3 long answers run (elastic's), 5 slots idle
+            ls = [Req(srv.url, m, n, lab).start() for lab, m, n in L]
+            for r in ls:
+                r.wait_tokens(20, 120)
+            while now() - t1 < 6.5:              # the idle slots past RETIRE_MIN_IDLE_S
+                time.sleep(0.1)
+            sl = hl.last()
+            r1, em2, t_vm = sl.get("retired", 0), srv.elog.mark(), now()
+            sim.set_keep((sim.keep or k0) + EL_VM_GB)
+            hl.settle("retired", r1, 6.0, 35)
+            lines2 = srv.elog.since(em2)
+            running = [r.label for r in ls if not r.done.is_set()]
+            wd = next((i for i, x in enumerate(lines2) if "budget withdrawn" in x), None)
+            rf = next((i for i, x in enumerate(lines2) if re.search(r"strata batch: slot \d+ retired", x)), None)
+            d["vm"] = {"room_before_gb": room_gb(sl), "keep_gb": round(sim.keep, 2), "retired": hl.last().get("retired", 0) - r1,
+                       "retire_after_s": [round(x - t_vm, 2) for x in hl.rises("retired", t_vm)], "running_after": running,
+                       "withdraw_first": wd is not None and rf is not None and wd < rf, "retire_lines": retires(lines2)}
+            sim.set_keep(None)
+            got = {r.label: r.wait() for r in ls}
+            d["long_ok"] = all(ok_answer(v) for v in got.values())
+            d["long_max_gap_s"] = {k: max_gap(v) for k, v in got.items()}
+            d["health_rows"] = [[round(t - t0, 2), s.get("present"), s.get("pressure"), s.get("retired"), s.get("room_mib")]
+                                for t, s, _ in hl.rows]
+        finally:
+            hl.stop()
+    return d
+
+
+def stage_elastic8(run: Run) -> None:
+    """METAL_ELASTIC_B_SPEC.md 20.1 on the real weights: the reading takes the wrapped pack's own pages out of the file
+    cache.  An idle engine (the pack released onto the paging queues after a wave) has the sim file's keep set for
+    elastic's room; then 8 requests at once: /health's pressure stays 'normal', nothing is retired, 8 stay present, and
+    the room stays near the idle one (before the fix the requests' readings stood ~31 GB lower: a deficit, retires for
+    nothing).  Then, with 3 long answers running, the keep raised by 17 GB (the VM) still withdraws the cache's budget
+    and retires idle slots within seconds, the running answers untouched."""
+    st = "elastic8"
+    d = el8_run(run, "elastic8-on", True)
+    w, vm = d["wave"], d["vm"]
+    run.check(st, "the warm-up wave and the measured wave answered (8 + 8)", d["warm_ok"] and d["wave_ok"],
+              {"warm_ok": d["warm_ok"], "wave_ok": d["wave_ok"]})
+    run.check(st, "the keep set at an idle reading (the pack released): 8 requests at once - pressure 'normal' on every "
+              "/health row, nothing retired or withdrawn, 8 present throughout, the room within 3 GB of the idle one",
+              w["rows"] >= 8 and w["pressure"] == ["normal"] and w["retired"] == 0 and not w["retire_lines"] and
+              not w["withdraw_lines"] and w["present_min"] == 8 and d["set"]["room_gb"] is not None and
+              w["room_gb_min"] is not None and w["room_gb_min"] >= d["set"]["room_gb"] - 3.0 and
+              all(x == 0 for x in w["deficit"]), {k: v for k, v in w.items() if k not in ("avail_mib", "own_mib", "busy")} |
+              {"set": d["set"]})
+    run.check(st, "idle after the wave: the engine's own pages taken out (own_mib above 30 GB on a SLOTS line or the "
+              "room back within 3 GB of the setting), no retire",
+              (d["after"]["own_mib_max"] > 30000 or (d["after"]["room_gb"] is not None and
+                                                     abs(d["after"]["room_gb"] - d["set"]["room_gb"]) < 3.0)) and
+              d["after"]["slots"].get("retired", 0) == d["set"]["slots"].get("retired", 0), d["after"])
+    run.check(st, "the VM (17 GB more keep) with 3 answers running: the budget withdrawn first, then idle slots retire "
+              "(1-5) within 5 s of the raise, the running answers untouched and answered",
+              1 <= vm["retired"] <= 5 and vm["withdraw_first"] and vm["retire_after_s"] and vm["retire_after_s"][0] <= 5.0 and
+              len(vm["running_after"]) == 3 and d["long_ok"] and max(d["long_max_gap_s"].values()) < 2.0,
+              {k: v for k, v in vm.items()} | {"long_max_gap_s": d["long_max_gap_s"]})
+    run.stage_result(st, d)
+
+
+def stage_elastic8off(run: Run) -> None:
+    """elastic8 with STRATA_METAL_SLOTS_OWN_FILE=0 (the reading as before 20.1): recorded - its requests' readings are
+    expected to fall below the idle setting by the pack's released pages (a deficit, retires)."""
+    st = "elastic8off"
+    d = el8_run(run, "elastic8-off", False)
+    w = d["wave"]
+    run.check(st, "the reading as before (OWN_FILE=0): the requests' readings fall far below the idle setting (pressure "
+              "other than 'normal' or a retire)", w["pressure"] != ["normal"] or w["retired"] > 0,
+              {k: v for k, v in w.items() if k not in ("avail_mib", "own_mib", "busy")} | {"set": d["set"]})
+    run.stage_result(st, d)
+
+
+def stage_elastic3s(run: Run) -> None:
+    """METAL_ELASTIC_B_SPEC.md 20.2 on the real weights: the move into sequence 0 when the live conversation's park is
+    skipped.  A cache of 64 MiB (a parked conversation does not fit: make_room fails, park_current skips and returns
+    true); two first turns (November, Papa) run in batch slots, then Lima's first turn alone on the solo path (the live
+    conversation, newer than both slots).  The keep beyond the Mac retires every idle slot; for the two holding a
+    conversation the move's park of Lima is skipped, so the move must not go ahead (rank 4, "the move failed"), and
+    Lima's second turn continues from sequence 0: cached_tokens and the answer equal its replay alone (elastic3's
+    references).  Before the fix the move copied over Lima (its second turn read its prompt again)."""
+    st = "elastic3s"
+    mt = CC_TOKENS
+    refs = two_turn_alone(run, st, [("c", CC_CONVS[0])], mt)
+    p = run.prompts
+    slots_m = [(f"s{c}t0", cc_messages(p, c, 0, []), mt) for c in (13, 15)]
+    phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
+    k0 = max(7.0, 0.15 * phys)
+    sim = SimFile(run.out / "elastic3s-sim.txt")
+    env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
+           "STRATA_METAL_SLOTS_SIM": str(sim.path)}
+    d: dict = {}
+    with Server(run, "elastic3s-on", 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"},
+                extra_args=["--conversation-cache-mib", "64", "--conversation-cache-slots", "16"]) as srv:
+        hl = HealthLog(srv)
+        try:
+            srv.throwaway()
+            hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+            em = srv.elog.mark()
+            res, *_ = run_clients(srv, slots_m, 0.1)
+            d["slots_turn1"] = {k: brief(v) for k, v in res.items()}
+            srv.idle(20)
+            y0 = Req(srv.url, refs["cm0"], mt, "ct0").start().wait(150)   # Lima alone: the live conversation, newest
+            d["y_turn1"] = brief(y0)
+            d["y_turn1_same"] = run.same(refs["ct0"], y0)
+            srv.idle(20)
+            time.sleep(6.0)                       # past RETIRE_MIN_IDLE_S
+            d["present0"] = hl.last().get("present")
+            sim.set_keep(k0 + 400.0)              # far beyond the Mac: every idle slot retires
+            t_k = now()
+            empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 45)
+            time.sleep(0.5)
+            d["empty"] = {"after_s": round(now() - t_k, 1), "ok": empty, "slots": hl.last()}
+            lines = srv.elog.since(em)
+            d["moved"] = [{"slot": int(m.group(1)), "tokens": int(m.group(2))} for m in map(RX_MOVED.search, lines) if m]
+            d["not_parked"] = [{"slot": int(m.group(1)), "live_tokens": int(m.group(2)), "cached": int(m.group(3))}
+                               for m in map(RX_NOT_PARKED.search, lines) if m]
+            d["retired"] = [{"slot": int(m.group(1)), "why": m.group(2), "site": m.group(3), "rank": int(m.group(4)),
+                             "what": m.group(5)} for m in map(RX_RETIRED.search, lines) if m]
+            d["skips"] = [x for x in lines if "skip parking" in x][:8]
+            em2 = srv.elog.mark()
+            y1 = Req(srv.url, refs["cm1"], mt, "ct1").start().wait(150)
+            lines2 = srv.elog.since(em2)
+            d["y_turn2"] = brief(y1)
+            d["y_turn2_same"] = run.same(refs["ct1"], y1)
+            d["y_turn2_reads"] = [{"prompt": int(m.group(1)), "reused": int(m.group(2))} for m in map(RX_REUSED.search, lines2) if m]
+            sim.set_keep(None)
+        finally:
+            hl.stop()
+    ref_cached = refs["ct1"].get("cached_tokens") or 0
+    got_cached = (d["y_turn2"] or {}).get("cached_tokens") or 0
+    d["ref_cached"] = ref_cached
+    run.check(st, "Lima's first turn alone (the live conversation) equals its reference", d["y_turn1_same"]["equal"],
+              d["y_turn1_same"])
+    run.check(st, "the keep beyond the Mac: every idle slot retired; the two holding a conversation had the move refused "
+              "(the live one's park skipped: a 'not parked' line each), retired as rank 4 'the move failed', nothing moved",
+              d["empty"]["ok"] and len(d["retired"]) == d["present0"] and not d["moved"] and len(d["not_parked"]) >= 1 and
+              all(x["cached"] < x["live_tokens"] - 1 for x in d["not_parked"]) and
+              {x["slot"] for x in d["not_parked"]} == {r["slot"] for r in d["retired"] if r["rank"] == 3} and
+              all("the move failed" in r["what"] or r["rank"] != 3 for r in d["retired"]),
+              {"moved": d["moved"], "not_parked": d["not_parked"], "retired": d["retired"], "skips": d["skips"],
+               "empty": d["empty"]})
+    run.check(st, "Lima's second turn continues from sequence 0: cached_tokens and the answer equal its replay alone",
+              got_cached == ref_cached and ref_cached > 1000 and d["y_turn2_same"]["equal"],
+              {"cached": got_cached, "ref_cached": ref_cached, "same": d["y_turn2_same"], "reads": d["y_turn2_reads"]})
+    run.stage_result(st, d)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
           "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic, "elastic0": stage_elastic0,
           "elastic3": stage_elastic3, "elastic4": stage_elastic4, "elastic5": stage_elastic5,
-          "elastic13": stage_elastic13}
+          "elastic13": stage_elastic13, "elastic8": stage_elastic8, "elastic8off": stage_elastic8off,
+          "elastic3s": stage_elastic3s}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
           "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360, "elastic0": 200,
-          "elastic3": 300, "elastic4": 420, "elastic5": 300, "elastic13": 240}
+          "elastic3": 300, "elastic4": 420, "elastic5": 300, "elastic13": 240, "elastic8": 200,
+          "elastic8off": 150, "elastic3s": 150}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 elastic4 elastic5 elastic13 soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 elastic4 elastic5 elastic13 elastic8 elastic8off elastic3s soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
