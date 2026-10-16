@@ -1122,10 +1122,10 @@ alone on `--batch 0`. The moved conversations matched it on `cached_tokens` minu
 parted at char 741 ("hardware (e.g., 64GB+" against "hardware constraints"). The replay alone reads from one token
 later: the solo path's live end holds the last sampled token's K/V, and a slot's does not. Convcache's E1 already
 says that a turn's answer depends on where its read starts, so such turns are counted, not judged. That holds for
-every turn that continues from a slot today, not just for B3. `elastic3` therefore now judges the moved turn against the same turn
-continued from its idle slot, with no retire: B2's `slot_source` path, which does the same `copy_from_slot`, from the
-same point. The replay alone is recorded, not judged. So is the `MOVE0=0` run's comparison: its second turns read
-from 1,549 and 1,547, and in both runs they happened to equal the replay alone.
+every turn that continues from a slot today, not just for B3. `elastic3` therefore now judges the moved turn
+against the same turn continued from its idle slot, with no retire: B2's `slot_source` path, which does the same
+`copy_from_slot`, from the same point. The replay alone is recorded, not judged. So is the `MOVE0=0` run's
+comparison: its second turns read from 1,549 and 1,547, and in both runs they happened to equal the replay alone.
 
 **`elastic` (B2's stage) on B3's binary: 9 of 9, 24 of 24 answers equal.** Under the VM's pressure, with 3 answers
 running, the 4 idle slots now retire as rank 3 at site (a). Each moved its conversation (915 to 1,275 tokens) in 6.0
