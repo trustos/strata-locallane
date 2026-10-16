@@ -2,8 +2,8 @@
 
 Branch `mb-elastic-b`, from `mb-elastic` at `4059b91` (A2 `STRATA_METAL_CC_YIELD=1` and D1 `STRATA_PARALLEL_FIFO=1`, on
 `mb-read`: R1 and R2a). Every line number was read at `4059b91`. The parent design is `docs/METAL_ELASTIC_SPEC.md` (§1
-the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1 and B2 (with B6
-folded in) are built; their results are at the end (§15, §16).
+the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1, B2 (with B6
+folded in) and B3 are built; their results are at the end (§15, §16, §17).
 
 **Revised after review (2026-10-16).** A skeptic's review asked for these changes, all made below:
 - `set_budget` stops when only pinned entries are left, clamps the budget to at least the bytes held, never 0, and
@@ -119,6 +119,7 @@ All of these are read only when `STRATA_METAL_SLOTS_ELASTIC=1`.
 | `STRATA_METAL_CC_MMAP` | unset | B4: the cache's segments come from `mmap` and an eviction gives memory back. Without it, step 2 of §6.2 is skipped |
 | `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick (and at each `slot_add`) when its mtime, size or inode changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc <k>` (in the next `slot_add`, the k-th buffer's `try_alloc` returns empty, once; k = 1 is the first buffer, a larger k tests the buffers already made being freed). This is how a test changes the keep while the engine runs |
 | `STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S` | 10 | after Metal refused a slot's memory, `addable` is 0 for this long (§3.1) |
+| `STRATA_METAL_SLOTS_MOVE0` | 1 | B3: `0` turns off the move into sequence 0 (§4.4). A rank-3 slot then retires as rank 4, as in B2 |
 
 A2 (`STRATA_METAL_CC_YIELD=1`) is recommended with B: it decides the start. B works without it; the start then uses
 today's rule.
@@ -245,9 +246,25 @@ slot's conversation into sequence 0, with the same steps a request takes when it
    - `tail_ckpt_len = -1`.
 4. `window_slot_retire(b + 1)`.
 
+If step 1 fails, nothing moved, and the slot retires as rank 4 (its line says "the move failed"). If step 2 fails,
+sequence 0 holds nothing, and the next request reads its prompt.
+
 **When sequence 0 may take it:** only at a tick in the main loop between lines (sites (a) and (b) of §6.1). Not while a
-prompt is being read (site (c)), and only if the live conversation is older than the slot's (`live_used <
-idle_since[b]`).
+prompt is being read (site (c)) or a solo decode runs (site (d)): there a slot held only here is rank 4. And only
+when the move loses no newer conversation (`elastic_seq0_may_take`, `metal/src/engine/elastic_driver.h`), which is
+any of these:
+- nothing is live (`!live_ok` or `live` empty);
+- the live conversation is older than the slot's (`live_used < idle_since[b]`). `live_used` is stamped at every
+  request's `DONE`, and a move sets it to the moved conversation's own `idle_since`, not to the time of the move;
+- the conversation cache will park the live one (it is enabled and `wants(live.size())`: the minimum tokens);
+- another present slot holds the live one (running or idle, its `ids` start with `live`).
+
+**As built (B3), this differs from the first design.** The first design had only `live_used < idle_since[b]`. That
+alone almost never holds: every request's `DONE` refreshes `live`, and solo-again leaves the last request's
+conversation live. So B3 would almost never run. The move always does the normal park first (step 1), as the
+`slot_source` path does, so the three added cases lose nothing that a next request would not lose too. The
+park can still be skipped (the RAM floor, or a conversation larger than the budget). Then the live one is lost,
+which is what the next request's switch would do.
 
 **The draft layer.** Its K/V is whatever it held before. This is exactly the state the `slot_source` path leaves, so
 this move adds nothing new. Drafts are verified, and the answers do not depend on them (`batch_e2e.py` `drafts`
@@ -646,7 +663,7 @@ test.
 |---|---|---|---|
 | **B1** (today) | `live`/`try_alloc`; the table with empty entries; `present`; `slot_add`/`slot_retire`; `elastic_plan` + `ElasticGate`; self-test X; hooks. Without driver changes the driver never sees an absent slot (§13.1) | `arena_budget_test` (i); self-test with the switch (X) and without (unchanged); no shared file touched | under 1 min of engine time per start (self-test 23 s + load), 2 starts in one pause |
 | **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 4 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the `idle_since` stamps); the server (§8); `ConversationCache::set_budget` (withdraw only, with §11's contract and the `retain` guard) | `conversation_cache_test` (the pinned case of §11); fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.3) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
-| **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay | in B2's stage |
+| **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay. As run (`elastic3`, 17.3): it equals the same turn continued from its slot, which reads from the same point; the replay alone reads from one token later | in B2's stage |
 | **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap) | none |
 | **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2 | none |
 | **B6** | only if B1's X3 shows a first-window stall: the slot is made and touched on a helper thread, then published at a window boundary | self-test X3 again: the first window after an add within 10% of the one before | under 1 min |
@@ -966,9 +983,9 @@ A touch that reads instead of writes could skip the joins before a copy. That is
 - **B4** (`STRATA_METAL_CC_MMAP`: evictions that give memory back, and the cache growing back, §5.4).
 - **B5** (macOS's pressure events). The RAM term's swings (16.2) may also need smoothing there.
 - **B6's touch.** It waits 13 ms when the first use comes right after the add (16.2).
-- Parts of §13.3 not yet run on the real weights: 1 (few slots fit at the start), 4 (B3), 5 (the idle retire), and 6
-  (the solo rule; the fake engine covers it).
-- `batch_e2e.py elastic0` (16.5): built, not yet run on the real weights.
+- Parts of §13.3 not yet run on the real weights: 1 (few slots fit at the start), 4 (B3; run since as `elastic3`,
+  17.3), 5 (the idle retire), and 6 (the solo rule; the fake engine covers it).
+- `batch_e2e.py elastic0` (16.5): run since; see 16.5 and 17.1.
 
 ### 16.5 The review's blocking finding: no slot can come (fixed)
 
@@ -1004,7 +1021,9 @@ same case on the real weights:
 - the keep is lowered, and the slot path comes back;
 - every answer is checked against the same request alone on `--batch 0`.
 
-It is not yet run.
+It ran in the B2 review's pause (16:41, on `39b61a0`), which this section missed: 4 of 4. Every idle slot was retired
+12.4 s after the keep was raised. z0 to z4 ended solo in arrival order (13.6 s wall). 3 slots were added back once
+the keep was lowered, and 8 of 8 answers equal. It passed again on B3's binary (17.1).
 
 **What the review confirmed:**
 - 0 lines in the `unifdef` diff for the 5 shared files;
@@ -1035,3 +1054,102 @@ It is not yet run.
 - **A real add failure is untested.** `generate.cpp:10208` prints `ERR BGEN: slot %d: ...` when `window_slot_add`
   returns r<0. The server special-cases only `BGEN: no room`, so this goes out as a generic error, not a retry or
   BROOM. That is right for a real fault.
+
+---
+
+## 17. Results: B3 (2026-10-16)
+
+Built on `mb-elastic-b`, on B2 (`12686d9`), in these commits:
+- `dcc9bba`, `72d4209`: the B2 review's follow-ups (a) and (b), in 17.1.
+- `26c0512` (driver): rank 3 and the move into sequence 0 (§4.4 as built). `ElasticSeq0` and
+  `elastic_seq0_may_take` are in `metal/src/engine/elastic_driver.h`. `STRATA_METAL_SLOTS_MOVE0=0` turns the move
+  off (§2).
+- `cee378e`, `a53af2c`: `batch_e2e.py elastic3` (§13.3 part 4).
+
+### 17.1 The B2 review's follow-ups
+
+- **(a) The 'with D1' fake-engine cases ran without D1** (`dcc9bba`). The env was patched only around the server's
+  start, and the server reads `STRATA_PARALLEL_FIFO` when a request arrives. They now keep it set for the whole test
+  and assert `fifo_next == n`: 12 of 12.
+- **(b) A rare reorder in the `alone` decision** (`72d4209`). With D1, the slots could free just before an earlier
+  request, waiting for a slot, came back for the control lines. A later arrival then saw no slot busy and nobody
+  waiting, went solo and read its prompt first. The fix: `alone` also needs `_slot_turn(ticket)` (no earlier ticket
+  waiting for a slot). Without D1 there is no ticket, so nothing changes there. The test came first:
+  `D1AloneOrder` holds the earlier request's return to the lines for 1 s once every slot is free (the fake engine's
+  control file gains `hold`: no batch window runs). Before the fix it fails: the later request goes solo (`GEN`) and
+  its read comes first (2 `GEN` rows, not 1). With the fix: `test_parallel_elastic` 13 of 13; the serve suite 810
+  tests, 0 failed, 11 skipped (`StartCrashReported` left out).
+- **(c) `elastic0` on the real weights.** It had already passed at 16:41 on `39b61a0` (16.5). On B3's binary
+  (`26c0512`, 18:46): 4 of 4. Every idle slot was retired 11.5 s after the keep was raised. 5 concurrent requests
+  ended solo in arrival order (13.6 s wall), none refused, none added. With the keep lowered, 3 at once were admitted
+  to added slots. 8 of 8 answers equal the same request alone.
+
+### 17.2 Unit
+
+`arena_budget_test` gains (j9) rank 2 before rank 3, (j10) rank 3 before rank 4 even when the rank-4 slot has been
+idle longer, and (k1) to (k6) for `elastic_seq0_may_take`. The cases: nothing live; live older; live newer, so no
+move; live newer but the cache parks it; live newer but another slot holds it; `MOVE0=0`, so never. It failed first
+(the type did not exist). Now 128 ok, all passed.
+
+### 17.3 Real weights
+
+Three pauses, about 10 minutes of engine time in all (295 s, 247 s and 72 s), on the binary at `26c0512`, with
+`--conversation-cache-mib 4096 --conversation-cache-slots 16`, FIFO and solo-again on. Logs:
+`agent-sdk-mvp/logs/strata/rounds/elastic-b3-26c0512/` (`a`: `elastic3` first version and `elastic0`; `b`: `elastic`;
+`c`: `elastic3` with the control).
+
+**`elastic3` (in `c`): 6 of 6.** Two conversations, about 1.5K tokens each (convcache's Lima and November). Their
+first turns go at once on `--batch 8` and decode in slots. Then the sim file's keep is raised beyond the Mac:
+- the 6 empty slots retire first (rank 1, site b);
+- then the two slots that held a conversation, both rank 3. Every slot had retired 10.2 s after the keep was raised.
+  Slot 0's 1,747 tokens moved into sequence 0 in 44.0 ms. The park of the live one before it, d's prompt of 1,547
+  tokens, took 42.8 ms of that. Slot 1's 1,746 tokens moved in 14.0 ms, the park 11.7 ms. The first run's times
+  were 51.3 ms (49.1 ms) and 20.4 ms (18.2 ms);
+- each second turn then continued from its whole first turn. `cached_tokens` was 1,747 and 1,746, the lengths moved.
+  That is the first turn less its last token, which a slot never reads. The cache gave them back in 4.0 and 2.1 ms;
+- the same with `MOVE0=0` (B2): both slots retire as rank 4 ("held only there"), and the second turns reuse only
+  1,549 and 1,547 tokens (parked from their prompt reads), so they read about 200 tokens again. A conversation of
+  an agent's size (20K to 60K tokens) whose prompt was not parked reads all of it again;
+- **the control**: the same server settings with no retire. Each second turn continued from its idle slot by
+  `slot_source` ("gave back 1747 / 1746 tokens ... all it holds", 1.2 and 1.3 ms). It read from the same points,
+  1,747 and 1,746;
+- **each moved second turn equals the control's, 2 of 2** (temperature 0, 200 tokens each);
+- against the replay alone on `--batch 0`, d's second turn is equal. c's parts at char 741, **in the control too, with
+  the same text**. So the gap is B2's slot path, not the move (next paragraph).
+
+**The comparison, and why it changed.** The first run (in `a`: 4 of 6) judged each second turn against its replay
+alone on `--batch 0`. The moved conversations matched it on `cached_tokens` minus one. d's answer was equal; c's
+parted at char 741 ("hardware (e.g., 64GB+" against "hardware constraints"). The replay alone reads from one token
+later: the solo path's live end holds the last sampled token's K/V, and a slot's does not. Convcache's E1 already
+says that a turn's answer depends on where its read starts, so such turns are counted, not judged. That holds for
+every turn that continues from a slot today, not just for B3. `elastic3` therefore now judges the moved turn against the same turn
+continued from its idle slot, with no retire: B2's `slot_source` path, which does the same `copy_from_slot`, from the
+same point. The replay alone is recorded, not judged. So is the `MOVE0=0` run's comparison: its second turns read
+from 1,549 and 1,547, and in both runs they happened to equal the replay alone.
+
+**`elastic` (B2's stage) on B3's binary: 9 of 9, 24 of 24 answers equal.** Under the VM's pressure, with 3 answers
+running, the 4 idle slots now retire as rank 3 at site (a). Each moved its conversation (915 to 1,275 tokens) in 6.0
+to 13.8 ms, the park 4.9 to 11.7 ms of it; the running answers waited that long, once per tick. Under the withdrawn
+budget, three of the four parks evicted an older entry (parked 11, 10, 9, 8, 8). The 4 retires during the long solo
+decode (site d) stay rank 4.
+
+### 17.4 The default and the other backends
+
+- Every B3 line sits inside the elastic block. The move is set only when `STRATA_METAL_SLOTS_ELASTIC=1`. With the
+  switch unset, the one new statement is a timestamp stored at `DONE`, which nothing reads. The `elastic` stage's
+  switch-off engine gave the same 24 answers.
+- `unifdef` diff for `generate.cpp`: 0 lines. B3 touches no other shared file (`elastic_driver.h` and
+  `arena_budget_test.cpp` are Metal-only; `server.py`'s change is D1-only). CUDA and HIP are byte-identical.
+
+### 17.5 What is left, and known limits
+
+- **B4** (`STRATA_METAL_CC_MMAP`), **B5** (macOS's pressure events), **B6's touch** (13 ms at the first use).
+- **Sites (c) and (d) still lose a conversation.** During a prompt read or a solo decode, a slot held only there
+  retires as rank 4. A move there would have to wait for sequence 0.
+- **The park may be skipped** (the RAM floor, or a conversation larger than the budget). Then the live one is lost,
+  as the next request's switch would lose it. Under a withdrawn budget, each move's park evicts the oldest entry
+  (17.3).
+- **A redundant park.** When another slot holds the live conversation, the move still parks it.
+- **The one-token gap to the replay alone** (17.3) belongs to every slot continuation. Closing it would mean reading
+  the last token into the slot at its `BDONE`, a separate change to the batch path.
+- §13.3 parts 1, 5 and 6 are still not run on the real weights.
