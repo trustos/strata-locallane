@@ -9731,7 +9731,9 @@ int main(int argc, char** argv) {
                 if (strata::metal_engine::window_slots_elastic()) {   // B2: the slots present now (bit b: slot b); the cap is batch_slots
                     int mask = 0;
                     for (int b = 0; b < o.batch && b < 30; ++b) mask |= strata::metal_engine::window_slot_present(b + 1) ? 1 << b : 0;
-                    std::printf("INFO slots_elastic=1 slots_present=%d\n", mask);
+                    std::printf("INFO slots_elastic=1 slots_present=%d slots_cc_configured_mib=%lld slots_cc_floor_mib=%lld\n", mask,
+                                (long long) (o.prompt_cache > 0 ? std::max<int64_t>(el_cc_asked_mib, o.conversation_cache_mib) : 0),
+                                (long long) strata::metal_engine::ElasticSettings::from_env().cc_floor_mib);
                 }
             }
 #endif
@@ -10028,6 +10030,7 @@ int main(int argc, char** argv) {
         double el_last_tick = -1e300;
         long long el_added = 0, el_retired = 0;
         int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1;
+        double el_said_room = -1e300;   // the room the last SLOTS line said: a new line once it moved by 256 MiB (/health's room)
         bool el_nothing_said = false;
         const double el_mib = 1048576.0;
         const double el_cc_max = (double) std::max<int64_t>(el_cc_asked_mib, o.conversation_cache_mib) * el_mib;
@@ -10105,8 +10108,9 @@ int main(int argc, char** argv) {
             el_said_addable = p.addable;
             el_said_level = in.level;
             el_said_pressure = pressure;
+            el_said_room = p.room;
         };
-        auto el_retire = [&](int b, const char* why, const me::ElasticSlotView& x) -> bool {
+        auto el_retire = [&](int b, const char* why, char site, const me::ElasticSlotView& x) -> bool {
             std::string e;
             if (me::window_slot_retire(b + 1, e) != 1) {   // purged first (window_slot_retire)
                 std::fprintf(stderr, "strata batch: elastic: slot %d not retired: %s\n", b, e.c_str());
@@ -10119,7 +10123,7 @@ int main(int argc, char** argv) {
             ++el_retired;
             static const char* const rank_txt[5] = {"", "it held nothing", "its conversation is held elsewhere", "",
                                                     "its conversation was held only there"};
-            std::fprintf(stderr, "strata batch: slot %d retired (%s; idle %.1f s, rank %d: %s); %d present\n", b, why, x.idle_s,
+            std::fprintf(stderr, "strata batch: slot %d retired (%s, site %c; idle %.1f s, rank %d: %s); %d present\n", b, why, site, x.idle_s,
                          x.rank, rank_txt[std::clamp(x.rank, 1, 4)], me::window_slots_present());
             return true;
         };
@@ -10148,7 +10152,7 @@ int main(int argc, char** argv) {
             const bool open = el_gate.feed(p, t);
             if (open && p.retire > 0) {
                 const int b = me::elastic_pick(v, el_set.retire_min_idle_s, 4);
-                if (b >= 0) changed = el_retire(b, "pressure", v[(size_t) b]) || changed;
+                if (b >= 0) changed = el_retire(b, "pressure", site, v[(size_t) b]) || changed;
             } else if (open && p.nothing_left) {
                 if (!el_nothing_said)
                     std::fprintf(stderr, "strata batch: elastic: pressure with every remaining slot running: %.2f GB beside the keep "
@@ -10157,12 +10161,12 @@ int main(int argc, char** argv) {
             } else if (!open && !p.deficit && !p.warn) {
                 if (p.normal) el_nothing_said = false;
                 const int b = me::elastic_pick_idle(v, el_set);   // idleness alone: ranks 1-2 after IDLE_S
-                if (b >= 0) changed = el_retire(b, "idle", v[(size_t) b]) || changed;
+                if (b >= 0) changed = el_retire(b, "idle", site, v[(size_t) b]) || changed;
             }
             if (changed) el_read(0, in, p);
             const int pressure = open ? 1 : 0;
             if (changed || now || p.addable != el_said_addable || in.level != el_said_level || pressure != el_said_pressure ||
-                el_mask() != el_said_mask)
+                el_mask() != el_said_mask || std::fabs(p.room - el_said_room) >= 256.0 * el_mib)
                 el_line(in, p, pressure);
         };
         // an add at admission (3.1): BGEN (bgen) or BYIELD to an absent slot b.  True: b is present now.  Otherwise a
