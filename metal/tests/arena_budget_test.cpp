@@ -776,6 +776,174 @@ int main() {
         const ElasticSettings st = ElasticSettings::from_env();
         check(st.swapout_pps == 1000, "(m9) the default: STRATA_METAL_SLOTS_SWAPOUT_PPS 1000", st.swapout_pps);
     }
+    // (n) The memory reading's swing (METAL_ELASTIC_B_SPEC.md 20.1).  The wrapped pack (--mmap-experts: the GGUF mapped
+    // and wrapped as one Metal buffer) is wired while the GPU uses it - out of every paging queue - and released some
+    // seconds after its last command buffer, back onto the queues as file-backed pages, which arena_avail counts as
+    // cache macOS can drop.  The rows are host_statistics64 recorded once a second (agent-sdk-mvp
+    // logs/strata/rounds/elastic-b5-probe/vm_stat_1s.log, t - 1792172525 s): a wave of agents ran until about 607
+    // (busy: a window committed just before each reading), Metal released 2.35M pages (38.5 GB, the 38.51 GB wrapped)
+    // at 614, the engine idle and alive to 627.  arena_avail read 29.0 GB running and 67.7 GB idle.  OwnFileCache takes
+    // the engine's own pages out of both queues at every reading: what the file-backed and the inactive + speculative
+    // counts rose by since the last busy reading (the first at most the pack's bytes, the second at most the first)
+    {
+        struct Row {
+            double t, free, spec, inact, purg, file;
+            bool busy;
+        };
+        const Row rec[] = {
+            {596, 707759, 67069, 2122266, 123849, 940927, true},
+            {597, 710541, 67069, 2122802, 131509, 940934, true},
+            {598, 707951, 67069, 2122494, 123838, 940936, true},
+            {599, 700562, 67069, 2121923, 131500, 940936, true},
+            {600, 696615, 67069, 2120935, 123814, 940936, true},
+            {601, 702381, 67069, 2126813, 139189, 940937, true},
+            {602, 701269, 67069, 2126624, 129991, 940937, true},
+            {603, 704311, 67069, 2125898, 136651, 940938, true},
+            {604, 702905, 67069, 2125590, 127929, 940938, true},
+            {605, 706757, 67069, 2125299, 134719, 940938, true},
+            {606, 702213, 67069, 2125301, 126524, 941091, true},
+            {607, 722616, 67070, 2123973, 133689, 940878, false},
+            {608, 743785, 67074, 2139310, 126003, 886551, false},
+            {609, 747155, 67074, 2167300, 133206, 886554, false},
+            {610, 746081, 67074, 2169478, 123863, 886554, false},
+            {611, 748741, 67074, 2183971, 131551, 886554, false},
+            {612, 746106, 67074, 2183649, 123861, 886554, false},
+            {613, 762969, 67074, 2180603, 131525, 886482, false},
+            {614, 764711, 66839, 3293161, 130818, 3236267, false},
+            {615, 758064, 66535, 3330652, 137326, 3235417, false},
+            {616, 759647, 66535, 3365324, 136462, 3235433, false},
+            {617, 764663, 66535, 3395797, 141590, 3235459, false},
+            {618, 762540, 66537, 3397844, 132364, 3235495, false},
+            {619, 766721, 66537, 3428797, 138515, 3235519, false},
+            {620, 765819, 66537, 3431604, 129277, 3235547, false},
+            {621, 769504, 66537, 3454089, 135957, 3235573, false},
+            {622, 767290, 66537, 3453959, 127743, 3235596, false},
+            {623, 772203, 66537, 3453819, 133825, 3235628, false},
+            {624, 770010, 66537, 3453811, 125654, 3235656, false},
+            {625, 774894, 66537, 3453131, 131807, 3235680, false},
+            {626, 758140, 66537, 3452578, 123975, 3235657, false},
+            {627, 756083, 66524, 3452818, 143944, 3232335, false},
+        };
+        const int nrec = (int) (sizeof rec / sizeof rec[0]);
+        const double pg = 16384.0, W = 38.51 * kGB;   // the page; the wrapped pack (GGUF 37.6 GB + the MTP layer)
+        // the run: the recorded rows, then the busy ones again (the next requests: the pack wired once more)
+        std::vector<Row> run(rec, rec + nrec);
+        for (int i = 0; i < 11; ++i) {
+            Row r = rec[i];
+            r.t += 32;
+            run.push_back(r);
+        }
+        auto old_avail = [&](const Row& r) { return arena_avail(r.free * pg, r.purg * pg, r.inact * pg, r.spec * pg, r.file * pg); };
+        OwnFileCache oc;
+        std::vector<double> a_old, a_new;
+        double lo_old = 1e300, hi_old = 0, lo_new = 1e300, hi_new = 0, own_max = 0;
+        for (const Row& r : run) {
+            a_old.push_back(old_avail(r));
+            a_new.push_back(oc.avail(r.free * pg, r.purg * pg, r.inact * pg, r.spec * pg, r.file * pg, W, r.busy));
+            own_max = std::max(own_max, oc.own_file);
+            lo_old = std::min(lo_old, a_old.back()), hi_old = std::max(hi_old, a_old.back());
+            lo_new = std::min(lo_new, a_new.back()), hi_new = std::max(hi_new, a_new.back());
+        }
+        // the cache term alone (available less free and purgeable): the free count itself rose 1.2 GB as the wave ended
+        double clo_old = 1e300, chi_old = 0, clo_new = 1e300, chi_new = 0;
+        for (size_t i = 0; i < run.size(); ++i) {
+            const double fp = (run[i].free + run[i].purg) * pg;
+            clo_old = std::min(clo_old, a_old[i] - fp), chi_old = std::max(chi_old, a_old[i] - fp);
+            clo_new = std::min(clo_new, a_new[i] - fp), chi_new = std::max(chi_new, a_new[i] - fp);
+        }
+        check(hi_old - lo_old > 38 * kGB && chi_old - clo_old > 38 * kGB,
+              "(n1) the recorded run: arena_avail swings 38.7 GB (29.0 running, 67.7 idle)", hi_old - lo_old);
+        check(chi_new - clo_new < 1.0 * kGB && hi_new - lo_new < 1.5 * kGB,
+              "(n2) the engine's own pages out: the cache term within 0.9 GB (a file wired at 608), available 1.4", hi_new - lo_new);
+        check(std::fabs(own_max - 2295176 * pg) < 1e6, "(n3) the most taken out: the file-backed rise from 606 to 614 (37.6 GB)", own_max);
+        bool same_busy = true;
+        for (size_t i = 0; i < run.size(); ++i) same_busy = same_busy && (!run[i].busy || a_new[i] == a_old[i]);
+        check(same_busy, "(n4) a busy reading (the pack wired) is arena_avail's, unchanged", 0);
+        // the ledger over the run: the M5 Max with the live engine's numbers (elastic13-on: 44.83 GB allocated, 12.91 GB
+        // held by the process, 38.51 wrapped), 8 slots of 1.055 GB present, 3 answering and 5 idle, the cache 4096 MiB
+        // with 1500 held and its floor 2048.  The keep set at an idle reading for 4 GB of room (13.3 part 1's step);
+        // then the requests run again.  Read with arena_avail the run opens the gate and retires for nothing
+        auto plan_at = [&](double avail, double keep) {
+            ElasticIn in;
+            in.m.phys = 137438953472.0;
+            in.m.working_set = 128.8 * kGB;
+            in.m.proc_footprint = 25.0 * kGB;
+            in.m.available = avail;
+            in.m.keep_gb = keep / kGB;
+            in.live = 44.83 * kGB + 8 * 1.055 * kGB;
+            in.wrapped = W;
+            in.per = 1.055 * kGB;
+            in.present = 8;
+            in.range = 8;
+            in.idle = 5;
+            in.cc_budget = 4096.0 * 1048576;
+            in.cc_held = 1500.0 * 1048576;
+            in.cc_floor = 2048.0 * 1048576;
+            in.cc_max = 4096.0 * 1048576;
+            return elastic_plan(in);
+        };
+        const int i_keep = 24;   // t = 620: idle, released
+        auto keep_for = [&](double avail, double room) {   // room = A - K - P - M - (Fl - Hc), the RAM term binding
+            return avail - 0.5 * kGB - 1.0 * kGB - (2048.0 - 1500.0) * 1048576 - room;
+        };
+        auto replay = [&](const std::vector<double>& a, double keep, int from, double raise_at_t, int& retire_i, int& deficits,
+                          bool& normal_all) {
+            ElasticGate gate;
+            retire_i = -1;
+            deficits = 0;
+            normal_all = true;
+            for (int i = from; i < (int) run.size(); ++i) {
+                const double k = run[i].t >= raise_at_t ? keep + 17.0 * kGB : keep;
+                const ElasticPlan p = plan_at(a[(size_t) i], k);
+                deficits += p.deficit;
+                normal_all = normal_all && p.normal && p.bind == 0;
+                if (gate.feed(p, run[i].t) && p.retire > 0 && retire_i < 0) retire_i = i;
+            }
+        };
+        int ri = 0, nd = 0;
+        bool nall = false;
+        const double k_old = keep_for(a_old[i_keep], 4.0 * kGB), k_new = keep_for(a_new[i_keep], 4.0 * kGB);
+        replay(a_old, k_old, i_keep, 1e300, ri, nd, nall);
+        check(ri >= 0 && nd > 0 && run[(size_t) ri].busy,
+              "(n5) arena_avail, keep set idle for 4 GB of room: the requests' readings retire a slot for nothing", a_old[(size_t) ri]);
+        replay(a_new, k_new, i_keep, 1e300, ri, nd, nall);
+        check(ri < 0 && nd == 0 && nall, "(n6) the engine's own pages out: no deficit, no retire, NORMAL on every reading", k_new);
+        // a real shortfall still retires within the gate's time: the sim file's keep raised by 17 GB (the VM) at 622
+        replay(a_new, k_new, i_keep, 622, ri, nd, nall);
+        check(ri >= 0 && run[(size_t) ri].t == 623, "(n7) the keep raised by 17 GB at 622 (idle): the gate's second reading retires (623)",
+              ri >= 0 ? run[(size_t) ri].t : -1);
+        replay(a_new, k_new, i_keep, 628, ri, nd, nall);   // the busy rows again start at 628
+        check(ri >= 0 && run[(size_t) ri].busy && run[(size_t) ri].t == 629,
+              "(n8) the keep raised while the requests run (628 on): retired at the second reading", ri >= 0 ? run[(size_t) ri].t : -1);
+        // edges
+        OwnFileCache e;
+        const double a0 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, false);
+        check(a0 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB) && e.own_file == 0,
+              "(n9) no busy reading yet: nothing taken out (arena_avail)", a0);
+        e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 15 * kGB, W, true);
+        const double a1 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB, W, false);
+        check(e.own_file == 0 && a1 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB),
+              "(n10) the file-backed count below the base (others' cache dropped): nothing taken out, the drop counts", a1);
+        const double a2 = e.avail(10 * kGB, 2 * kGB, 90 * kGB, 1 * kGB, 70 * kGB, W, false);
+        check(std::fabs(e.own_file - W) < 1e6 && std::fabs(a2 - (12 * kGB + (70 * kGB - W))) < 1e6,
+              "(n11) a rise beyond the pack's bytes: the pack's 38.51 GB out, the rest counts", a2);
+        OwnFileCache s;
+        s.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 15 * kGB, 0, true);
+        const double a3 = s.avail(10 * kGB, 2 * kGB, 60 * kGB, 1 * kGB, 50 * kGB, 0, false);
+        check(s.own_file == 0 && a3 == arena_avail(10 * kGB, 2 * kGB, 60 * kGB, 1 * kGB, 50 * kGB),
+              "(n12) nothing wrapped (a streamed engine): nothing taken out", a3);
+        // the inactive term too: others' inactive pages fewer than others' file pages (the inactive term binds), the
+        // pack released into the inactive queue.  Taking it out of the file term alone would read 11 GB high
+        OwnFileCache q;
+        const double qb = q.avail(10 * kGB, 2 * kGB, 8 * kGB, 1 * kGB, 20 * kGB, W, true);
+        const double qi = q.avail(10 * kGB, 2 * kGB, 8 * kGB + W, 1 * kGB, 20 * kGB + W, W, false);
+        check(std::fabs(qi - qb) < 1e6 && std::fabs(qb - 21 * kGB) < 1e6,
+              "(n13) released into the inactive queue, the inactive term binding: the busy reading (21 GB), not 32", qi);
+        const double qa = q.avail(10 * kGB, 2 * kGB, 8 * kGB + 5 * kGB, 1 * kGB, 20 * kGB + W, W, false);
+        check(std::fabs(qa - qb) < 1e6, "(n14) released mostly onto the active queue (5 GB inactive): still the busy reading", qa);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.own_file, "(n15) the default: STRATA_METAL_SLOTS_OWN_FILE on (0 reads arena_avail as before)", 0);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

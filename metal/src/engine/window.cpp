@@ -396,6 +396,7 @@ private:
         int64_t size = -1, mtime_ns = -1;
     } sim_;
     double refused_ms_ = -1;   // now_ms() of Metal's last refusal of a slot's memory (< 0: none)
+    OwnFileCache own_cache_;   // 20.1: the run-time reading's base (slot_room, with the driver's own_out)
     bool refusing_ = false;    // the refusal is logged once per streak
     void sim_read();
     bool fill_seq(Seq& s, bool run_time, int refuse_k);   // init_slots' buffers in its order (run_time: try_alloc, no clear)

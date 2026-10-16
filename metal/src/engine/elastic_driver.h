@@ -26,6 +26,8 @@ struct ElasticSettings {
     double cc_grow_quiet_s = 30;     // STRATA_METAL_CC_GROW_QUIET_S: ... and this long after a withdraw, eviction or retire
     double swapout_pps = 1000;       // STRATA_METAL_SLOTS_SWAPOUT_PPS: B5, swap-outs above this (pages/s) on two intervals
                                      // running count as WARN (0: off; ElasticSwapRate)
+    bool own_file = true;            // STRATA_METAL_SLOTS_OWN_FILE: the reading takes the wrapped pack's own pages out of the
+                                     // file cache (20.1, OwnFileCache; 0: arena_avail as before)
     static double num(const char* name, double dflt) {
         const char* e = std::getenv(name);
         return e && *e ? std::atof(e) : dflt;
@@ -41,6 +43,7 @@ struct ElasticSettings {
         s.cc_grow_s = std::max(0.0, num("STRATA_METAL_CC_GROW_S", s.cc_grow_s));
         s.cc_grow_quiet_s = std::max(0.0, num("STRATA_METAL_CC_GROW_QUIET_S", s.cc_grow_quiet_s));
         s.swapout_pps = std::max(0.0, num("STRATA_METAL_SLOTS_SWAPOUT_PPS", s.swapout_pps));
+        s.own_file = num("STRATA_METAL_SLOTS_OWN_FILE", 1) != 0;
         return s;
     }
 };
@@ -144,6 +147,7 @@ struct ElasticSeq0 {
 inline bool elastic_seq0_may_take(const ElasticSeq0& x) {
     return x.on && (!x.live || x.live_used < x.slot_idle_since || x.cache_parks || x.held_by_slot);
 }
+
 
 /// macOS's cumulative swap-outs (host_statistics64), logged in SLOTS lines, not counted as pressure (6.2 step 0).
 inline uint64_t elastic_swapouts() {

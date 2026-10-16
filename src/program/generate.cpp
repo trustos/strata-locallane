@@ -10042,6 +10042,7 @@ int main(int argc, char** argv) {
         me::ElasticGrow el_grow;
         long long el_evicted = 0, el_grown = 0;
         double el_last_tick = -1e300;
+        double el_gpu_t = -1e300;   // 20.1: the last tick that followed a window (sites a, c, d; not BROOM)
         uint64_t el_events_seen = 0;   // B5: the memory-pressure events the tick has seen (window_pressure_events)
         me::ElasticSwapRate el_swap;   // B5 (6.2 step 0): swap-outs above STRATA_METAL_SLOTS_SWAPOUT_PPS on two intervals: WARN
         bool el_swap_warn = false;
@@ -10130,6 +10131,8 @@ int main(int argc, char** argv) {
                 in.cc_pinned = (double) conversations.pinned_bytes();
                 in.cc_mmap = el_cc_mmap;   // B4: the room counts parked bytes above the floor; steps 2 and 5.3 evict
             }
+            in.own_out = el_set.own_file;                   // 20.1: the wrapped pack's own pages out of the file cache
+            in.gpu_busy = el_now() - el_gpu_t < 0.5;        // ... with this reading the base when a window ran just now
             std::string e;
             if (me::window_slot_room(in, p, e)) return true;
             std::fprintf(stderr, "strata batch: elastic: no reading: %s\n", e.c_str());
@@ -10139,12 +10142,13 @@ int main(int argc, char** argv) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
                         "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d evicted=%lld grown=%lld events=%llu "
-                        "swap_pps=%lld\n", mask,
+                        "swap_pps=%lld file_mib=%lld own_mib=%lld busy=%d\n", mask,
                         p.addable, (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib),
                         (long long) (in.cc_held / el_mib), in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired,
                         (unsigned long long) me::elastic_swapouts(), (long long) std::floor(p.free / el_mib),
                         (long long) std::floor(in.m.available / el_mib), p.bind, el_evicted, el_grown,
-                        (unsigned long long) me::window_pressure_events(), (long long) std::llround(el_swap.rate));
+                        (unsigned long long) me::window_pressure_events(), (long long) std::llround(el_swap.rate),
+                        (long long) std::floor(in.file / el_mib), (long long) std::floor(in.own / el_mib), in.gpu_busy ? 1 : 0);
             std::fflush(stdout);
             el_said_mask = mask;
             el_said_addable = p.addable;
@@ -10201,6 +10205,7 @@ int main(int argc, char** argv) {
         // the tick (6.1, 6.2).  now: BROOM (outside the rate limit, a SLOTS line always); protect: site c's BYIELD slot
         auto el_tick = [&](char site, bool now, int protect) {
             if (!el_on) return;
+            if (site != 'b' && !now) el_gpu_t = el_now();   // 20.1: sites a, c, d follow a window: the pack is wired now
             // B5 (6.1): a memory-pressure event since the last tick runs it at once, outside the rate limit
             const uint64_t ev = me::window_pressure_events();
             const bool event = ev != el_events_seen;

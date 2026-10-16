@@ -111,6 +111,40 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
 }
 
+/// Elastic slots' run-time reading (docs/METAL_ELASTIC_B_SPEC.md 20.1): arena_avail with the engine's own wrapped pack
+/// taken out of the file cache at every reading.  A wrapped pack (--mmap-experts: the GGUF mapped and wrapped as one
+/// Metal buffer, 38.51 GB with the MTP layer) is wired while the GPU uses it, so its pages sit in no paging queue and in
+/// no term of arena_avail.  Some seconds after the last command buffer (1.2 s in a 2 GB probe, 6 s after a wave of
+/// agents) Metal releases them: they go back onto the active and inactive queues as file-backed pages, and arena_avail
+/// counts up to all of them as cache macOS could drop - 32 to 39 GB more "available" while the engine idles than while it
+/// runs, for the same memory.  The engine holds those pages either way (dropping them means reading them from the SSD at
+/// the next request), so they are never available to it.  macOS does not say which pages on its queues are the
+/// engine's: at a reading taken with the GPU busy (a window committed just before it: the pack wired) the file-backed
+/// count and the inactive + speculative count are kept as the base; at any other reading what each rose by since is the
+/// engine's own - the file-backed rise at most the pack's bytes, the inactive rise at most the file-backed one - and it
+/// comes out of both before arena_avail's min.  A busy reading is arena_avail's.  Before the first busy reading, or with
+/// nothing wrapped (a streamed engine), nothing comes out.  Others' file cache that grows while the GPU idles is taken
+/// for the engine's too (the reading errs low by it, at most the pack); others' that is dropped meanwhile still counts
+/// until the next busy reading (the reading errs high by it).
+struct OwnFileCache {
+    double file_base = -1, queue_base = -1;   // the file-backed and inactive + speculative bytes at the last busy reading
+    double own_file = 0, own_queue = 0;       // the last reading's: the engine's bytes taken out of each
+    double avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b, double wrapped,
+                 bool busy) {
+        const double queue = inactive_b + speculative_b;
+        if (busy) {
+            file_base = file_b;
+            queue_base = queue;
+        }
+        own_file = own_queue = 0;
+        if (file_base >= 0 && wrapped > 0) {
+            own_file = std::clamp(file_b - file_base, 0.0, wrapped);
+            own_queue = std::clamp(queue - queue_base, 0.0, own_file);
+        }
+        return free_b + purgeable_b + std::min(queue - own_queue, file_b - own_file);
+    }
+};
+
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
 /// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).  The host reserve comes out of
@@ -276,6 +310,10 @@ struct ElasticIn {
     int level = 1;           // macOS's memory pressure: 1 normal, 2 warn, 4 critical
     bool backoff = false;    // Metal refused a slot's memory within the back-off: addable 0
     double add_hyst = 1.0 * kGB, retire_hyst = 1.0 * kGB;
+    bool own_out = false;    // 20.1 (the driver: STRATA_METAL_SLOTS_OWN_FILE): the reading takes the wrapped pack's own
+                             // pages out of the file cache (OwnFileCache; the window's slot_room)
+    bool gpu_busy = false;   // 20.1 (the driver): a window committed just before the reading (the pack wired): the base
+    double file = 0, own = 0;   // 20.1, logged (the window's): the file-backed bytes; the engine's taken out of them
 };
 
 struct ElasticPlan {

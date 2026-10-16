@@ -472,6 +472,24 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
     in.live = (double) cx_->live();
     in.streamed = stream_;
     in.wrapped = stream_ ? 0.0 : (double) W_.bytes + (double) Wm_.bytes;
+    if (in.own_out) {   // 20.1: the wrapped pack's own pages out of the file cache (OwnFileCache), from the same counters
+        vm_statistics64_data_t vs;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        static const mach_port_t host = mach_host_self();   // once: each call takes a send right
+        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
+            const double pg = (double) vm_page_size;
+            const bool first = own_cache_.file_base < 0;
+            in.file = (double) vs.external_page_count * pg;
+            in.m.available = own_cache_.avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
+                                              vs.speculative_count * pg, in.file, in.wrapped, in.gpu_busy);
+            in.own = own_cache_.own_file;
+            if (first && own_cache_.file_base >= 0)
+                std::fprintf(stderr, "strata metal: elastic: the reading's base (a window just ran, the pack wired): file-backed "
+                                     "%.2f GB, inactive + speculative %.2f GB; idle readings take the rise above it, at most the "
+                                     "pack's %.2f GB, out of the file cache (20.1)\n", own_cache_.file_base / kGB,
+                             own_cache_.queue_base / kGB, in.wrapped / kGB);
+        }
+    }
     in.per = (double) seq_bytes_at(max_cells_);
     in.present = slots_present();
     in.range = n_slots();
