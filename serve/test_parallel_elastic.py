@@ -126,7 +126,12 @@ class ElasticService(unittest.TestCase):
         import tempfile
         self._ctl_dir = tempfile.TemporaryDirectory()
         self.ctl = Path(self._ctl_dir.name) / "ctl"
-        with mock.patch.object(tp, "FAKE_BATCH", FAKE_ELASTIC), mock.patch.dict(os.environ, env or {}):
+        # the env for the whole test, not only the start: the server reads STRATA_PARALLEL_FIFO when a request
+        # arrives (parallel_fifo), so a 'with D1' test must keep it set while its requests come (the B2 review)
+        env_patch = mock.patch.dict(os.environ, env or {})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        with mock.patch.object(tp, "FAKE_BATCH", FAKE_ELASTIC):
             more = ["--elastic", str(present), "--addable", str(addable), "--refuse-adds", str(refuse_adds),
                     "--ctl", str(self.ctl), "--log-stop"]
             self.PS.start(self, slots, slot_cache=True, more=more)
@@ -207,6 +212,7 @@ class Elastic(ElasticService):
         a slot in its turn (FIFO); every answer is right."""
         self.start(3, present=0b0011, addable=1, refuse_adds=2, env={"STRATA_PARALLEL_FIFO": "1"})
         self.wave(5)
+        self.assertEqual(self.engine.fifo_next, 5)      # D1 really on: every request took a ticket
         self.assertGreaterEqual(len(self.log_rows("NOROOM")), 1, self.log.read_text())
         self.assertGreaterEqual(len(self.log_rows("BROOM")), 1, self.log.read_text())
         self.assertEqual(self.log_rows("REFUSED"), [])
@@ -299,9 +305,11 @@ class NoSlotCanCome(ElasticService):
         s = self.get("/health")["slots"]
         self.assertEqual((s["waiting"], s["admitting"]), (0, 0))
         self.assertEqual((self.engine.slot_queue, self.engine.ctl_queue), ([], []))
+        self.assertEqual(self.engine.fifo_next, n if self.fifo else 0)   # D1 on (or off) for the whole test
         return done
 
     def start_none(self, fifo=True):
+        self.fifo = fifo
         self.start(2, present=0, addable=0, env={"STRATA_PARALLEL_FIFO": "1"} if fifo else {})
         self.assertTrue(self.wait_for(lambda: self.get("/health")["slots"].get("absent") == 2))
 
