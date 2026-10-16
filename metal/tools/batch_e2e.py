@@ -629,10 +629,30 @@ class Server:
         if not ok_answer(r):
             raise RuntimeError(f"[{self.name}] the throwaway request failed: {brief(r)}")
 
+    def idle(self, timeout: float = 20.0) -> bool:
+        """Wait until the server has no request in flight (GET /v1/status), at most `timeout` s.  A server stopped while
+        its request threads still stream can abort at exit (Python cannot take stdout's lock at interpreter shutdown
+        with daemon threads writing) and raise macOS's crash dialog on the user's screen."""
+        t0 = now()
+        while now() - t0 < timeout and self.proc is not None and self.proc.poll() is None:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                c.request("GET", "/v1/status")
+                d = json.loads(c.getresponse().read())
+                c.close()
+                if not (d.get("activity") or {}).get("in_flight"):
+                    return True
+            except (OSError, ValueError, http.client.HTTPException):
+                return False
+            time.sleep(0.5)
+        return False
+
     def stop(self) -> None:
         self._stop.set()
         if self.proc is None:
             return
+        if self.port and not STOP.is_set() and not self.idle():
+            say(f"[{self.name}] still busy after 20 s: stopping it anyway")
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)
             self.proc.wait(60)

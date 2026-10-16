@@ -15,6 +15,8 @@ Modes (each starts its own server, one at a time):
                     decoders' tokens and longest gap during the read
 Any field K=V (several: K=V,K2=V2) adds to the engine env, e.g. solo:2048:STRATA_IO_THREADS=64 (the folder and the
 result key carry it).
+--after N lets the measured reads write N tokens: their decode tok/s and drafts accepted (engine log), and the client's
+rate over the first 200 chunks.
 Results: OUT/read_prof.json, one folder per server (engine.log, server.log).
 """
 from __future__ import annotations
@@ -24,6 +26,7 @@ import http.client
 import json
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -36,6 +39,8 @@ READ = re.compile(r"strata serve: prompt (\d+) tokens = (\d+) reused \+ (\d+) re
 PARTS = re.compile(r"the prompt was read in (\d+) parts, the slots decoding (\d+) ms")
 PROF = re.compile(r"strata metal: prompt (\d+) tokens in ([\d.]+) ms \(GPU ([\d.]+) ms, host rows ([\d.]+) ms, "
                   r"drafter rows ([\d.]+) ms\)")
+GEN = re.compile(r"(\d+) generated in (\d+) ms \(([\d.]+) tok/s\), drafts accepted (\d+) of (\d+)")
+AFTER = 1   # --after: the tokens the measured read writes (1: the read alone)
 
 
 class Stream:
@@ -47,7 +52,18 @@ class Stream:
         self.usage: dict = {}
         self.err = ""
         self.done = threading.Event()
+        self.conn = None
         threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        """Close the connection (the server ends the request) and wait for the thread."""
+        c = self.conn
+        if c is not None and c.sock is not None and not self.done.is_set():
+            try:
+                c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.done.wait(30)
 
     def _run(self) -> None:
         body = {"model": "strata", "messages": self.messages, "max_tokens": self.max_tokens, "temperature": 0,
@@ -56,6 +72,7 @@ class Stream:
         host, port = self.url.split("//", 1)[1].split(":")
         try:
             c = http.client.HTTPConnection(host, int(port), timeout=600)
+            self.conn = c
             c.request("POST", "/v1/chat/completions", body=json.dumps(body), headers={"content-type": "application/json"})
             r = c.getresponse()
             while True:
@@ -96,7 +113,7 @@ def read_alone(srv: be.Server, run: be.Run, n: int, seed: int) -> dict:
     m = run.prompts.user(n, seed, be.OPENERS[seed % len(be.OPENERS)])
     mark = srv.elog.mark()
     t0 = time.time()
-    s = Stream(srv.url, m, 1)
+    s = Stream(srv.url, m, AFTER)
     s.done.wait(600)
     wall = time.time() - t0
     lines = srv.elog.since(mark)
@@ -107,6 +124,14 @@ def read_alone(srv: be.Server, run: be.Run, n: int, seed: int) -> dict:
                      tok_s=round(1000 * int(x[3]) / max(1, int(x[4])), 1))
         if (x := PROF.search(ln)):
             r.update(prof_ms=float(x[2]), gpu_ms=float(x[3]), host_ms=float(x[4]), drafter_ms=float(x[5]))
+        if AFTER > 1 and (x := GEN.search(ln)):
+            r.update(generated=int(x[1]), gen_ms=int(x[2]), gen_tok_s=float(x[3]), drafts_accepted=int(x[4]),
+                     drafts_offered=int(x[5]))
+    if AFTER > 1 and len(s.times) > 1:   # the client's decode rate over the first (up to) 200 content chunks
+        ts = s.times[:200]
+        r.update(first_chunks=len(ts), first_tok_s=round((len(ts) - 1) / max(1e-3, ts[-1] - ts[0]), 1))
+    if s.times:
+        r["t_first"] = s.times[0]
     be.say(f"  read {n}: {r}")
     return r
 
@@ -149,7 +174,7 @@ def mode_mixed(run: be.Run, res: dict, C: int, share: str | None, extra: dict) -
         mark = srv.elog.mark()
         t0 = time.time()
         r = read_alone(srv, run, 20000, 31)
-        t1 = time.time()
+        t1 = r.pop("t_first", None) or time.time()   # the read ends at its first token (--after: then it decodes)
         lines = srv.elog.since(mark)
         for ln in lines:
             if (x := PARTS.search(ln)):
@@ -166,6 +191,8 @@ def mode_mixed(run: be.Run, res: dict, C: int, share: str | None, extra: dict) -
                  decoders_still_running=sum(not d.done.is_set() for d in decs))
         be.say(f"  {name}: {r}")
         res[name] = {"load_s": srv.load_s, "env": env, "read": r}
+        for d in decs:   # end the decoders' requests before the server stops (a clean exit)
+            d.cancel()
 
 
 def main() -> None:
@@ -174,8 +201,11 @@ def main() -> None:
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--ports", default="8050-8059")
+    ap.add_argument("--after", type=int, default=1, help="max_tokens of the measured reads (default 1: the read alone)")
     ap.add_argument("modes", nargs="+")
     a = ap.parse_args()
+    global AFTER
+    AFTER = max(1, a.after)
 
     def bye(sig, frame):   # the pause's alarm or a kill: stop the servers (the finally below), then leave
         be.STOP.set()
