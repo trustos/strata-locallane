@@ -57,6 +57,10 @@ Stages:
               are added back at admission; then the same two steps during a 4096-token solo decode: idle slots retire
               before its DONE, at the solo round's tick.  Every answer equals the same
               schedule on a --batch 8 server without the switch; /health's slots and room checked at each step.
+  elastic0    B2 review: the same switch with the sim file's keep beyond the Mac, so every idle slot retires and none
+              may be added; 5 requests 0.3 s apart must each end on the solo path in arrival order (none waiting for a
+              slot, none added); with the keep lowered 3 at once are admitted to added slots.  Every answer equals the
+              same request alone on --batch 0.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -2117,16 +2121,94 @@ def stage_elastic(run: Run) -> None:
     run.stage_result(st, data)
 
 
+def stage_elastic0(run: Run) -> None:
+    """B2 review: elastic slots with none present and none addable (every idle slot retired under the sim file's keep:
+    the 8-way fan-out under pressure).  Concurrent requests must not wait for a slot forever: each goes to the solo path
+    in arrival order (no slot added, none admitting); with the keep lowered the slot path comes back (slots added at
+    BGEN).  Every answer equals the same request alone on --batch 0 (temperature 0)."""
+    st = "elastic0"
+    p = run.prompts
+    Z = [(f"z{i}", p.user(300 + 150 * i, 780 + i, OPENERS[i + 3]), 256) for i in range(5)]
+    Y = [(f"y{i}", p.user(400 + 150 * i, 790 + i, OPENERS[i + 12]), 256) for i in range(3)]
+    refs = run.ensure_refs(st, Z + Y)
+    phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
+    k0 = max(7.0, 0.15 * phys)
+    sim = SimFile(run.out / "elastic0-sim.txt")
+    env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
+           "STRATA_METAL_SLOTS_SIM": str(sim.path)}
+    data: dict = {}
+    got: dict = {}
+    with Server(run, "elastic0-on", 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"},
+                extra_args=EL_CACHE) as srv:
+        hl = HealthLog(srv)
+        try:
+            srv.throwaway()
+            hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+            sim.set_keep(k0 + 400.0)            # far beyond the Mac: every idle slot retires, nothing may be added
+            t_k = now()
+            empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 45)
+            sl = hl.last()
+            data["empty"] = {"after_s": round(now() - t_k, 1), "slots": sl}
+            run.check(st, "the keep beyond the Mac: every idle slot retired, none present, none addable",
+                      empty and sl.get("present") == 0 and sl.get("absent") == 8 and sl.get("addable") == 0, data["empty"])
+            if not empty:
+                raise RuntimeError(f"the slots never all retired: {sl}")
+            a0, t0, em = sl.get("added", 0), now(), srv.elog.mark()
+            zs = []
+            for lab, m, n in Z:
+                zs.append(Req(srv.url, m, n, lab).start())
+                time.sleep(0.3)
+            for r in zs:
+                got[r.label] = r.wait(150)
+            t1 = now()
+            done = [r.label for r in zs if r.done.is_set()]
+            firsts = [(r.label, round(r.r["t_start"] + (r.r.get("t_first") or 1e9), 2)) for r in zs]
+            order = [lab for lab, _ in sorted(firsts, key=lambda x: x[1])]
+            sl = hl.last()
+            data["solo"] = {"done": done, "first_token_at": firsts, "statuses": [r.r.get("status") for r in zs],
+                            "present_max": hl.max_of("present", t0, t1), "admitting_max": hl.max_of("admitting", t0, t1),
+                            "added": sl.get("added", 0) - a0, "wall_s": round(t1 - t0, 1),
+                            "adds": [x for x in srv.elog.since(em) if re.search(r"slot \d+ added at its", x)]}
+            run.check(st, "5 concurrent requests with no slot that can come: every one ends, on the solo path, in "
+                      "arrival order; none refused, no slot added, none waiting for a slot",
+                      done == [r.label for r in zs] and order == [r.label for r in zs] and
+                      all(r.r.get("status") == 200 for r in zs) and data["solo"]["added"] == 0 and
+                      data["solo"]["present_max"] == 0 and data["solo"]["admitting_max"] == 0 and not data["solo"]["adds"],
+                      data["solo"])
+            sim.set_keep(None)                  # the room back: the slot path comes back
+            back = hl.wait(lambda s: (s.get("addable") or 0) >= 3, 15)
+            a1, em = hl.last().get("added", 0), srv.elog.mark()
+            res, *_ = run_clients(srv, Y, 0.1)
+            got.update(res)
+            sl = hl.last()
+            data["back"] = {"addable_back": back, "added": sl.get("added", 0) - a1, "slots": sl,
+                            "statuses": [res[k].get("status") for k in res],
+                            "adds": [x for x in srv.elog.since(em) if re.search(r"slot \d+ added at its", x)]}
+            run.check(st, "the keep lowered: 3 requests at once are admitted to slots added at their BGEN",
+                      back and data["back"]["added"] >= 1 and len(data["back"]["adds"]) == data["back"]["added"] and
+                      all(res[k].get("status") == 200 for k in res), data["back"])
+        finally:
+            hl.stop()
+            data["health_rows"] = [[round(t - hl.rows[0][0], 2), s.get("present"), s.get("addable"), s.get("admitting"),
+                                    s.get("waiting"), s.get("room_mib")] for t, s, _ in hl.rows] if hl.rows else []
+    eq = {k: run.same(refs[k], v) for k, v in got.items()}
+    run.check(st, f"every answer ({len(eq)}) equals the same request alone on --batch 0 (temperature 0)",
+              len(eq) == len(Z) + len(Y) and all(e["equal"] for e in eq.values()),
+              {k: v for k, v in eq.items() if not v["equal"]} or f"{len(eq)} of {len(eq)} equal")
+    data["answers"] = {k: brief(v) for k, v in got.items()}
+    run.stage_result(st, data)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
-          "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic}
+          "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic, "elastic0": stage_elastic0}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
-          "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360}
+          "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360, "elastic0": 200}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
