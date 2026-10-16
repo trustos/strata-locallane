@@ -606,3 +606,84 @@ with SIGINT and a wait. The live engine keeps its config until the user changes 
   - every slot count in 1.7's second table (the rule's arithmetic on today's readings).
 
   The log line of the rule at each start, and the tests above, give the real numbers.
+
+---
+
+## Results (2026-10-16): A2 and D1 built
+
+Built on `mb-elastic` (commits `0c8d0ca`, `f3b7544`, `e5386c8`), both opt-in. Measured on the M5 Max (137.4 GB) with the
+UTM VM running, the live engine paused through `tests/engine-pause.sh` (three pauses: 34 s, 39 s, 14 s).
+
+### A2: at start the conversation cache gives way to the slots (`STRATA_METAL_CC_YIELD=1`)
+
+- **What.** `slots_fit_cc` (`arena_budget.h`) runs the slot rule with the cache at its floor
+  (`STRATA_METAL_CC_FLOOR_MIB`, default 2048, at most the budget), then gives the cache what the least of the three terms
+  leaves beside the slots made (`slot_room`), at least the floor and at most `--conversation-cache-mib`. Fewer than 2
+  slots: none are made and the cache gets the room beside none. `init_slots` sets the host reserve to it and logs one
+  line; the driver builds the cache with it through `window_cc_budget_mib()` (the spec's `window_cc_budget`, in MiB),
+  so `INFO conversation_cache_mib` says the budget given. Without the switch, or with no cache, nothing changes.
+- **Log line**, from the stand-in run below:
+  `batch slots: the conversation cache gives way (STRATA_METAL_CC_YIELD=1): 4 slots made, conversation cache 3779 of
+  16384 MiB (floor 2048 MiB); why: slot 5 does not fit beside the floor; the RAM term (available - keep) leaves 3.96 GB
+  beside 4 slots, all of it to the cache`.
+- **`arena_budget_test` (h)**, the live engine's shape (45.99 GB of buffers, 15.81 GB held, 1.987 GB a slot), all pass:
+
+| available (GB) | flag off | flag on (16 GiB budget, 2 GiB floor) |
+|---|---|---|
+| 58.0 (memory free) | 8 slots | 8 slots, cache 17.18 GB (all of it) |
+| 39.0 (the VM) | 0 | 7 slots, cache 2.98 GB |
+| 36.0 (the VM) | 0 | 5 slots, cache 3.96 GB |
+| 27.0 (extreme: 1 slot would fit) | 0 | 0 slots, cache 4.89 GB (the room beside none) |
+| 24.0 (extreme: under the floor) | 0 | 0 slots, cache 2.15 GB (the floor) |
+
+  Also: the A0 config (4 GiB) at 39.0, off 6 slots and on 7; a sweep of 20 to 70 GB (the cache always in
+  [floor, budget], the slots never fewer than flag off and never fewer for more memory, slots + cache passing
+  `slots_fit` itself); a floor at or over the budget is `slots_fit` exactly; forced slots keep the floor; a binding
+  resident cap (a 50 GB mapped n-gram table) gives no slot and the floor.
+- **Real weights, `STRATA_METAL_KEEP_FREE_GB=42.6` standing in for 22 GB more pressure** (each engine read 56.0 to
+  56.2 GB available after loading, so 13.4 to 13.6 GB above the keep):
+
+| config | flag off | flag on |
+|---|---|---|
+| parallel 8, 16 GiB cache | 0 of 8 (twice) | 4 of 8, cache 3779 of 16384 MiB |
+| parallel 8, 4 GiB cache (the live config) | 3 of 8 | 4 of 8, cache 3920 of 4096 MiB |
+| parallel 8, 4 GiB, no stand-in (D1 run) | — | 8 of 8, cache 4096 of 4096 MiB |
+
+  The spec's 5 slots at 36.0 assumed 58.0 available before the VM; this run had 56.1, so 4.
+  One reading did not fit the rest: the first engine of the first pause, started a moment after the live engine
+  stopped, read 83.9 GB available and so got 8 of 8 with the flag off. Every later start (seven) read 56.0 to 56.2.
+  The second pause repeated the flag-off run twice at 56.1 and 56.2 (0 of 8). Not explained.
+- **Answers.** The flag-on engine under the stand-in (4 slots, cache 3679 MiB) against a flag-off engine with the same
+  4 slots and 3679 MiB, no stand-in: 4 prompts at once, temperature 0, 128 tokens at most. All 4 equal (126, 128,
+  128 and 66 tokens).
+- **CUDA/HIP.** The only shared file touched is `src/program/generate.cpp` (5 lines inside the existing Metal guard).
+  `diff <(git show 67ce601:F | unifdef -USTRATA_GPU_METAL) <(unifdef -USTRATA_GPU_METAL F)` is empty for it, and for
+  `src/core/mtp.cpp` (from R2a). The rest is in `metal/` and `serve/`.
+
+### D1: FIFO for the waiting requests, and the slots in /health (`STRATA_PARALLEL_FIFO=1`)
+
+- **What** (`serve/server.py`). Each text request takes a ticket on arrival and keeps it when its read gives way
+  (BYIELD) or it moves from the solo path to a slot. Only the oldest ticket waiting takes the control lines
+  (`_ctl_head`; a read that gave way is not eligible until the requests that waited then have gone) or claims a free
+  slot (`_slot_turn`). A request with pictures beside text-only slots takes no ticket and waits as before. A waiter that
+  leaves (cancelled, engine gone) leaves the queue and wakes the next. Without the switch no ticket is taken and every
+  wait is today's.
+- **`/health`** gains `"slots": {"max", "present", "busy", "free", "waiting", "admitting"}` and
+  `"conversation_cache": {"budget_mib"}`, read without a lock (a snapshot), with or without the switch. `addable`
+  comes with B.
+- **Fake-engine tests** (`serve/test_parallel_fifo.py`, 11 s): 6 requests on 2 slots are admitted in arrival order and
+  `/health` shows 2 busy, 0 free and the waiters; a waiter cancelled in the queue does not hold it (0, 1, 3, 4
+  admitted, the queues and counts back to 0); off, no ticket is taken. Five repeats passed. For comparison, 8 requests
+  on 2 slots came in `0 1 2 4 3 7 5 6`, `0 1 2 5 3 6 7 4` and `0 1 6 4 7 5 2 3` off, and `0 1 2 3 4 5 6 7` each time
+  on. The server's existing tests (491, 15 modules) pass.
+- **Real weights**, 12 streamed requests 0.3 s apart on 8 slots (the 4 GiB config, the flag on): the first claim of a
+  slot came in ticket order 1 to 12. Requests 9 to 12 got slots 6, 7, 0 and 2 as they freed, their first tokens at
+  10.4, 11.1, 11.8 and 12.3 s. `/health` at the full point: `max 8, present 8, busy 8, free 0, waiting 0, admitting 4`
+  (at most 7 waiting or admitting during the arrivals), and `busy 0, free 8` after; `conversation_cache.budget_mib`
+  4096.
+
+### Not done here
+
+- B, B3, C1, D2 and the C2 probe.
+- The spec's `batch_e2e.py parity` at 4 was replaced by the 4-prompt equality check above.
+- The streamed arena's view of the given budget is wired (`g_host_reserve`) but untested: the live engine is wrapped.
