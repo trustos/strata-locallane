@@ -666,7 +666,7 @@ test.
 | **B1** (today) | `live`/`try_alloc`; the table with empty entries; `present`; `slot_add`/`slot_retire`; `elastic_plan` + `ElasticGate`; self-test X; hooks. Without driver changes the driver never sees an absent slot (§13.1) | `arena_budget_test` (i); self-test with the switch (X) and without (unchanged); no shared file touched | under 1 min of engine time per start (self-test 23 s + load), 2 starts in one pause |
 | **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 4 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the `idle_since` stamps); the server (§8); `ConversationCache::set_budget` (withdraw only, with §11's contract and the `retain` guard) | `conversation_cache_test` (the pinned case of §11); fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.3) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
 | **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay. As run (`elastic3`, 17.3): it equals the same turn continued from its slot, which reads from the same point; the replay alone reads from one token later | in B2's stage |
-| **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap). As built (§18): also `batch_e2e.py elastic4` on the real weights | none (as built: one pause) |
+| **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap). As built (§18): also `batch_e2e.py elastic4` on the real weights | none (as built: two pauses, 313 s for `elastic4` and 127 s for the self-test) |
 | **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2 | none |
 | **B6** | only if B1's X3 shows a first-window stall: the slot is made and touched on a helper thread, then published at a window boundary | self-test X3 again: the first window after an add within 10% of the one before | under 1 min |
 
@@ -1278,6 +1278,10 @@ Timing and the rest:
   control above is that case: no eviction and no growth, as B2.
 - `SLOTS` gains `evicted=` and `grown=` with `STRATA_METAL_SLOTS_ELASTIC=1` only. `/health` keeps its keys, since
   `server.py` is unchanged.
+- The batch self-test with the frozen binary, in a second pause (127 s of engine time, 20:20-20:22; logs in
+  `elastic-b4-ddb2952/st/`):
+  - with `STRATA_METAL_SLOTS_ELASTIC=1 STRATA_METAL_CC_MMAP=1`: PASS, 62 checks (W1 + W2 + X);
+  - with neither switch: PASS, 51 checks (W1 + W2), as B1's (15.2).
 
 ### 18.5 What is left, and known limits
 
@@ -1294,4 +1298,3 @@ Timing and the rest:
 - **B5** (macOS's pressure events) and **B6's touch** are not built.
 - Sites (c) and (d) still lose a conversation that only a slot held (17.5). B4 does not change that.
 - The VM's 17 GB is still the sim file's `keep_gb`. The keep the user's machine needs is not set yet.
-- The batch self-test (W1 + W2 + X) was not rerun for B4.
