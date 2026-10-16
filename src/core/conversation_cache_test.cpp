@@ -384,5 +384,44 @@ int main() {
         check(tiny.put(std::move(p2)), "a pinned one fits an empty cache");
         check(!tiny.put(image({7,8,9})) && tiny.size() == 1, "nothing else fits beside it: parking is refused, the pin stays");
     }
+#if defined(STRATA_GPU_METAL)
+    {
+        // elastic slots (METAL_ELASTIC_B_SPEC.md 11): set_budget below a pinned entry ends, keeps budget >= bytes >= 1
+        auto pin = image({1,2,3});
+        pin.checkpoints.push_back(ConversationCheckpoint{});
+        pin.checkpoints.back().ids = {1,2};
+        pin.checkpoints.back().pinned = true;
+        pin.checkpoints.back().gdn.resize(4096, 1);
+        const size_t pin_bytes = pin.bytes(), one = image({7,8,9}).bytes();
+        ConversationCache cache(pin_bytes + 4 * one, 8);
+        check(cache.configured() == pin_bytes + 4 * one && cache.budget() == cache.configured(), "the budget starts as configured");
+        check(cache.put(std::move(pin)) && cache.put(image({7,8,9})) && cache.put(image({4,5,6})) && cache.size() == 3, "a pinned one and two more");
+        auto none = cache.set_budget(pin_bytes + 4 * one);
+        check(none.freed == 0 && none.budget == pin_bytes + 4 * one && cache.size() == 3, "set_budget at the bytes held or above frees nothing");
+        auto cut = cache.set_budget(pin_bytes + one);
+        check(cut.freed == one && cache.size() == 2 && cut.budget == pin_bytes + one && cache.budget() == cut.budget,
+              "set_budget evicts the oldest unpinned one to fit the target");
+        auto zero = cache.set_budget(0);
+        check(zero.freed == one && cache.size() == 1 && cache.bytes() == pin_bytes, "set_budget(0) evicts every unpinned one and ends");
+        check(cache.budget() >= cache.bytes() && cache.budget() >= 1 && cache.enabled() && zero.budget == cache.budget(),
+              "the budget is clamped to the pinned bytes held, never 0: the cache stays enabled");
+        ConversationKv layer;
+        layer.k.resize(1 << 16);
+        std::vector<ConversationKv> layers;
+        layers.push_back(std::move(layer));
+        cache.retain(std::move(layers), 16);
+        check(cache.retained_bytes() == 0 && cache.bytes() == pin_bytes, "a large retain is refused at the clamped budget");
+        check(!cache.put(image({4,5,6})) && cache.size() == 1, "parking is refused at the clamped budget, the pin stays");
+        auto back = cache.set_budget(pin_bytes + 4 * one);
+        check(back.freed == 0 && cache.budget() == pin_bytes + 4 * one && cache.put(image({4,5,6})), "the budget grows back");
+        check(cache.configured() == pin_bytes + 4 * one, "configured() is the budget asked at construction");
+        ConversationCache off(0, 4);
+        auto o = off.set_budget(1 << 20);
+        check(!off.enabled() && o.budget == 0 && o.freed == 0, "a cache that is off stays off");
+        ConversationCache small(2 * one, 4);
+        auto s1 = small.put(image({1,2})) ? small.set_budget(1) : ConversationCache::SetBudget{};
+        check(s1.budget == 1 && small.size() == 0 && small.enabled(), "nothing pinned: set_budget(1) empties it, budget 1, enabled");
+    }
+#endif
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
