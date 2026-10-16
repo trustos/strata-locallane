@@ -1482,8 +1482,212 @@ Engine time in all: 242 + 488 + 127 = 857 s (14.3 minutes) in three pauses.
 - **The swapout rule** has not met a real rate. It is tested in (m1)-(m9) only.
 - **The injector** adds up to 100 ms of polling. A real event goes to the handler directly.
 - **The RAM term swings** by about 32 GB between idle and running (part 1, and 16.2). It is still not smoothed.
+  (Fixed at the cause in 20.1.)
 - **Sites (c) and (d) still lose a conversation that only a slot held** (17.5). Part 7's 4 retires were rank 4.
 - **Not run on the real weights** (B4's list, 18.5, less the site (d) eviction, which part 7 ran): §5.3's eviction at
   an add, the CRITICAL floor eviction, and an eviction at site (c).
 - **B6's touch** is not built. Each add's first use waited 12 to 14 ms for its pages here.
 - The VM's 17 GB is still the sim file's `keep_gb`. The keep the user's machine needs is not set yet.
+
+## 20. Results: the two go-live fixes (2026-10-16)
+
+Before going live, two fixes were asked for (19.6 and the B3-B5 review): the reading's ~32 GB swing between an idle
+and a running engine, and B3's move into sequence 0 after a park that was skipped. Both are opt-in like the rest of B:
+they run only with `STRATA_METAL_SLOTS_ELASTIC=1`.
+
+Commits on `mb-elastic-b`:
+- `06e71a4`: fix 1, the reading (20.1);
+- `3c27494`: fix 2, the move (20.2);
+- `ee7e452` and `c86a265`: `batch_e2e.py` stages `elastic8`, `elastic8off` and `elastic3s`.
+
+The binary under test was built at `3c27494` and frozen as `agent-sdk-mvp/logs/strata/rounds/elastic-bfix-ee7e452/strata`.
+`c86a265` changes only `batch_e2e.py`.
+
+### 20.1 The reading's swing: the cause, and the fix at the cause
+
+**The cause.** The engine's own wrapped pack, counted as droppable file cache whenever the GPU idles.
+- `--mmap-experts` maps the GGUF and wraps it as one no-copy Metal buffer: 38.51 GB with the MTP layer.
+- While command buffers run, Metal wires those pages. Wired pages sit in no paging queue, so no term of `arena_avail`
+  counts them.
+- Some seconds after the last command buffer, Metal releases them. They go back onto the active and inactive queues
+  as file-backed pages. `arena_avail` = free + purgeable + min(inactive + speculative, file-backed) then counts up to
+  all of them as cache macOS could drop.
+- They are never available to the engine: dropping them means reading them from the SSD at the next request.
+
+The numbers:
+- **`elastic13` part 1 (19.4).** The keep was set at an idle reading for a room of −0.29 GB. With 3 requests running,
+  the room read −31.2 GB (−31,156 MiB): `avail` fell from 79 to 47 GB. B2's first-run jump of ~30 GB (16.2) is the
+  same thing.
+- **A 1 s probe of the host counters across a wave's end** (t 596-627 s, 16 KiB pages):
+  - at 614 s, wired fell 41.7 GB;
+  - file-backed rose 38.5 GB (886,482 → 3,236,267 pages) and inactive rose 18.2 GB;
+  - `arena_avail` went from 29.0 to 67.7 GB, with nothing else changing.
+- **A 2 GB Metal probe** (a no-copy buffer over a `MAP_SHARED`, read-only file mapping, as `gguf_lite.cpp` maps the
+  GGUF):
+  - the pages stay wired while command buffers run, and are released ~1.2 s after the last one, onto the active queue;
+  - `task_vm_info`'s external count does not move (it counts only CPU-mapped resident pages), and the footprint drops
+    only 117 MB.
+
+  So no per-process count shows where the pack's pages are.
+
+**The fix: the engine's own pages out at every reading** (`OwnFileCache`, `arena_budget.h`). This is not smoothing.
+- **The base.** A reading taken with the GPU busy is the base: the pack is wired then. The driver marks a reading busy
+  when a window committed within 0.5 s, which means the tick sites a, c and d, but not BROOM or the idle wait b. At a
+  busy reading, the file-backed and the inactive + speculative counts are kept.
+- **Every other reading** takes out what each count rose by since the base:
+  - the file-backed rise, at most the pack's bytes;
+  - the inactive rise, at most the file-backed one.
+
+  Both come out before `arena_avail`'s min. A busy reading is `arena_avail`'s, unchanged.
+- **Before the first busy reading, or with nothing wrapped** (a streamed engine), nothing comes out.
+- **The setting and the logs.** `STRATA_METAL_SLOTS_OWN_FILE` (default 1; 0 reads as before). `SLOTS` lines add
+  `file_mib`, `own_mib` and `busy`, and the first base is logged once ("the reading's base ...").
+
+**Unit tests: `arena_budget_test` (n1)-(n15).** They failed first: they did not build without `OwnFileCache`. Now all
+166 checks pass. The 32 recorded readings were replayed, with the busy ones again at the end:
+- **(n1)** The old reading swings 38.7 GB: 29.0 GB running, 67.7 GB idle.
+- **(n2)** The new one: the cache term stays within 0.9 GB, and the available bytes within 1.4 GB.
+- **(n3)** At most 37.6 GB is taken out: the file-backed rise from 606 to 614 s.
+- **(n4)** A busy reading is unchanged.
+- **(n5), (n6)** The ledger of the live engine, with the keep set at an idle reading for 4 GB of room:
+  - the old reading retires a slot at a busy reading, for nothing;
+  - the new one has no deficit, NORMAL on every reading, and no retire.
+- **(n7)** A shortfall that is real, the keep raised 17 GB at 622 s while idle, still retires at 623 s: the gate's
+  second reading.
+- **(n8)** The same raise while running, at 628 s, retires at 629 s.
+- **(n9)-(n14)** The edges:
+  - no base yet;
+  - file-backed below the base (others' cache dropped);
+  - a rise beyond the pack;
+  - nothing wrapped;
+  - the pack released into the inactive queue, or mostly onto the active queue.
+- **(n15)** The default is on.
+
+**Real weights: `elastic8`** (pause 1, CC_MMAP on):
+1. A warm-up wave of 8 requests. Then 8 s idle, so the pack is released.
+2. The keep was set at that idle reading for elastic's room: 29.75 GB of keep for 12.47 GB of room.
+3. 8 requests at once (8 × 256 tokens, 13.6 s):
+   - all 53 `/health` rows read `normal`, with the room between 11.43 and 12.47 GB;
+   - `SLOTS` `avail` read 40.1-40.7 GB with `deficit` 0;
+   - 8 stayed present, and nothing was withdrawn or retired.
+4. Idle after the wave: room 12.31 GB, with 35,881 MiB (37.6 GB) of the engine's own pages taken out. The base was
+   24.2 GB file-backed and 34.85 GB inactive + speculative.
+5. The VM: the keep raised 17 GB (to 46.75 GB) with 3 long answers running.
+   - The cache's budget was withdrawn first. Then 4 idle slots retired, 1.88, 2.90, 3.93 and 4.96 s after the write.
+   - The 3 answers ran on and completed.
+
+**The control: `elastic8off`.** The same binary and steps, with `STRATA_METAL_SLOTS_OWN_FILE=0`: the old reading.
+- The idle keep came out at 59.44 GB, from an idle `avail` of 71.3 GB.
+- During the wave, `avail` read 40.2-42.6 GB and the room fell to −18.04 GB. `/health` went from `normal` to
+  `deficit` to `pressure`, and 1 slot retired for nothing (7 present).
+- The two keeps, 59.44 and 29.75 GB, differ by 29.7 GB, which is the pack's pages that the old reading counted.
+
+**`elastic13` part 1 with the fix** (pause 1): set at −0.44 GB, the room read −0.47 GB with the 3 requests running.
+In B5 it was −31.2 GB.
+
+### 20.2 B3's move after a park that was skipped
+
+**The bug.** `park_current` returns true when it skips the park as well: `make_room` fails, the RAM admission or the
+RAM floor after the capture fails, or `bad_alloc`. `el_move0` copied the slot's conversation over sequence 0 on that
+true. `elastic_seq0_may_take`'s `cache_parks` only says that the cache wants the conversation, not that it kept it.
+So a newer live conversation that no cache held was lost.
+
+**The fix** (`elastic_seq0_move_keeps_live`, `elastic_driver.h`; the check in `el_move0`). Before the park, the live
+conversation's ids, images and control-vector state are kept. After the park, the copy goes ahead only when one of
+these holds:
+- nothing was live;
+- the live conversation is older than the slot's;
+- another present slot holds it;
+- the cache's best match now holds all of it but at most the last token, which is the reuse rule.
+
+Otherwise nothing moves and `el_move0` returns false. The slot then retires as rank 4, "the move failed", and the
+engine logs "... the live one (N tokens, newer) was not parked (the park was skipped; the cache holds K of it)". The
+`held_by_slot` scan moved into a lambda that `el_may_take0` shares.
+
+**Unit tests: (o1)-(o7).** They failed first (did not build), then passed:
+- the park stored 1,499 or 1,500 of 1,500 tokens: the move goes ahead;
+- nothing cached, or only an older 1,200-token entry: no move;
+- nothing live, the live one older, or another slot holding it: the move goes ahead;
+- `MOVE0=0`: never.
+
+**Real weights: `elastic3s`** (CC_MMAP on). The setup:
+- A 64 MiB conversation cache, so a parked conversation never fits (`make_room` fails).
+- Two first turns (November, Papa) run in batch slots. Then Lima's first turn runs alone on the solo path: the live
+  conversation, newer than both slots.
+- The keep is raised beyond the Mac.
+
+Results:
+- **On B5's binary** (`07fe720`, before the fix, pause 2): it fails, as the test should. Both slots moved into
+  sequence 0 (1,746 and 1,747 tokens), each over Lima: the logs show "skip parking (snapshot 247-250 MiB exceeds available
+  budget)". Lima's second turn read its whole 3,298-token prompt again (`cached_tokens` 0); its answer still equalled the replay's.
+- **On the fixed binary** (pause 1): **3 of 3 pass.**
+  - Nothing moved. Two "not parked" lines: live 1,748 tokens, the cache holding 0.
+  - Both slots retired as rank 3, "the move failed", after the 6 empty ones.
+  - Lima's second turn had `cached_tokens` 1,748, the same as its replay alone, and its 200 tokens equal the
+    replay's.
+
+The normal move is unchanged: `elastic3` passed 6 of 6. The slots' conversations moved into sequence 0, 1,747 tokens
+in 48.3 ms (park 44.6 ms) and 1,746 tokens in 36.8 ms (park 34.6 ms). The second turns had `cached_tokens` 1,747 and
+1,746 and equal the control's. With `MOVE0=0`, `cached_tokens` was 1,549 and 1,547.
+
+### 20.3 The re-runs on the final binary
+
+The runs went through four pauses (`engine-pause.sh --max-s 600`), with CC_MMAP on except in `elastic4` and
+`elastic5`, which set their own. Command time: 406 + 310 + 266 + 127 = 1,109 s, or 18.5 minutes. Logs are in
+`agent-sdk-mvp/logs/strata/rounds/elastic-bfix-ee7e452/{p0,p1,p2,p3,st}/` and `pause{1,2,3,4}.log`.
+
+| stage | result |
+|---|---|
+| `elastic3s` | **3 of 3.** 20.2. On B5's binary (`p0`) it fails, as the test should |
+| `elastic8` | **4 of 4.** 20.1 |
+| `elastic8off` | **1 of 1.** The old reading, recorded in 20.1: a deficit and a retire for nothing |
+| `elastic3` | **6 of 6.** 20.2 |
+| `elastic13` | **5 of 5.** Part 5: the 5 empty slots retired idle (10.9 s and on). Part 1: room −0.47 GB running (B5: −31.2 GB), present at most 3. Part 2: 5 added at their `BGEN`. Part 6: largest gap 0.021 s. 13 of 13 answers equal |
+| `elastic` | **9 of 9.** The VM with 3 answers running: withdrawn 4096 → 2579 MiB, B4 evicted 3 conversations (686 MiB), then 4 slots retired, rank 3, at 1.78, 2.81, 3.85 and 8.98 s. 5.4 GB came back. FIFO under pressure (first tokens 6.9-7.0 s apart, admitting at most 3), and the 4 added back. Site (d): 4 retired 28.9-31.7 s before the solo DONE, 4.93 GB back, largest gap 0.044 s. 24 of 24 answers equal the switch-off engine's |
+| `elastic5` | **7 of 7.** The source registered. WARN idle: every idle slot retired. NORMAL: back in 0.31 s, 8 added. WARN with 3 running: idle slots retired, the 3 went on. NORMAL: back in 0.21 s, 5 added. 16 of 16 answers equal |
+| `elastic4` | **7 of 7.** Withdrawn 4096 → 1220 MiB. Then 4 conversations evicted (972 MiB; footprint 22.70 → 21.76 GB) before the first retire. Grown back 256 → 4096 MiB after 28.7 s. The newest parked and the last live conversation were restored (1,613 and 1,612 tokens) and equal the control's |
+| self-test | elastic and CC_MMAP on: **PASS, 62 checks.** Both off: **PASS, 51 checks**, as before |
+
+**`elastic`'s fourth retire** came at 8.98 s, where B5's came at 4.98 s. After the third retire, the room read
+−0.93 GB, inside the 1 GB retire hysteresis, so nothing retired until it fell to −1.32 GB. All of those readings
+were busy ones (`busy=1`), and the gap is the hysteresis, not the reading.
+
+### 20.4 The default and the other backends
+
+- **`unifdef` diff against `67ce601`: 0 lines.** The only shared file touched is `generate.cpp`, and every change
+  there is in the `STRATA_GPU_METAL` elastic block. The rest is Metal-only: `arena_budget.h`, `elastic_driver.h`,
+  `window.cpp`, `window_batch.inc` and `arena_budget_test.cpp`, plus `batch_e2e.py`. **CUDA and HIP are
+  byte-identical.**
+- **With the switch unset**, none of it runs:
+  - `slot_room` refuses without the switch;
+  - `el_tick` returns at once, so `el_gpu_t` is never set;
+  - `el_move0` is never set.
+
+  `own_out` defaults to false, so the self-test's X calls to `slot_room` read as before. No switch-off server here
+  (every `-ref` and `-alone`) logged a `SLOTS` line, a base line or a "not parked" line.
+- **`/health`** keeps its keys, since `server.py` is unchanged. Its `SLOTS` parser ignores `file_mib=`, `own_mib=`
+  and `busy=`.
+- **ctest**: 8 of 8 pass. **`arena_budget_test`**: 166 checks pass.
+
+### 20.5 What is left, and known limits
+
+- **Others' file cache that grows while the engine idles** is taken for the engine's own pages, at most the pack's
+  38.51 GB. That reading errs low: a retire may come early under pressure, never an add that does not fit.
+- **Others' file cache dropped while the engine idles** still counts until the next busy reading. That reading errs
+  high. It was not seen here.
+- **Before the first window there is no base.** The reading is then `arena_avail`'s, so right after the load, if the
+  pack is still in the file cache, it counts as available. The start reading (`stream_arena`, `init_slots`) is
+  unchanged as well.
+- **The MTP pack** (`Wm_`, about 0.9 GB) may not be wired at a busy reading if the window did not use it. It then
+  counts in the base, at most 0.9 GB high.
+- **The 0.5 s busy window** holds because the release comes at least ~1.2 s after the last command buffer, and 6 s
+  after a wave of agents. A Metal that released sooner would make a busy base too high, and the reading would err
+  high until the next busy reading.
+- **20.2 covers sites a and b only.** At sites (c) and (d), a conversation that only a slot held is still lost (17.5).
+- **Still open from 19.6:**
+  - the sticky event level;
+  - no real macOS event seen;
+  - the swap-out rule not met on a real rate;
+  - B6's touch;
+  - §5.3's add eviction, the CRITICAL floor eviction and an eviction at site (c) not run on the real weights;
+  - the VM's 17 GB is still the sim file's.
