@@ -50,9 +50,15 @@ inline long test_slow_copy_us() {
     return v;
 }
 
+#if defined(STRATA_GPU_METAL)
+template<class T, class A>   // B4: a checkpoint's state is ConversationBytes, with its own allocator (conversation_buffer.hpp)
+inline std::vector<T, A> copy_beating(const std::vector<T, A>& src) {
+    std::vector<T, A> out;
+#else
 template<class T>
 inline std::vector<T> copy_beating(const std::vector<T>& src) {
     std::vector<T> out;
+#endif
     out.reserve(src.size());
     const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
     for (size_t at = 0; at < src.size(); at += step) {

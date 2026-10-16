@@ -61,11 +61,21 @@ ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
     ConversationCheckpoint c;
     for (size_t i = 0; i < tokens; ++i) c.ids.push_back(int32_t(1000 + i));
     c.imgs = {{3, 0x1234567890abcdefull ^ seed}};
+#if defined(STRATA_GPU_METAL)
+    // B4: a checkpoint's state is ConversationBytes (conversation_buffer.hpp), with its own allocator
+    auto put = [](auto& dst, const std::vector<uint8_t>& v) { dst.assign(v.begin(), v.end()); };
+    put(c.gdn, bytes_of(4099, seed));
+    put(c.ple, bytes_of(77, seed + 1));
+    put(c.tails, bytes_of(301, seed + 2));
+    put(c.dead, bytes_of(64, seed + 3));
+    put(c.block_pos, bytes_of(8, seed + 4));
+#else
     c.gdn = bytes_of(4099, seed);
     c.ple = bytes_of(77, seed + 1);
     c.tails = bytes_of(301, seed + 2);
     c.dead = bytes_of(64, seed + 3);
     c.block_pos = bytes_of(8, seed + 4);
+#endif
     c.used = 42 + seed;
     return c;
 }

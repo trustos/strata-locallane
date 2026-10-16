@@ -134,3 +134,17 @@ add_test(NAME ple_ahead_test COMMAND ple_ahead_test)
 add_executable(mtp_window_test tests/host/mtp_window_test.cpp)
 target_include_directories(mtp_window_test PRIVATE src/engine)
 add_test(NAME mtp_window_test COMMAND mtp_window_test)
+# B4 (docs/METAL_ELASTIC_B_SPEC.md 12): the conversation cache as the Metal build compiles it (set_budget, the mmap'd
+# segments and checkpoint state of STRATA_METAL_CC_MMAP=1), run both ways, and the CPU-only probe that an eviction's
+# memory leaves the process
+add_executable(conversation_cache_test_metal ${STRATA_ROOT}/src/core/conversation_cache_test.cpp)
+target_include_directories(conversation_cache_test_metal PRIVATE ${STRATA_ROOT}/include)
+target_compile_definitions(conversation_cache_test_metal PRIVATE STRATA_GPU_METAL=1)
+add_test(NAME conversation_cache_test_metal COMMAND conversation_cache_test_metal)
+add_test(NAME conversation_cache_test_metal_mmap COMMAND conversation_cache_test_metal)
+set_tests_properties(conversation_cache_test_metal_mmap PROPERTIES ENVIRONMENT STRATA_METAL_CC_MMAP=1)
+add_executable(cc_mmap_probe tests/host/cc_mmap_probe.cpp)
+target_include_directories(cc_mmap_probe PRIVATE ${STRATA_ROOT}/include)
+target_compile_definitions(cc_mmap_probe PRIVATE STRATA_GPU_METAL=1)
+add_test(NAME cc_mmap_probe COMMAND cc_mmap_probe)
+set_tests_properties(cc_mmap_probe PROPERTIES ENVIRONMENT STRATA_METAL_CC_MMAP=1)

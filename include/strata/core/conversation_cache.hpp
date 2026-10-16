@@ -23,7 +23,11 @@ struct ConversationImageKey {
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
+#if defined(STRATA_GPU_METAL)
+    ConversationBytes gdn, ple, tails, dead, block_pos;   // B4: from mmap with STRATA_METAL_CC_MMAP=1 (conversation_buffer.hpp)
+#else
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+#endif
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
@@ -361,6 +365,12 @@ public:
     }
     size_t budget() const { return budget_; }
     size_t configured() const { return configured_; }   // the budget asked at construction
+    // B4 (6.2 step 2): the bytes no eviction frees - the parked conversations that hold a pinned shared prefix
+    size_t pinned_bytes() const {
+        size_t n = 0;
+        for (const auto& e : entries_) if (e.pinned()) n += e.bytes();
+        return n;
+    }
 #endif
 
     bool put(SavedConversation&& image, size_t held = 0) {

@@ -9,8 +9,63 @@
 #include <initializer_list>
 #include <utility>
 #include <vector>
+#if defined(STRATA_GPU_METAL)
+#include <sys/mman.h>
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#endif
 
 namespace strata::core {
+#if defined(STRATA_GPU_METAL)
+
+// B4 (docs/METAL_ELASTIC_B_SPEC.md 5.3, 6.2 step 2, 11; STRATA_METAL_CC_MMAP=1): the parked conversations' segments of
+// 1 MiB or more come from mmap(MAP_ANON) and go back with munmap, so an eviction gives the memory back to macOS at once
+// (freed 16 MiB malloc blocks stay in the process: the CC review, METAL_BATCH_SPEC).  The switch is read once, at the
+// first allocation, so every block is freed the way it was made.  Without it: operator new and delete, as
+// std::allocator does (the segments behave exactly as std::vector<uint8_t>'s).
+inline bool conversation_segments_mmap() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_CC_MMAP");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    return on;
+}
+inline std::atomic<size_t>& conversation_segments_mapped_bytes() {
+    static std::atomic<size_t> n{0};
+    return n;
+}
+/// The bytes of segments mapped now (0 without the switch).
+inline size_t conversation_segments_mapped() { return conversation_segments_mapped_bytes().load(std::memory_order_relaxed); }
+
+template<class T> struct ConversationSegmentAlloc {
+    using value_type = T;
+    using is_always_equal = std::true_type;
+    static constexpr size_t mmap_min = size_t(1) << 20;
+    ConversationSegmentAlloc() noexcept = default;
+    template<class U> ConversationSegmentAlloc(const ConversationSegmentAlloc<U>&) noexcept {}
+    T* allocate(size_t n) {
+        if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+        const size_t bytes = n * sizeof(T);
+        if (!conversation_segments_mmap() || bytes < mmap_min) return std::allocator<T>{}.allocate(n);
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+        conversation_segments_mapped_bytes().fetch_add(bytes, std::memory_order_relaxed);
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t n) noexcept {
+        const size_t bytes = n * sizeof(T);
+        if (!conversation_segments_mmap() || bytes < mmap_min) return std::allocator<T>{}.deallocate(p, n);
+        ::munmap(p, bytes);
+        conversation_segments_mapped_bytes().fetch_sub(bytes, std::memory_order_relaxed);
+    }
+    template<class U> bool operator==(const ConversationSegmentAlloc<U>&) const noexcept { return true; }
+};
+/// A parked conversation's other large parts, a checkpoint's running state (~120 MB a checkpoint at this model's size,
+/// most of a short conversation's bytes): the same allocator, so their eviction gives memory back too.
+using ConversationBytes = std::vector<uint8_t, ConversationSegmentAlloc<uint8_t>>;
+#endif
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. No sharing or copy-on-write is
@@ -122,7 +177,11 @@ public:
     }
 
 private:
+#if defined(STRATA_GPU_METAL)
+    using Segment = std::vector<uint8_t, ConversationSegmentAlloc<uint8_t>>;   // B4: the allocator chooses at run time
+#else
     using Segment = std::vector<uint8_t>;
+#endif
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
