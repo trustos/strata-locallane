@@ -118,7 +118,8 @@ All of these are read only when `STRATA_METAL_SLOTS_ELASTIC=1`.
 | `STRATA_METAL_CC_GROW_QUIET_S` | 30 | B4: ... and only this long after the last withdraw, eviction, retire or add's cut (§5.4's 30 s, a setting as built) |
 | `STRATA_METAL_CC_FLOOR_MIB` | 2048 | A2's floor; the cache never shrinks below it except at CRITICAL |
 | `STRATA_METAL_CC_MMAP` | unset | B4: the cache's segments and its checkpoints' state come from `mmap` and an eviction gives memory back (§18). Without it, step 2 of §6.2, the add's eviction (§5.3) and the growth (§5.4) are skipped |
-| `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick (and at each `slot_add`) when its mtime, size or inode changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc <k>` (in the next `slot_add`, the k-th buffer's `try_alloc` returns empty, once; k = 1 is the first buffer, a larger k tests the buffers already made being freed). This is how a test changes the keep while the engine runs |
+| `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick (and at each `slot_add`) when its mtime, size or inode changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc <k>` (in the next `slot_add`, the k-th buffer's `try_alloc` returns empty, once; k = 1 is the first buffer, a larger k tests the buffers already made being freed). This is how a test changes the keep while the engine runs. B5 adds `event <1\|2\|4>`: each change of the file that carries it calls the dispatch source's handler with that level, from the source's own queue (§19). The main thread's reading ignores this line |
+| `STRATA_METAL_SLOTS_SWAPOUT_PPS` | 1000 | B5: swap-outs above this many pages a second, on two intervals of at least 1 s running, count as WARN in §6.2 step 0. `0` turns the rule off (§19.1) |
 | `STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S` | 10 | after Metal refused a slot's memory, `addable` is 0 for this long (§3.1) |
 | `STRATA_METAL_SLOTS_MOVE0` | 1 | B3: `0` turns off the move into sequence 0 (§4.4). A rank-3 slot then retires as rank 4, as in B2 |
 
@@ -419,10 +420,10 @@ It also runs at once, outside the rate limit, on `BROOM` (§8.1).
 ### 6.2 Response, in order (each step only if the one before did not clear it)
 
 0. **Read.** Take one reading (§5.1) and the level: the max of `kern.memorystatus_vm_pressure_level`, the dispatch
-   source's last level (B5) and the sim file's `level`. Swapouts are logged, not counted: this Mac showed 73.7M
-   cumulative swapouts over 9 days of uptime while its level read 1, so macOS swaps out in the background and a rise
-   alone says nothing. A rate rule (for example more than N pages/s on two ticks running) waits until B5 has measured
-   the background rate.
+   source's last level (B5) and the sim file's `level`. A rise of the cumulative swapouts alone says nothing: this Mac
+   showed 73.7M of them over 9 days of uptime while its level read 1. As built (B5, §19.1): their rate counts as WARN
+   when it is above `STRATA_METAL_SLOTS_SWAPOUT_PPS` (1,000 pages/s) on two intervals of at least 1 s running. The
+   measured background rate was 0.
 1. **Withdraw** (free and reversible), if `slack < 0` on this one reading. Set
    `B' = max(Fl, Hc + max(0, free))`: the cache's unfilled budget is cut to what is free. Nothing is evicted and no
    memory moves.
@@ -458,11 +459,15 @@ reading without a deficit.
 The parent spec §1.4 surveyed them. B uses:
 - `mem_reading()`: microseconds, already used at start;
 - `sysctlbyname("kern.memorystatus_vm_pressure_level")`: 1 normal, 2 warn, 4 critical. Read 1 on 2026-10-16;
-- `host_statistics64` `swapouts` and `compressor_page_count`: logged in each `SLOTS` line's tail and on `/health`, not
-  counted as pressure (§6.2 step 0);
+- `host_statistics64` `swapouts` and `compressor_page_count`: logged in each `SLOTS` line's tail and on `/health`. The
+  count itself is not pressure; from B5 the swapouts' rate is (below);
 - **B5:** `dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, NORMAL|WARN|CRITICAL, q)` on a private serial
   queue. Its handler stores the level in a `std::atomic<int>` and calls `in_cv.notify_all()`. Nothing else: it never
-  touches engine state. It is registered only with the switch on.
+  touches engine state. It is registered only with the switch on. As built (§19): the handler also stores the
+  event's time and a count, and takes `in_mu` around nothing before the notify, so a wake between the idle wait's
+  predicate and its sleep is not lost. The tick runs outside its rate limit when the count moved;
+- **B5, the swapout rate** (§6.2 step 0): `host_statistics64`'s `swapouts`, read in each tick's reading, counted as
+  WARN above 1,000 pages/s on two intervals of at least 1 s running (`ElasticSwapRate`, §19.1).
 
 `os_proc_available_memory` is iOS-only (`API_UNAVAILABLE(macos)`). The keep stays `max(7 GB, 15% of RAM)` = 20.6 GB.
 A smaller keep, now that the engine can give memory back, is a later measured change.
@@ -667,7 +672,7 @@ test.
 | **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 4 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the `idle_since` stamps); the server (§8); `ConversationCache::set_budget` (withdraw only, with §11's contract and the `retain` guard) | `conversation_cache_test` (the pinned case of §11); fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.3) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
 | **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay. As run (`elastic3`, 17.3): it equals the same turn continued from its slot, which reads from the same point; the replay alone reads from one token later | in B2's stage |
 | **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap). As built (§18): also `batch_e2e.py elastic4` on the real weights | none (as built: two pauses, 313 s for `elastic4` and 127 s for the self-test) |
-| **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2 | none |
+| **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2. As built (§19): also `pressure_source_test` (the real source and the sim file's injector), `arena_budget_test` (m1)-(m9) for the swapout rule, and `batch_e2e.py elastic5` and `elastic13` on the real weights | none (as built: the pauses in §19) |
 | **B6** | only if B1's X3 shows a first-window stall: the slot is made and touched on a helper thread, then published at a window boundary | self-test X3 again: the first window after an add within 10% of the one before | under 1 min |
 
 After B: C1 (slots sized to their conversation) reuses the `Us` term and the add/retire paths. D2 reads `/health`
@@ -1297,4 +1302,188 @@ Timing and the rest:
 - **Fresh pages cost** 4.6 ms for each 120 MiB checkpoint made with the switch (18.1).
 - **B5** (macOS's pressure events) and **B6's touch** are not built.
 - Sites (c) and (d) still lose a conversation that only a slot held (17.5). B4 does not change that.
+- The VM's 17 GB is still the sim file's `keep_gb`. The keep the user's machine needs is not set yet.
+
+---
+
+## 19. Results: B5 (2026-10-16)
+
+Built on `mb-elastic-b`, on B4 (`76d1f74`). It has no switch of its own: all of it runs with
+`STRATA_METAL_SLOTS_ELASTIC=1` only, and the swapout rule turns off with `STRATA_METAL_SLOTS_SWAPOUT_PPS=0`. Commits:
+- `f6d225f`: `metal/src/engine/pressure_source.h` (Metal only, new).
+  - `dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, NORMAL|WARN|CRITICAL, q)` on a private serial
+    queue (`strata.metal.memory-pressure`), with the function-pointer API (no blocks).
+  - The handler (R8) stores the level, its time and a count in atomics and calls the wake. Nothing else.
+  - Test only: with the sim file set, a 100 ms timer on the same queue looks at the file. Each change of the file
+    that carries `event <1|2|4>` calls the same handler with that level. The file as it was at the start does not
+    count.
+- `392b5e4`: `ElasticSwapRate` in `elastic_driver.h` and `STRATA_METAL_SLOTS_SWAPOUT_PPS` (19.1).
+- `452b706` (driver, `generate.cpp`, inside the existing Metal blocks):
+  - **Registration.** The elastic start registers the source through `window_pressure_watch`, which refuses
+    without the switch. The wake takes `in_mu` around nothing, then calls `in_cv.notify_all()`. Without that lock,
+    an event that came between the idle wait's predicate and its sleep would wait for the 1 s timeout.
+  - **The idle wait** (site b) has a third predicate: the event count moved.
+  - **Every site's tick** runs at once, outside `TICK_MS`, when the count moved. It logs
+    `macOS memory-pressure event <n>: level <l>; the tick <ms> after it (site <s>)` and prints a `SLOTS` line.
+  - **Step 0's level** is the max of four: the sysctl, the last event's level (`slot_room` reads the atomic), the
+    sim file's `level`, and the swapout rule's WARN.
+  - **`SLOTS` gains** `events=` and `swap_pps=`.
+  - The window gains four hooks in `window_batch.h`: `window_pressure_watch`, `window_pressure_event_level`,
+    `window_pressure_events` and `window_pressure_event_age_ms`.
+- `07fe720`, `486159d`, `718c261`: `batch_e2e.py`.
+  - `elastic5` is B5 on the real weights.
+  - `elastic13` is §13.3's parts 5, 1, 2 and 6.
+  - `SimFile.inject(level)` writes an `event` line.
+- `fb7f380`: `ElasticSwapRate`'s comment cites the finished probe.
+
+### 19.1 The background swapout rate, and the rule
+
+A read-only probe: `vm_stat 1`, with `kern.memorystatus_vm_pressure_level` read each second, for 30 minutes
+(20:42:05-21:12:05). The machine was busy throughout:
+- the UTM VM was up (a 5.2 GB footprint);
+- the night queue's base engine ran a wave of 14 agents until 20:52, at a footprint of up to 69.7 GB;
+- then the candidate's 30-minute soak ran at 8 slots.
+
+Logs: `agent-sdk-mvp/logs/strata/rounds/elastic-b5-probe/` (the log, the script, the summary).
+
+| what | measured |
+|---|---|
+| one-second samples | 1,704. vm_stat's 86 header and cumulative lines were left out |
+| swapouts | **0 in every sample.** The cumulative count read 73,759,187 at the start and at the end |
+| swapins / pageouts | 4 pages in one sample / 0 |
+| pressure level | 1 throughout |
+| free memory | 9.3 GB at the lowest, 17.3 GB on average |
+
+Every `SLOTS` line of every elastic run also read the same 73,759,187. That covers B2's first run at 15:28 through
+this step's last at 21:38. The 73.7M came in earlier bursts during the 9 days of uptime; `vm.swapusage` showed 1,051
+of 2,048 MiB used. So the background rate is 0, and the rule was built:
+- **The rule.** The rate counts as WARN when it is above `STRATA_METAL_SLOTS_SWAPOUT_PPS` (default 1,000 pages/s)
+  on two intervals running, each at least 1 s long. Under WARN the gate opens and nothing is added. It stops
+  counting at the first interval at or below the rate.
+- **Edge cases.** A reading sooner than 1 s after the interval's start keeps the verdict. A count that went down
+  counts as 0. `0` turns the rule off.
+- **Why 1,000.** The arena notes' episodes of real pressure (`arena_budget.h`) swapped out 29,000 pages in 7 to 10 s,
+  with WARN, that is 2,900 to 4,100 pages/s. One clear case swapped out 316 pages in all. 1,000 pages/s sits far
+  above the measured 0 and below those episodes.
+- It was not met in any run here: `swap_pps` read 0 in every `SLOTS` line.
+
+### 19.2 Unit and fake-engine tests
+
+- **`pressure_source_test`** (new, `metal/tests/host/`): **63 checks, 0 failed.** It failed first, since there was no
+  header. Its five cases:
+  - (p1) masks to levels;
+  - (p2) the handler's atomics and its wake;
+  - (p3) a waiter of the driver's kind, woken from a private serial queue for each level, and 200 events in a row:
+    none lost, and the slowest wake 0.06 to 0.17 ms across runs;
+  - (p4) the real source registers, with no timer without the sim file;
+  - (p5) the injector:
+    - an event line delivers one event;
+    - a change without one delivers none, and so does `event 3`;
+    - the file gone, then back;
+    - after unwatching, none.
+
+  TSan flagged a race in the test itself: a counter read without its lock. That was fixed. It now runs clean under
+  TSan and under ASan/UBSan.
+- **`arena_budget_test`** (m1)-(m9) for `ElasticSwapRate`. They failed first, since there was no type. Now 144 ok,
+  all passed.
+- **`ctest`** in `build-metal`: 8 of 8 (with `pressure_source_test`).
+- **`serve.test_parallel_elastic`**: 13 of 13. `server.py` is unchanged.
+
+### 19.3 Real weights: `batch_e2e.py elastic5`, WARN then NORMAL injected
+
+The run is pause A, 21:23:18-21:27:20, on the frozen binary (`elastic-b5-07fe720/strata`, built at `452b706`).
+**7 of 7 checks passed.**
+- One server, `elastic5-on`. Its settings:
+  - `--batch 8` with the live config, and the cache at 4096 MiB with 16 slots;
+  - `STRATA_METAL_CC_YIELD=1 STRATA_METAL_SLOTS_ELASTIC=1 STRATA_METAL_CC_MMAP=1 STRATA_METAL_SLOTS_IDLE_S=3600`;
+  - the sim file, and `STRATA_PARALLEL_FIFO=1`.
+- References: each request alone on `--batch 0`.
+- Every event came through the sim file's `event` line. That is the source's own handler, on its own queue.
+
+| | what happened |
+|---|---|
+| start | `macOS memory-pressure events watched (NORMAL, WARN, CRITICAL); the sim file's "event" lines injected; swap-outs above 1000 pages/s ...`; 8 of 8 present, `/health` normal |
+| WARN, engine idle | event 1, level 2: **the tick 0.0 ms after the handler, at site (b)**. The idle wait woke at once. All 8 slots retired one per tick (rank 1, "pressure"), the first 0.32 s after the write and the last at 7.54 s. `/health`: present 0, addable 0, `warn` |
+| NORMAL | event 2: back to `normal` with addable 8, **0.21 s** after the write |
+| 8 requests | 8 slots added, each at its `BGEN` (8 add lines) |
+| WARN, 3 long answers running | event 3: **the tick 5.9 ms after the handler, at site (a)**, the next window boundary. The 5 idle slots retired one per tick, the first 0.17 s after the write and the last at 4.29 s. Each was rank 3: its conversation of 791 to 1,191 tokens moved into sequence 0 in 17.2 to 20.1 ms. The footprint went 25.23 → 19.61 GB. The 3 kept running; `/health`: present 3, addable 0, `warn` |
+| NORMAL, 3 still running, 5 more requests | event 4 (tick 14.4 ms after it, site a): back within **0.31 s**. The 5 were admitted to 5 slots, each added at its `BGEN`: 5.6 to 6.9 ms, pages touched in 13 to 15 ms. The long answers' largest token gaps were 0.79, 0.97 and 1.10 s, all under 2 s. In that span the 5 new prompt reads of 300 to 700 tokens (325 to 511 ms each) ran; B2's 0.49 s had one read at a time. All 200 |
+| answers | **16 of 16 equal** the same request alone (temperature 0) |
+
+The `SLOTS` trace ended `events=4`. No real macOS event came: this server's 4 were the injected ones.
+
+### 19.4 §13.3 with B2-B5 all in
+
+The runs:
+- **Pause B**, 21:29:51-21:37:59 (488 s), **20 of 20 checks passed.** It ran `elastic13`, `elastic3` and `elastic`.
+  `--engine-env STRATA_METAL_CC_MMAP=1` put B4 on every server. Elastic, FIFO and B3's move were on in each elastic
+  server, so the B5 source was registered in every one (the "watched" line).
+- **Pause A** ran `elastic13` too: 4 of 5. Part 1's check read `/health`'s `waiting`, the count for the control
+  lines, where the requests waiting for a slot are `admitting`. The engine had done what the part asks, with 5
+  admitting. `718c261` fixed the check, and pause B passed it.
+
+Logs: `agent-sdk-mvp/logs/strata/rounds/elastic-b5-07fe720/{a,b}/`.
+
+| part | stage | result |
+|---|---|---|
+| 1. few fit | `elastic13` | **pass.** 8 requests 0.25 s apart: present at most 3, addable 0, 5 admitting, nothing added or retired. See the note below the table |
+| 2. room returns | `elastic13` | **pass.** The keep lowered: 5 slots added at their `BGEN`, 0.43 to 2.49 s after, and none before. First tokens in arrival order. All 200 |
+| 3. pressure | `elastic` | **pass**, in four steps: |
+| | | (1) The VM (17 GB more keep) with 3 answers running. The cache's unfilled budget went first (4096 → 2579 MiB). Then **B4 evicted 3 conversations, 686 MiB** (footprint 25.24 → 24.54 GB) |
+| | | (2) Then 4 idle slots retired, rank 3 at site (a), 1.92 to 4.98 s after the write. Footprint 25.24 → 19.85 GB in all (5.4 GB) |
+| | | (3) The 3 running answers' largest gaps: 0.51 to 0.59 s |
+| | | (4) 4 more requests queued in order through the free slot: first tokens +0.4, 8.9, 17.5 and 25.8 s, admitting at most 3, no slot added, all 200. Then the keep lowered: 4 added at their `BGEN`, 8 present |
+| 4. rank 3 | `elastic3` | **pass, 6 of 6.** The two slots' conversations moved into sequence 0: 1,747 tokens in 42.0 ms (park 39.2 ms) and 1,746 in 32.2 ms (park 29.9 ms). The second turns had `cached_tokens` 1,747 and 1,746 and equal the control's. The replay alone parts at char 741 for c, as in B3 (17.3); that is recorded, not judged. `MOVE0=0`: 1,549 and 1,547 |
+| 5. idle retire | `elastic13` (A and B) | **pass.** No pressure, `IDLE_S=10`: the 5 empty slots retired ("idle", rank 1, 10.9 to 15.0 s idle). The 3 holding a conversation stayed |
+| 6. the solo rule | `elastic13` | **pass.** Present 0 and addable 0. The long solo request's largest gap was 0.02 s. The second request's first token came 0.36 s after the first's end. Nothing added |
+| 7. site (d) | `elastic` | **pass.** A 4,096-token solo decode under the raised keep. At site (d), **B4 evicted 1 conversation (231 MiB)**, then 4 slots retired (rank 4), 35.7 to 38.6 s before its `DONE`. 4.93 GB came back. The largest gap was 0.089 s |
+| answers | all | `elastic13` 13 of 13 (in both pauses), `elastic` 24 of 24 against the switch-off engine, `elastic3` as above |
+
+**Part 1's note.** The keep was set while the engine sat idle, for a room of −0.29 GB. Once the 3 requests ran, the
+room read −31.2 GB: `avail` fell about 32 GB, from 79 to 47 GB. That is the RAM term's swing between idle and running
+that B2 found (16.2). So the gate opened, and with every present slot running, step 4 logged `pressure with every
+remaining slot running ... admissions stop until it clears`. Nothing was cut and nothing retired, and the waiting
+requests were admitted in order once the keep came down.
+
+B5's own part in these runs: no macOS event came (`events=0` in every server's `SLOTS` lines) and `swap_pps` read 0,
+so step 0's level came from the sysctl and the sim file alone.
+
+### 19.5 The default and the other backends
+
+- **`unifdef` diff against `67ce601`: 0 lines.** B5's only shared file is `generate.cpp`. B's other shared files
+  stay at 0 too: `verify.cpp`, `mtp.cpp`, `conversation_buffer.hpp`, `conversation_cache.hpp`,
+  `conversation_cache_test.cpp`, `conversation_copy.hpp`, `conversation_file.cpp` and `conversation_file_test.cpp`.
+  The rest is Metal-only: `pressure_source.h`, `pressure_source_test.cpp`, `elastic_driver.h`, `window.cpp`,
+  `window_batch.{h,inc}`, `arena_budget_test.cpp` and `metal/CMakeLists.txt`, plus `batch_e2e.py`. **CUDA and HIP
+  are byte-identical.**
+- **With the switch unset on Metal**, nothing of B5 runs:
+  - no source is registered (`window_pressure_watch` is called only in the elastic block, and refuses without the
+    switch);
+  - `g_pressure` stays null, `el_event_new` and `el_idle_tick` stay empty, and `next_line` keeps its untimed wait;
+  - no `SLOTS` line is printed.
+
+  The switch-off servers here (`elastic-ref`, `elastic3-alone`, every `-ref`) logged no "watched" line and no `SLOTS`
+  line.
+- **`/health`** keeps its keys, since `server.py` is unchanged. Its `SLOTS` parser ignores the new `events=` and
+  `swap_pps=`.
+- **The batch self-test** with the frozen binary, pause C (127 s, 21:41:38-21:43:44, logs in `st/`):
+  - with `STRATA_METAL_SLOTS_ELASTIC=1 STRATA_METAL_CC_MMAP=1`: PASS, 62 checks;
+  - with neither switch: PASS, 51 checks, as before.
+
+Engine time in all: 242 + 488 + 127 = 857 s (14.3 minutes) in three pauses.
+
+### 19.6 What is left, and known limits
+
+- **The event's level is sticky.** It stays at the last event's level until the next event (§6.2's max). macOS sends
+  NORMAL when the pressure ends. If that NORMAL were lost, the engine would hold WARN: no adds, and every idle slot
+  retired. A fix would let the sysctl's NORMAL, read for some seconds after the event, clear it. Not built.
+- **No real macOS event** was seen: the source's registration is tested (p4), and every delivery here was injected.
+  CRITICAL was injected only in the unit tests; the plan at CRITICAL is `arena_budget_test` (i8).
+- **The swapout rule** has not met a real rate. It is tested in (m1)-(m9) only.
+- **The injector** adds up to 100 ms of polling. A real event goes to the handler directly.
+- **The RAM term swings** by about 32 GB between idle and running (part 1, and 16.2). It is still not smoothed.
+- **Sites (c) and (d) still lose a conversation that only a slot held** (17.5). Part 7's 4 retires were rank 4.
+- **Not run on the real weights** (B4's list, 18.5, less the site (d) eviction, which part 7 ran): §5.3's eviction at
+  an add, the CRITICAL floor eviction, and an eviction at site (c).
+- **B6's touch** is not built. Each add's first use waited 12 to 14 ms for its pages here.
 - The VM's 17 GB is still the sim file's `keep_gb`. The keep the user's machine needs is not set yet.
