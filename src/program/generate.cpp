@@ -10100,9 +10100,10 @@ int main(int argc, char** argv) {
         auto el_line = [&](const me::ElasticIn& in, const me::ElasticPlan& p, int pressure) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
-                        "added=%lld retired=%lld swapouts=%llu\n", mask, p.addable, (long long) std::floor(p.room / el_mib),
-                        (long long) (in.cc_budget / el_mib), (long long) (in.cc_held / el_mib), in.level, pressure,
-                        p.slack < 0 ? 1 : 0, el_added, el_retired, (unsigned long long) me::elastic_swapouts());
+                        "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d\n", mask, p.addable,
+                        (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib), (long long) (in.cc_held / el_mib),
+                        in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired, (unsigned long long) me::elastic_swapouts(),
+                        (long long) std::floor(p.free / el_mib), (long long) std::floor(in.m.available / el_mib), p.bind);
             std::fflush(stdout);
             el_said_mask = mask;
             el_said_addable = p.addable;

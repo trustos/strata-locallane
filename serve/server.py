@@ -1009,6 +1009,7 @@ class StrataEngine:
                     pass
                 break                           # publish EOF, never the trailing DONE
             if line.startswith("SLOTS ") and getattr(self, "elastic", False):   # B2: never a control line
+                btrace(f"{time.time():.2f}", line)
                 self._apply_slots(line)
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
