@@ -39,7 +39,9 @@ struct MtpKeep {
     int64_t prompt_len = 0;            // the request's prompt (MtpDrafter::set_prompt_len)
     const int64_t* cuts = nullptr;     // the checkpoints this read saves at a cut (root, message, turn, pin); <= 0 none
     int n_cuts = 0;
-    int64_t next_check = INT64_MAX;    // the periodic checkpoint: saved at the first chunk end >= this
+    int64_t next_check = INT64_MAX;    // the periodic checkpoint: saved at the first chunk end >= this.  0 (the driver
+                                       // with --prompt-cache-tail, whose checkpoint may be any chunk end near the
+                                       // prompt's end): every chunk end counts, so a chunk of <= 2,114 rows keeps all
 };
 
 /// Whether the drafter rows [g0, g1) of a chunk that ends at `chunk_end` must be computed.

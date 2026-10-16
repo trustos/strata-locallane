@@ -40,6 +40,8 @@ struct Request {
     int64_t root = -1, message = -1, turn = -1, pin = -1;
     int64_t every = 16384;   // --prompt-cache-every (0: none)
     int64_t yield_at = -1;   // a BYIELD: the read stops at this piece boundary and the request comes again from it
+    bool tail = false;       // --prompt-cache-tail: one more checkpoint at a chunk end near the prompt's end
+    bool tail_hint = true;   // the driver's hint for it (next_check 0); false: a broken driver, for the_checks_bite
 };
 
 struct Result {
@@ -56,9 +58,10 @@ Result read(const Request& q, std::vector<char>& valid, const Rule& rule, bool o
     // the window's hints (generate.cpp's Metal blocks): the cuts, then the periodic checkpoint before each chunk
     const int64_t cuts_hint[4] = {q.root, q.message, q.turn, q.pin};
     int64_t next_check = q.every > 0 ? q.from + q.every : INT64_MAX;
+    bool tail_saved = false;
     auto prefill = [&](int64_t cell0, int64_t T) {   // Window::mtp_prefill
         me::MtpKeep k;
-        if (on) { k.prompt_len = n; k.cuts = cuts_hint; k.n_cuts = 4; k.next_check = next_check; }
+        if (on) { k.prompt_len = n; k.cuts = cuts_hint; k.n_cuts = 4; k.next_check = q.tail && q.tail_hint ? 0 : next_check; }
         for (int64_t c = 0; c < T; c += MAXT) {
             const int64_t g = std::min<int64_t>(MAXT, T - c);
             if (on && !rule(cell0 + c, cell0 + c + g, cell0 + T, k)) { res.skipped += g; continue; }
@@ -70,9 +73,12 @@ Result read(const Request& q, std::vector<char>& valid, const Rule& rule, bool o
     auto on_chunk = [&](int64_t p0, int64_t T) {     // generate.cpp's sp.on_chunk: prefill, then a periodic checkpoint
         prefill(p0, T);
         const int64_t done = p0 + T;
-        if (q.every > 0 && done >= next_check) {
+        const bool periodic = q.every > 0 && done >= next_check;
+        const bool tail = q.tail && q.every > 0 && !tail_saved && n - done > 64 && n - done <= T;   // short_read 64
+        if (periodic || tail) {
             res.checkpoints.push_back(done);
-            next_check = done + q.every;
+            if (periodic) next_check = done + q.every;
+            if (tail) tail_saved = true;
         }
     };
     auto run = [&](int64_t a, int64_t len) {          // sp.run -> Window::prompt: chunks of C
@@ -291,6 +297,40 @@ void the_checks_bite() {
 
 }  // namespace
 
+// --prompt-cache-tail: a checkpoint at the chunk end within one chunk of the prompt's end (generate.cpp's
+// tail_checkpoint).  The driver passes next_check 0, so every row is computed and a resume there drafts from computed
+// cells; without that hint, a resume at the tail checkpoint is caught.
+void tails() {
+    const int64_t ns[] = {5000, 20000, 20100, 40000};
+    const int64_t ks[] = {1, 7, 64, 1000, 2049, 2050, 2115};
+    for (const int64_t n : ns) {
+        for (const bool hint : {true, false}) {
+            Request q1;
+            q1.n = n; q1.turn = n - 5; q1.every = 16384; q1.tail = true; q1.tail_hint = hint;
+            std::vector<char> v1((size_t) n + 4000, 0);
+            const Result r1 = read(q1, v1, kReal, true);
+            int64_t tail_at = -1;
+            for (const int64_t R : r1.checkpoints)
+                if (R != q1.turn && n - R > 64 && n - R <= C) tail_at = R;
+            CHECK(tail_at > 0, "n %lld: a tail checkpoint", (long long) n);
+            if (hint) CHECK(r1.skipped == 0, "n %lld: with the tail hint every row is computed (%lld skipped)", (long long) n,
+                            (long long) r1.skipped);
+            bool all_ok = true;
+            for (const int64_t k : ks) {
+                Request q2;
+                q2.n = tail_at + k + 1; q2.from = tail_at; q2.every = 16384; q2.tail = true; q2.tail_hint = hint;
+                std::vector<char> v2 = v1;
+                read(q2, v2, kReal, true);
+                all_ok = all_ok && drafts_ok(v2, q2.n);
+            }
+            if (hint) CHECK(all_ok, "n %lld: a resume at the tail checkpoint %lld drafts from computed cells", (long long) n,
+                            (long long) tail_at);
+            else if (n > 2 * me::kMtpKeep) CHECK(!all_ok, "n %lld: without the tail hint, a resume at %lld is caught",
+                                                 (long long) n, (long long) tail_at);
+        }
+    }
+}
+
 int main() {
     modes();
     bounds();
@@ -298,6 +338,7 @@ int main() {
     resumes();
     yields();
     the_checks_bite();
+    tails();
     std::printf("mtp_window_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
