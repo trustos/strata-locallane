@@ -9611,14 +9611,16 @@ int main(int argc, char** argv) {
         }).detach();
 #if defined(STRATA_GPU_METAL)
         std::function<void()> el_idle_tick;   // B2 site (b): set once the slots exist, with the elastic slots only
+        std::function<bool()> el_event_new;   // B5: a macOS memory-pressure event came since the last tick (it wakes the wait)
 #endif
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
 #if defined(STRATA_GPU_METAL)
             // B2 site (b): the idle wait wakes each second for the elastic tick, which runs with in_mu released (it scans
-            // in_lines under it)
+            // in_lines under it).  B5: a memory-pressure event's handler notifies in_cv, and the tick then runs at once
             while (el_idle_tick && in_lines.empty() && !in_eof) {
-                if (in_cv.wait_for(lk, std::chrono::seconds(1), [&] { return !in_lines.empty() || in_eof; })) break;
+                in_cv.wait_for(lk, std::chrono::seconds(1), [&] { return !in_lines.empty() || in_eof || (el_event_new && el_event_new()); });
+                if (!in_lines.empty() || in_eof) break;
                 lk.unlock();
                 el_idle_tick();
                 lk.lock();
@@ -10040,6 +10042,9 @@ int main(int argc, char** argv) {
         me::ElasticGrow el_grow;
         long long el_evicted = 0, el_grown = 0;
         double el_last_tick = -1e300;
+        uint64_t el_events_seen = 0;   // B5: the memory-pressure events the tick has seen (window_pressure_events)
+        me::ElasticSwapRate el_swap;   // B5 (6.2 step 0): swap-outs above STRATA_METAL_SLOTS_SWAPOUT_PPS on two intervals: WARN
+        bool el_swap_warn = false;
         long long el_added = 0, el_retired = 0;
         int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1;
         double el_said_room = -1e300;   // the room the last SLOTS line said: a new line once it moved by 256 MiB (/health's room)
@@ -10116,6 +10121,7 @@ int main(int argc, char** argv) {
         auto el_read = [&](int idle, me::ElasticIn& in, me::ElasticPlan& p) -> bool {
             in = me::ElasticIn{};
             in.idle = idle;
+            in.level = el_swap_warn ? 2 : 1;   // B5: the swap-out rule's WARN (the window takes the max with macOS's levels)
             if (conversations.enabled()) {
                 in.cc_budget = (double) conversations.budget();
                 in.cc_held = (double) conversations.bytes();
@@ -10132,11 +10138,13 @@ int main(int argc, char** argv) {
         auto el_line = [&](const me::ElasticIn& in, const me::ElasticPlan& p, int pressure) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
-                        "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d evicted=%lld grown=%lld\n", mask,
+                        "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d evicted=%lld grown=%lld events=%llu "
+                        "swap_pps=%lld\n", mask,
                         p.addable, (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib),
                         (long long) (in.cc_held / el_mib), in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired,
                         (unsigned long long) me::elastic_swapouts(), (long long) std::floor(p.free / el_mib),
-                        (long long) std::floor(in.m.available / el_mib), p.bind, el_evicted, el_grown);
+                        (long long) std::floor(in.m.available / el_mib), p.bind, el_evicted, el_grown,
+                        (unsigned long long) me::window_pressure_events(), (long long) std::llround(el_swap.rate));
             std::fflush(stdout);
             el_said_mask = mask;
             el_said_addable = p.addable;
@@ -10193,10 +10201,25 @@ int main(int argc, char** argv) {
         // the tick (6.1, 6.2).  now: BROOM (outside the rate limit, a SLOTS line always); protect: site c's BYIELD slot
         auto el_tick = [&](char site, bool now, int protect) {
             if (!el_on) return;
+            // B5 (6.1): a memory-pressure event since the last tick runs it at once, outside the rate limit
+            const uint64_t ev = me::window_pressure_events();
+            const bool event = ev != el_events_seen;
+            el_events_seen = ev;
             now = el_take_broom() || now;
             const double t = el_now();
-            if (!now && (t - el_last_tick) * 1000.0 < el_set.tick_ms) return;
+            if (!now && !event && (t - el_last_tick) * 1000.0 < el_set.tick_ms) return;
             el_last_tick = t;
+            if (event)
+                std::fprintf(stderr, "strata batch: elastic: macOS memory-pressure event %llu: level %d; the tick %.1f ms after it (site %c)\n",
+                             (unsigned long long) ev, me::window_pressure_event_level(), me::window_pressure_event_age_ms(), site);
+            {   // B5 (6.2 step 0): the swap-out rule, fed once per tick
+                const bool sw = el_swap.feed(t, me::elastic_swapouts(), el_set.swapout_pps);
+                if (sw != el_swap_warn)
+                    std::fprintf(stderr, sw ? "strata batch: elastic: swap-outs at %.0f pages/s on two intervals running (above %.0f): counted as WARN\n"
+                                            : "strata batch: elastic: swap-outs at %.0f pages/s (at most %.0f): no longer WARN\n",
+                                 el_swap.rate, el_set.swapout_pps);
+                el_swap_warn = sw;
+            }
             std::vector<me::ElasticSlotView> v = el_views(site == 'a' || site == 'b', protect);
             me::ElasticIn in;
             me::ElasticPlan p;
@@ -10259,7 +10282,7 @@ int main(int argc, char** argv) {
             }
             if (changed) el_read(0, in, p);
             const int pressure = open ? 1 : 0;
-            if (changed || now || p.addable != el_said_addable || in.level != el_said_level || pressure != el_said_pressure ||
+            if (changed || now || event || p.addable != el_said_addable || in.level != el_said_level || pressure != el_said_pressure ||
                 el_mask() != el_said_mask || std::fabs(p.room - el_said_room) >= 256.0 * el_mib)
                 el_line(in, p, pressure);
         };
@@ -10318,6 +10341,20 @@ int main(int argc, char** argv) {
         };
         if (el_on) {
             el_idle_tick = [&] { el_tick('b', false, -1); };
+            {   // B5 (6.4, R8): macOS's memory-pressure events; the handler stores the level and wakes the idle wait (in_cv; the
+                // lock taken around nothing first, so a wake between the wait's check and its sleep is not lost)
+                std::string pe;
+                const bool watched = me::window_pressure_watch([st = in_shared] {
+                    { std::lock_guard<std::mutex> lk(st->mu); }
+                    st->cv.notify_all();
+                }, pe);
+                if (watched) el_event_new = [&] { return me::window_pressure_events() != el_events_seen; };
+                if (watched) std::fprintf(stderr, "strata batch: elastic: macOS memory-pressure events watched (NORMAL, WARN, CRITICAL)%s; "
+                                                  "swap-outs above %.0f pages/s on two intervals running count as WARN%s\n",
+                                          std::getenv("STRATA_METAL_SLOTS_SIM") ? "; the sim file's \"event\" lines injected" : "",
+                                          el_set.swapout_pps, el_set.swapout_pps > 0 ? "" : " (off)");
+                else std::fprintf(stderr, "strata batch: elastic: macOS memory-pressure events not watched: %s\n", pe.c_str());
+            }
             std::fprintf(stderr, "strata batch: elastic slots: %d of %d present; IDLE_S %.0f, RETIRE_MIN_IDLE_S %.0f, KEEP_PRESENT %d, "
                                  "TICK_MS %.0f, the cache's floor %.0f MiB of %.0f asked\n", me::window_slots_present(), o.batch,
                          el_set.idle_s, el_set.retire_min_idle_s, el_set.keep_present, el_set.tick_ms, el_set.cc_floor_mib,

@@ -26,6 +26,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,16 @@ int window_slot_retire(int seq, std::string& err);
 /// The run-time reading and the ledger (arena_budget.h elastic_plan): the caller sets in's cache fields, idle and us;
 /// the window the rest.
 bool window_slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err);
+/// B5 (docs/METAL_ELASTIC_B_SPEC.md 6.1, 6.4, R8; elastic slots only): macOS's memory-pressure events, a dispatch source
+/// (MEMORYPRESSURE: NORMAL | WARN | CRITICAL) on a private serial queue, registered once.  Its handler stores the level
+/// in an atomic and calls `wake` (the driver's input condition variable), nothing else.  window_slot_room's level is
+/// then the max of kern.memorystatus_vm_pressure_level, the last event's and the sim file's.  Test only, with
+/// STRATA_METAL_SLOTS_SIM: each change of the sim file carrying "event <1|2|4>" calls the same handler with that level.
+/// false with err when the slots are not elastic or the source cannot be made.
+bool window_pressure_watch(std::function<void()> wake, std::string& err);
+int window_pressure_event_level();      // the last event's level (1, 2, 4), 0 before the first or without the source
+uint64_t window_pressure_events();      // the events so far (the tick runs at once when this moved)
+double window_pressure_event_age_ms();  // ms since the last event; < 0 before the first
 
 /// Sequence `to_seq` becomes a copy of `from_seq` holding cells [0, upto).  Copied:
 ///  - the GDN states;

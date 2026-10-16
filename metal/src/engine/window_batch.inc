@@ -350,6 +350,9 @@ double env_num(const char* name, double dflt) {
     const char* e = std::getenv(name);
     return e && *e ? std::atof(e) : dflt;
 }
+// B5 (6.4): macOS's memory-pressure events, registered by window_pressure_watch (the driver, elastic slots only); never
+// freed (its queue may run until the process ends).  Written once on the main thread, before any read.
+PressureSource* g_pressure = nullptr;
 // macOS's memory pressure (kern.memorystatus_vm_pressure_level): 1 normal, 2 warn, 4 critical; 1 when unreadable
 int pressure_level() {
     int lvl = 0;
@@ -473,7 +476,8 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
     in.present = slots_present();
     in.range = n_slots();
     in.us += warm_us();   // a slot whose pages are being touched: promised, not all of it in the reading yet
-    in.level = std::max(pressure_level(), sim_.level);
+    in.level = std::max(in.level, std::max(pressure_level(), sim_.level));   // in.level: the caller's (B5's swap-out rule)
+    if (g_pressure) in.level = std::max(in.level, g_pressure->level.load(std::memory_order_relaxed));   // B5: the last event's
     in.backoff = refused_ms_ >= 0 && now_ms() - refused_ms_ < 1000.0 * env_num("STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S", 10);
     in.add_hyst = env_num("STRATA_METAL_SLOTS_ADD_HYST_GB", 1.0) * kGB;
     in.retire_hyst = env_num("STRATA_METAL_SLOTS_RETIRE_HYST_GB", 1.0) * kGB;
@@ -2211,6 +2215,30 @@ int window_slot_retire(int seq, std::string& err) {
 bool window_slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
     if (!window_up()) { err = kWindowNotUp; return false; }
     return g_the_window->slot_room(in, plan, err);
+}
+
+bool window_pressure_watch(std::function<void()> wake, std::string& err) {
+    if (g_pressure) return true;
+    if (!window_slots_elastic()) { err = kNotElastic; return false; }
+    auto* s = new PressureSource();
+    s->wake = std::move(wake);
+    if (const char* f = std::getenv("STRATA_METAL_SLOTS_SIM"); f && *f) s->sim = f;
+    if (!pressure_watch(*s, err)) {
+        delete s;
+        return false;
+    }
+    g_pressure = s;
+    return true;
+}
+
+int window_pressure_event_level() { return g_pressure ? g_pressure->level.load(std::memory_order_relaxed) : 0; }
+
+uint64_t window_pressure_events() { return g_pressure ? g_pressure->events.load(std::memory_order_acquire) : 0; }
+
+double window_pressure_event_age_ms() {
+    return g_pressure && g_pressure->events.load(std::memory_order_acquire) > 0
+               ? (double) (pressure_now_ns() - g_pressure->at_ns.load(std::memory_order_relaxed)) / 1e6
+               : -1.0;
 }
 
 bool window_seq_copy(int from_seq, int to_seq, int64_t upto, std::string& err) {

@@ -27,6 +27,7 @@
 #include "ple_ahead.h"
 #include "mtp_window.h"
 #include "host_sampler.h"
+#include "pressure_source.h"
 #include "strata/kernels/sampler.hpp"
 
 #include <algorithm>
