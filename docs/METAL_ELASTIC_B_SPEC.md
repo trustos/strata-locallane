@@ -3,7 +3,7 @@
 Branch `mb-elastic-b`, from `mb-elastic` at `4059b91` (A2 `STRATA_METAL_CC_YIELD=1` and D1 `STRATA_PARALLEL_FIFO=1`, on
 `mb-read`: R1 and R2a). Every line number was read at `4059b91`. The parent design is `docs/METAL_ELASTIC_SPEC.md` (§1
 the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1, B2 (with B6
-folded in) and B3 are built; their results are at the end (§15, §16, §17).
+folded in), B3 and B4 are built; their results are at the end (§15 to §18).
 
 **Revised after review (2026-10-16).** A skeptic's review asked for these changes, all made below:
 - `set_budget` stops when only pinned entries are left, clamps the budget to at least the bytes held, never 0, and
@@ -114,9 +114,10 @@ All of these are read only when `STRATA_METAL_SLOTS_ELASTIC=1`.
 | `STRATA_METAL_SLOTS_ADD_HYST_GB` | 1.0 | an add needs room for the slot plus this |
 | `STRATA_METAL_SLOTS_RETIRE_HYST_GB` | 1.0 | a retire needs a deficit of more than this, on two readings |
 | `STRATA_METAL_SLOTS_TICK_MS` | 1000 | the least time between two ticks |
-| `STRATA_METAL_CC_GROW_S` | 10 | the cache's budget grows back only after this long of room |
+| `STRATA_METAL_CC_GROW_S` | 10 | the cache's budget grows back only after this long of room (B4, with `STRATA_METAL_CC_MMAP` only) |
+| `STRATA_METAL_CC_GROW_QUIET_S` | 30 | B4: ... and only this long after the last withdraw, eviction, retire or add's cut (§5.4's 30 s, a setting as built) |
 | `STRATA_METAL_CC_FLOOR_MIB` | 2048 | A2's floor; the cache never shrinks below it except at CRITICAL |
-| `STRATA_METAL_CC_MMAP` | unset | B4: the cache's segments come from `mmap` and an eviction gives memory back. Without it, step 2 of §6.2 is skipped |
+| `STRATA_METAL_CC_MMAP` | unset | B4: the cache's segments and its checkpoints' state come from `mmap` and an eviction gives memory back (§18). Without it, step 2 of §6.2, the add's eviction (§5.3) and the growth (§5.4) are skipped |
 | `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick (and at each `slot_add`) when its mtime, size or inode changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc <k>` (in the next `slot_add`, the k-th buffer's `try_alloc` returns empty, once; k = 1 is the first buffer, a larger k tests the buffers already made being freed). This is how a test changes the keep while the engine runs |
 | `STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S` | 10 | after Metal refused a slot's memory, `addable` is 0 for this long (§3.1) |
 | `STRATA_METAL_SLOTS_MOVE0` | 1 | B3: `0` turns off the move into sequence 0 (§4.4). A rank-3 slot then retires as rank 4, as in B2 |
@@ -409,8 +410,8 @@ from the dispatch source (B5). Its four sites:
   the commit is synchronous (`Verifier::wait_commit` returns at once), so no command buffer is in flight there. Site (d)
   is limited:
   - rate-limited by `TICK_MS` like the others (a round is 10 to 40 ms; the tick's cost is one reading, about 10 µs);
-  - only step 1 (withdraw) and the retirement of present idle slots of ranks 1, 2 (not through the live
-    conversation) and 4;
+  - only step 1 (withdraw), with B4 step 2 (an eviction touches no slot and no sequence) and the growth (a budget
+    only), and the retirement of present idle slots of ranks 1, 2 (not through the live conversation) and 4;
   - no `slot_add`, no sequence-0 move (rank 3), and sequence 0 is never touched: it is the running request's.
 
 It also runs at once, outside the rate limit, on `BROOM` (§8.1).
@@ -647,7 +648,8 @@ through `set_budget`; the guard is there anyway, as `make_room` (`:266-275`) and
 `conversation_cache_test` gets the case: a pinned entry larger than the target, then `set_budget(0)`; it terminates,
 `budget() >= bytes()`, `budget() >= 1`, `enabled()` is true, and a following `retain()` of a large candidate is
 refused.
-| `include/strata/core/conversation_buffer.hpp` | **yes** | B4: `Segment` as `std::vector<uint8_t, MmapAlloc>` when `STRATA_METAL_CC_MMAP=1` (runtime choice inside a Metal-only allocator: `mmap(MAP_ANON)` / `munmap` for ≥ 1 MiB, `operator new` below) | `#if defined(STRATA_GPU_METAL)` |
+| `include/strata/core/conversation_buffer.hpp` | **yes** | B4: `Segment` as `std::vector<uint8_t, MmapAlloc>` when `STRATA_METAL_CC_MMAP=1` (runtime choice inside a Metal-only allocator: `mmap(MAP_ANON)` / `munmap` for ≥ 1 MiB, `operator new` below). As built (§18): `ConversationSegmentAlloc`, and `ConversationBytes` for a checkpoint's state too | `#if defined(STRATA_GPU_METAL)` |
+| `include/strata/core/conversation_cache.hpp` (B4), `src/core/conversation_copy.hpp`, `src/core/conversation_file.cpp`, `src/core/conversation_file_test.cpp` | **yes** | B4 as built (§18): `ConversationCheckpoint`'s five byte arrays as `ConversationBytes`, `pinned_bytes()`; `copy_beating` and the session file's `vec` take any allocator | `#if defined(STRATA_GPU_METAL)` |
 | `src/core/conversation_cache_test.cpp` | **yes** | `set_budget` cases | `#if defined(STRATA_GPU_METAL)` |
 | `serve/server.py`, `serve/test_parallel_elastic.py` (new) | Python (both backends) | §8 | keyed on `INFO slots_elastic=1`, which only a Metal engine with the switch prints |
 | `metal/tools/batch_e2e.py` | no | stage `elastic` (§13.2) | none needed |
@@ -664,7 +666,7 @@ test.
 | **B1** (today) | `live`/`try_alloc`; the table with empty entries; `present`; `slot_add`/`slot_retire`; `elastic_plan` + `ElasticGate`; self-test X; hooks. Without driver changes the driver never sees an absent slot (§13.1) | `arena_budget_test` (i); self-test with the switch (X) and without (unchanged); no shared file touched | under 1 min of engine time per start (self-test 23 s + load), 2 starts in one pause |
 | **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 4 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the `idle_since` stamps); the server (§8); `ConversationCache::set_budget` (withdraw only, with §11's contract and the `retain` guard) | `conversation_cache_test` (the pinned case of §11); fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.3) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
 | **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay. As run (`elastic3`, 17.3): it equals the same turn continued from its slot, which reads from the same point; the replay alone reads from one token later | in B2's stage |
-| **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap) | none |
+| **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap). As built (§18): also `batch_e2e.py elastic4` on the real weights | none (as built: one pause) |
 | **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2 | none |
 | **B6** | only if B1's X3 shows a first-window stall: the slot is made and touched on a helper thread, then published at a window boundary | self-test X3 again: the first window after an add within 10% of the one before | under 1 min |
 
@@ -1041,6 +1043,7 @@ the keep was lowered, and 8 of 8 answers equal. It passed again on B3's binary (
   slot is not re-ranked to 4 first (the cost: a re-prefill).
 - **The cache budget only goes down.** A withdraw (4096 to 2579 MiB) is never given back, so on a long day the cache
   shrinks until restart. `ConversationCache::configured()` exists, but nothing grows the budget back (B4, §5.4).
+  Since B4, with `STRATA_METAL_CC_MMAP=1` it grows back (§18); without it, still as here.
 - **The 30 GB jump in the RAM term (16.2) has no known cause yet.** The `addable` and deficit readings swing with it.
 - **`warm_join`'s numbering is a trap.** `warm_join(0)` means every slot, while `1..n` means one slot, 1-based
   (`b+1` at the call sites; slots are 0-based elsewhere). A named `warm_join_all()` would be safer.
@@ -1153,3 +1156,142 @@ decode (site d) stay rank 4.
 - **The one-token gap to the replay alone** (17.3) belongs to every slot continuation. Closing it would mean reading
   the last token into the slot at its `BDONE`, a separate change to the batch path.
 - §13.3 parts 1, 5 and 6 are still not run on the real weights.
+
+---
+
+## 18. Results: B4 (2026-10-16)
+
+Built on `mb-elastic-b`, on B3 (`1fecd68`), under its own switch `STRATA_METAL_CC_MMAP=1`, in these commits:
+- `e69c2a7` (core): the allocator, Metal only. `ConversationSegmentAlloc` maps a block of 1 MiB or more with
+  `mmap(MAP_ANON)` and gives it back with `munmap`. A smaller block, and every block without the switch, goes to
+  `operator new` and `delete`, as `std::allocator` does. The switch is read once, at the first allocation, so each
+  block is freed the way it was made. `ConversationBuffer`'s segments use it. So does a checkpoint's state
+  (`ConversationBytes`: `gdn`, `ple`, `tails`, `dead`, `block_pos`), which §11 had left on malloc (18.1). Also
+  `ConversationCache::pinned_bytes()`. `copy_beating` and the session file's `vec` take any allocator under Metal.
+- `033b5f6`: `ElasticGrow` (§5.4's rule, in `elastic_driver.h`), `STRATA_METAL_CC_GROW_S` and
+  `STRATA_METAL_CC_GROW_QUIET_S` (§2).
+- `5ed50dc` (driver):
+  - §6.2 step 2: once the gate holds, evict down to the floor, then read again, then retire if the gate still holds.
+    It runs at every site, (d) included, since an eviction touches no slot and no sequence (§6.1).
+  - At CRITICAL with no idle slot left, the floor goes too, down to the pinned bytes.
+  - §5.3: an add evicts first the parked bytes its room counted.
+  - §5.4: the growth.
+  - The reading carries `cc_mmap` and the pinned bytes. Each eviction logs the footprint and `available` before and
+    after it. `SLOTS` gains `evicted=` (conversations) and `grown=`.
+- `ddb2952`: `batch_e2e.py elastic4`.
+
+### 18.1 The probe, and why a checkpoint's state is mapped too
+
+`cc_mmap_probe` (CPU only, `metal/tests/host/`) parks conversations in a `ConversationCache`, lowers its budget so
+that it evicts them, and reads `phys_footprint` for 1 s:
+
+| what is evicted | malloc (switch unset) | mmap (`STRATA_METAL_CC_MMAP=1`) |
+|---|---|---|
+| 32 K/V segments of 16 MiB (512 MiB, the CC review's shape) | 0.0 MiB back (514.1 MiB stays) | 512.3 MiB back, 90% within 9 ms |
+| 16 of them (256 MiB) | 0.0 MiB back | 256.1 MiB back, within 2 ms |
+| 4 checkpoint states of 120 MiB (480 MiB) | 0.0 MiB back | 480.2 MiB back, within 3 ms |
+
+`malloc_zone_pressure_relief` gives back 0 bytes on malloc. So freed malloc blocks of either kind stay in the process.
+
+§11 put only the segments on `mmap`. But a parked conversation is mostly checkpoint state when it is short: B3's
+log shows 236.5 MB for one of 24 tokens and 259.8 MB for one of 1,549 tokens, while its K/V is 14,208 B a token.
+Segments alone would give back about a tenth of such a conversation. So the checkpoint's five byte arrays use the
+same allocator.
+
+The price: making a 120 MiB checkpoint state again after one was freed takes 5.5 ms on fresh mapped pages, against
+0.9 ms on the pages malloc reuses. That is 4.6 ms more for each checkpoint made, with the switch only.
+
+### 18.2 Unit
+
+- `conversation_cache_test`, Metal build: 4,261 checks with the switch unset and set, and under ASan/UBSan both ways.
+  There were 4,231 before. The 30 new ones:
+  - a lowered and a raised budget;
+  - segments mapped at a park and unmapped at each eviction;
+  - a copy maps its own;
+  - `pinned_bytes()`, and `set_budget(0)` keeping the pinned one mapped;
+  - a checkpoint's state mapped and unmapped with its conversation.
+
+  They failed first: the functions did not exist. Without Metal: 4,219, as before.
+- `conversation_file_test` (198), `session_save_reclaim` (119), `conversation_memory_test` (23) and
+  `conversation_split_failure_test` (16): Metal build, both ways, ASan/UBSan. All pass.
+- `arena_budget_test`: (l1) to (l7) for `ElasticGrow`. They failed first (no type). Now 135 ok, all passed.
+- `ctest` in `build-metal`: 7 of 7. The new ones are `conversation_cache_test_metal`, its `_mmap` run and
+  `cc_mmap_probe`.
+
+### 18.3 Real weights: `batch_e2e.py elastic4`
+
+One pause (`tests/engine-pause.sh --max-s 600`), 313 s, 19:54-19:59. **7 of 7 checks passed.** Logs are in
+`agent-sdk-mvp/logs/strata/rounds/elastic-b4-ddb2952/a/`, with the binary frozen beside them.
+
+Setup:
+- Two servers ran the same schedule: `elastic4-on` (`STRATA_METAL_CC_MMAP=1`) and `elastic4-off`, the control.
+- Both used `--batch 8` with the live config, plus the night candidate's cache (4096 MiB, 16) with its floor at
+  256 MiB (`STRATA_METAL_CC_FLOOR_MIB`).
+- Both also set `STRATA_METAL_CC_YIELD=1`, `STRATA_METAL_SLOTS_IDLE_S=3600`, `STRATA_METAL_SLOTS_ELASTIC=1`, the sim
+  file and `STRATA_PARALLEL_FIFO=1`.
+- Five first turns ran one at a time, 64 tokens each. That left 1,220 MiB parked: the warm-up of 24 tokens and four
+  conversations of 1,611-1,613 tokens, about 250 MB each.
+
+What happened:
+
+| | `STRATA_METAL_CC_MMAP=1` | the control |
+|---|---|---|
+| the keep raised to 420.6 GB, first tick (site b) | budget withdrawn 4096 → 1220 MiB, then **4 conversations evicted, oldest first, 972 MiB** (asked 964): held 1220 → 249 MiB, mapped 1234 → 337 MiB, **footprint 22.71 → 21.77 GB** | budget withdrawn 4096 → 1220 MiB; nothing evicted |
+| then | 8 slots retired, one a tick, each rank 1 (it held nothing); 0 present after 10.7 s | the same; 0 present after 10.5 s |
+| the keep lowered to 0 | **budget grown back 256 → 4096 MiB after 28.6 s** | still 1220 MiB after 50 s |
+| second turns of the newest parked and of the last live conversation | restored, 1,613 and 1,612 tokens, in 3.3 and 9.6 ms | 7.5 and 2.2 ms |
+| the oldest conversation's second turn | evicted: its prompt read again (cached 0) | evicted too, by the cache's own order under the withdrawn budget: cached 0 |
+
+The footprint fell 0.94 GB, which matches the 897 MiB unmapped. That is 92% of the 972 MiB evicted. The other 75 MiB
+were blocks under 1 MiB (among them a short conversation's per-layer K/V buffers), which stay on malloc (18.5).
+
+Answers:
+- All five first turns equal the control's.
+- The two restored second turns had the control's `cached_tokens` (1,613 and 1,612), and their answers equal the
+  control's.
+- The oldest conversation's second turn read its prompt again on both servers. It is recorded, not judged (E1), and
+  it was equal too.
+
+Timing and the rest:
+- The eviction came before the first retire, in the same tick: log line 217 against 219.
+- The 28.6 s growth is §5.4's quiet time, 30 s after the last cut, which was the last retire. The 10 s of room had
+  already passed.
+- Parks took 15-32 ms on both servers. The one park after every slot retired took 269 ms with the switch and 246 ms
+  without, so it is the same on both, not the mapping.
+- At the end, the switch's cache held 817 MiB under 4,096. The control held 1,220 MiB under a budget of 1,220 and had
+  evicted 3 by its own order.
+- `SLOTS` ended `evicted=4 grown=1`. No cache failure line on either server.
+- `available`, a system count read in the same tick, did not move (79.80 → 79.80 GB). The footprint is the process's
+  own count, so the B4 check uses it.
+
+### 18.4 The default and the other backends
+
+- `unifdef` diff against `67ce601`: 0 lines for each touched shared file:
+  - `generate.cpp`
+  - `conversation_buffer.hpp`, `conversation_cache.hpp` and `conversation_cache_test.cpp`
+  - `conversation_copy.hpp`, `conversation_file.cpp` and `conversation_file_test.cpp`
+
+  The rest are Metal-only: `elastic_driver.h`, `arena_budget_test.cpp`, `cc_mmap_probe.cpp`, `metal/CMakeLists.txt`
+  and `batch_e2e.py`. **CUDA and HIP are byte-identical.**
+- With the switch unset on Metal, the allocator makes the same `operator new` and `delete` calls as `std::allocator`.
+  No B4 path in the driver runs: each one checks `el_cc_mmap`, or the reading's `cc_mmap`, which comes from it. The
+  control above is that case: no eviction and no growth, as B2.
+- `SLOTS` gains `evicted=` and `grown=` with `STRATA_METAL_SLOTS_ELASTIC=1` only. `/health` keeps its keys, since
+  `server.py` is unchanged.
+
+### 18.5 What is left, and known limits
+
+- **Not run on the real weights:**
+  - §5.3's eviction at an add (the 8th slot of a full table under a tight keep);
+  - the CRITICAL floor eviction;
+  - an eviction at sites (c) and (d).
+
+  The unit tests and the code paths cover them, since they are the same `el_evict`.
+- **Blocks under 1 MiB stay on malloc:** 7.7% of what was evicted here. A lower threshold, such as 64 KiB, would give
+  those back too, at more mappings a conversation.
+- **Whole conversations.** The last one evicted may take the cache below the floor (249 against 256 MiB here).
+- **Fresh pages cost** 4.6 ms for each 120 MiB checkpoint made with the switch (18.1).
+- **B5** (macOS's pressure events) and **B6's touch** are not built.
+- Sites (c) and (d) still lose a conversation that only a slot held (17.5). B4 does not change that.
+- The VM's 17 GB is still the sim file's `keep_gb`. The keep the user's machine needs is not set yet.
+- The batch self-test (W1 + W2 + X) was not rerun for B4.
