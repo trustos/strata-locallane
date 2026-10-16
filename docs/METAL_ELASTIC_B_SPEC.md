@@ -36,8 +36,11 @@ The rules this design keeps:
 - **Opt-in.** `STRATA_METAL_SLOTS_ELASTIC=1`. With it unset the engine does exactly what `4059b91` does (§10).
 - **CUDA and HIP byte-identical.** Every change in a shared file sits inside `#if defined(STRATA_GPU_METAL)`, checked
   with `diff <(git show 67ce601:F | unifdef -USTRATA_GPU_METAL) <(unifdef -USTRATA_GPU_METAL F)` (§11).
-- **Identity.** A slot's answer equals the same conversation decoded alone. Adding a slot, retiring another one, or
-  moving a conversation between sequences never changes an answer.
+- **Identity.** A slot's answer equals the same conversation continued alone from the same point (the user's
+  wording, agreed 2026-10-16 22:20). Adding a slot, retiring another one, or moving a conversation between sequences
+  never changes an answer. A conversation continued from a batch slot reads its prompt from one token later than a
+  replay of it read from the start alone, so the two can part (char 741 in 17.3); that is true of the live engine
+  too and is not what the rule compares.
 - **No running conversation is ever cut.** Only an idle slot is retired. A request already decoding is never stopped
   for lack of room, and a solo request is not moved into a slot unless one can be had (§7.3).
 - **Changes happen between windows only.** No command buffer is in flight and no batch window is uncommitted (§9).
@@ -1683,6 +1686,14 @@ were busy ones (`busy=1`), and the gap is the hysteresis, not the reading.
 - **The 0.5 s busy window** holds because the release comes at least ~1.2 s after the last command buffer, and 6 s
   after a wave of agents. A Metal that released sooner would make a busy base too high, and the reading would err
   high until the next busy reading.
+- **The pack's own pages evicted while the engine idles** (a VM growing past free memory takes them) shrink the
+  file-backed count by the same amount, so the idle reading stays flat, too high by that part, until the next busy
+  reading (the next request's first window). An add after idle can then go through and be retired once windows run.
+- **Another process mapping a pack** (a second engine, or any program wiring or releasing a large mapped file) moves
+  the file-backed count, and that move is taken for this engine's own, up to the pack's size.
+- **The inactive term** takes the whole inactive + speculative rise, up to the pack. On a host with few inactive
+  pages at the base, other programs' pages going inactive while the engine idles would read as the engine's own
+  (up to ~20 GB here), so an idle retire could come for nothing. On this Mac the file-backed term binds instead.
 - **20.2 covers sites a and b only.** At sites (c) and (d), a conversation that only a slot held is still lost (17.5).
 - **Still open from 19.6:**
   - the sticky event level;
