@@ -22,6 +22,8 @@ struct ElasticSettings {
     int keep_present = 0;            // STRATA_METAL_SLOTS_KEEP_PRESENT: idleness alone never goes below this many
     double tick_ms = 1000;           // STRATA_METAL_SLOTS_TICK_MS: the least time between two ticks
     double cc_floor_mib = 2048;      // STRATA_METAL_CC_FLOOR_MIB: A2's floor
+    double cc_grow_s = 10;           // STRATA_METAL_CC_GROW_S: B4, the cache grows back after this long of room (5.4)
+    double cc_grow_quiet_s = 30;     // STRATA_METAL_CC_GROW_QUIET_S: ... and this long after a withdraw, eviction or retire
     static double num(const char* name, double dflt) {
         const char* e = std::getenv(name);
         return e && *e ? std::atof(e) : dflt;
@@ -34,7 +36,26 @@ struct ElasticSettings {
         s.keep_present = std::max(0, (int) num("STRATA_METAL_SLOTS_KEEP_PRESENT", s.keep_present));
         s.tick_ms = std::max(0.0, num("STRATA_METAL_SLOTS_TICK_MS", s.tick_ms));
         s.cc_floor_mib = std::max(0.0, num("STRATA_METAL_CC_FLOOR_MIB", s.cc_floor_mib));
+        s.cc_grow_s = std::max(0.0, num("STRATA_METAL_CC_GROW_S", s.cc_grow_s));
+        s.cc_grow_quiet_s = std::max(0.0, num("STRATA_METAL_CC_GROW_QUIET_S", s.cc_grow_quiet_s));
         return s;
+    }
+};
+
+/// B4 (5.4; STRATA_METAL_CC_MMAP=1): when the conversation cache's budget grows back.  The target T
+/// (ElasticPlan::grow_to) must stand at least `step` (256 MiB) above the budget on every reading for grow_s, with the
+/// level NORMAL (a reading that fails either starts the run again), and nothing withdrawn, evicted or retired, and no
+/// add's cut, for quiet_s.  feed: the budget to grow to now, or 0.
+struct ElasticGrow {
+    double since = -1;          // the first reading of the current run with room to grow (< 0: none)
+    double last_cut = -1e300;   // the last withdraw, eviction, retire or add's cut (s)
+    void cut(double t_s) { last_cut = t_s; since = -1; }
+    double feed(double t_s, double budget, double target, int level, double grow_s, double quiet_s, double step) {
+        if (level > 1 || target < budget + step) { since = -1; return 0; }
+        if (since < 0) since = t_s;
+        if (t_s - since < grow_s || t_s - last_cut < quiet_s) return 0;
+        since = -1;
+        return target;
     }
 };
 

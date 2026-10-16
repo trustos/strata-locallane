@@ -724,6 +724,36 @@ int main() {
         x.on = false; x.cache_parks = true;
         check(!elastic_seq0_may_take(x), "(k6) STRATA_METAL_SLOTS_MOVE0=0: never", 0);
     }
+    // (l) B4 (5.4): the cache's budget grows back to T only after grow_s of T >= B + 256 MiB on every reading, at NORMAL,
+    // and quiet_s after the last withdraw, eviction, retire or an add's cut
+    {
+        const double step = 256.0 * 1048576.0, B = 2.0 * kGB, T = 6.0 * kGB;
+        ElasticGrow g;
+        bool ok = g.feed(100, B, T, 1, 10, 30, step) == 0 && g.feed(105, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(110, B, T, 1, 10, 30, step) == T, "(l1) 10 s of room, nothing cut: grows to T", T);
+        ok = g.feed(111, B, B + step * 0.5, 1, 10, 30, step) == 0;
+        check(ok && g.feed(112, B, T, 1, 10, 30, step) == 0 && g.feed(121, B, T, 1, 10, 30, step) == 0 &&
+              g.feed(122, B, T, 1, 10, 30, step) == T, "(l2) a reading under B + 256 MiB starts the 10 s again", T);
+        g = ElasticGrow{};
+        g.feed(0, B, T, 1, 10, 30, step);
+        ok = g.feed(5, B, T, 2, 10, 30, step) == 0 && g.feed(14, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(24, B, T, 1, 10, 30, step) == T, "(l3) WARN starts it again too", T);
+        g = ElasticGrow{};
+        g.cut(100);
+        ok = g.feed(101, B, T, 1, 10, 30, step) == 0 && g.feed(111, B, T, 1, 10, 30, step) == 0 &&
+             g.feed(129, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(130, B, T, 1, 10, 30, step) == T, "(l4) a cut: 30 s quiet first (10 s of room inside them)", T);
+        g = ElasticGrow{};
+        g.feed(0, B, T, 1, 10, 30, step);
+        g.cut(8);
+        check(g.feed(12, B, T, 1, 10, 30, step) == 0 && g.feed(38, B, T, 1, 10, 30, step) == T,
+              "(l5) a cut resets the run of readings", T);
+        g = ElasticGrow{};
+        check(g.feed(0, T, T, 1, 0, 0, step) == 0 && g.feed(1, B, T, 1, 0, 0, step) == T,
+              "(l6) at T already: nothing; grow_s 0 and quiet_s 0: at once", T);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.cc_grow_s == 10 && st.cc_grow_quiet_s == 30, "(l7) the defaults: STRATA_METAL_CC_GROW_S 10, quiet 30 s", 0);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
