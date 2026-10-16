@@ -54,7 +54,7 @@ Stages:
               8 requests; the keep raised until the room is 17 GB less what 4 slots and the 1 GB hysteresis need (other
               programs), then by 17 GB (the VM) while 3 long answers run: idle slots retire one a tick (purged, the
               footprint falls), the running ones go on, 4 more requests wait in arrival order; the keep lowered: slots
-              are added back at admission; then the same two steps during a 2048-token solo decode: idle slots retire
+              are added back at admission; then the same two steps during a 4096-token solo decode: idle slots retire
               before its DONE, at the solo round's tick.  Every answer equals the same
               schedule on a --batch 8 server without the switch; /health's slots and room checked at each step.
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
@@ -1776,9 +1776,23 @@ def stage_convcache(run: Run) -> None:
 
 EL_VM_GB = 17.0          # the UTM VM: the simulated keep is raised by this much when it "starts"
 EL_RETIRE = 4            # the idle slots the VM's arrival is to retire (the room before it is set for that)
-EL_LONG_ASK = ("\n\nNow leave the text above aside and count from 1 to 900, one number per line, each number followed by "
+EL_LONG_ASK = ("\n\nNow leave the text above aside and count from 1 to 1500, one number per line, each number followed by "
                "one word that rhymes with it.")
 D1_KEYS = ("max", "present", "busy", "free", "waiting", "admitting")
+EL_CACHE = ["--conversation-cache-mib", "4096", "--conversation-cache-slots", "16"]   # the night candidate's cache
+RX_SLOTS = re.compile(r"\[batch-trace\] \d+ ([0-9.]+) SLOTS (.*)")
+
+
+def slots_trace(lines: list[str], t0: float) -> list[dict]:
+    """The server's trace of the engine's SLOTS lines (STRATA_BATCH_TRACE=1): t (s after t0) and the numbers."""
+    out = []
+    for x in lines:
+        m = RX_SLOTS.search(x)
+        if m:
+            d = {k: int(v) for k, v in (kv.split("=", 1) for kv in m.group(2).split()) if v.lstrip("-").isdigit()}
+            d["t"] = round(float(m.group(1)) - t0, 2)
+            out.append(d)
+    return out
 
 
 def get_json(url: str, path: str, timeout: float = 3.0) -> dict:
@@ -1906,7 +1920,7 @@ def stage_elastic(run: Run) -> None:
     L = [(f"l{i}", p.user(600, 720 + i, OPENERS[8 + i], EL_LONG_ASK), 2048) for i in range(3)]
     Q = [(f"q{i}", p.user(400, 730 + i, OPENERS[11 + i]), 256) for i in range(4)]
     B = [(f"b{i}", p.user(300 + 120 * i, 740 + i, OPENERS[15 + i]), 256) for i in range(8)]
-    S = ("s0", p.user(900, 760, OPENERS[24], EL_LONG_ASK), 2048)
+    S = ("s0", p.user(900, 760, OPENERS[24], EL_LONG_ASK), 4096)   # about 40 s alone (MTP)
     common = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600"}   # pressure retires only
     senv = {"STRATA_PARALLEL_FIFO": "1"}
     data: dict = {"per_slot_gb": round(per, 3), "keep_default_gb": round(k0, 2), "room_target_gb": round(target, 2)}
@@ -1941,7 +1955,7 @@ def stage_elastic(run: Run) -> None:
         return out
 
     # the references: the same schedule, the switch off, the same slot count
-    with Server(run, "elastic-ref", 8, engine_env=common, server_env=senv) as srv:
+    with Server(run, "elastic-ref", 8, engine_env=common, server_env=senv, extra_args=EL_CACHE) as srv:
         srv.throwaway()
         t0 = now()
         refs = schedule(srv)
@@ -1953,7 +1967,7 @@ def stage_elastic(run: Run) -> None:
     sim = SimFile(run.out / "elastic-sim.txt")
     env = {**common, "STRATA_METAL_SLOTS_ELASTIC": "1", "STRATA_METAL_SLOTS_SIM": str(sim.path)}
     marks: dict = {}
-    with Server(run, "elastic-on", 8, engine_env=env, server_env=senv) as srv:
+    with Server(run, "elastic-on", 8, engine_env=env, server_env=senv, extra_args=EL_CACHE) as srv:
         hl = HealthLog(srv)
         try:
             srv.throwaway()
@@ -1965,35 +1979,34 @@ def stage_elastic(run: Run) -> None:
 
             def hook(name: str, reqs: list) -> None:
                 t = now()
-                if name == "after-A":
-                    r0 = hl.last().get("retired", 0)
-                    room = el_converge(srv, sim, target, k0)
-                    time.sleep(1.5)
-                    sl = hl.last()
-                    marks["others"] = {"keep_gb": round(sim.keep or k0, 2), "room_gb": room, "health": sl}
-                    run.check(st, f"memory taken (keep {sim.keep or k0:.1f} GB): room {room} GB, still positive - nothing "
-                              "retired, 8 present", room is not None and room > 0 and sl.get("retired", 0) == r0 and
-                              sl.get("present") == 8, {"room_gb": room, "target_gb": round(target, 2), "slots": sl})
-                    marks["a_end"] = t
+                if name == "after-A":   # the keep is set once the long answers run: the RAM term moves by tens of
+                    marks["a_end"] = t  # GB between an idle engine and a busy one (its mapped experts' pages)
                 elif name == "L-running":
                     while now() - marks["a_end"] < 6.5:   # the idle slots past RETIRE_MIN_IDLE_S (5 s)
                         time.sleep(0.1)
-                    room = el_converge(srv, sim, target, k0, tries=3)
+                    r00 = hl.last().get("retired", 0)
+                    room = el_converge(srv, sim, target, k0)
+                    time.sleep(1.2)
                     sl = hl.last()
+                    marks["others"] = {"keep_gb": round(sim.keep or k0, 2), "room_gb": room, "health": sl}
+                    run.check(st, f"memory taken with 3 answers running (keep {sim.keep or k0:.1f} GB): room {room} GB, "
+                              "still positive - nothing retired, 8 present", room is not None and room > 0 and
+                              sl.get("retired", 0) == r00 and sl.get("present") == 8,
+                              {"room_gb": room, "target_gb": round(target, 2), "slots": sl})
                     r0, a0 = sl.get("retired", 0), sl.get("added", 0)
                     f0, em = srv.footprint(), srv.elog.mark()
                     t_vm = now()
                     sim.set_keep((sim.keep or k0) + EL_VM_GB)
-                    r1 = hl.settle("retired", r0, 4.0, 30)
+                    hl.settle("retired", r0, 6.0, 35)
+                    h = get_json(srv.url, "/health")
                     f1 = srv.footprint()
-                    k = r1 - r0
+                    k = h["slots"].get("retired", r0) - r0
                     lines = srv.elog.since(em)
                     ret = [x for x in lines if re.search(r"strata batch: slot \d+ retired \(pressure", x)]
                     purged = [x for x in lines if "retired (" in x and "pages purged first" in x]
                     wd = next((i for i, x in enumerate(lines) if "budget withdrawn" in x), None)
                     r_first = next((i for i, x in enumerate(lines) if re.search(r"strata batch: slot \d+ retired", x)), None)
                     times = hl.rises("retired", t_vm)
-                    h = get_json(srv.url, "/health")
                     sl = h["slots"]
                     running = [r.label for r in reqs if not r.done.is_set()]
                     marks["vm"] = {"room_before_gb": room, "keep_gb": round(sim.keep, 2), "retired": k,
@@ -2004,7 +2017,7 @@ def stage_elastic(run: Run) -> None:
                     marks["t_vm"], marks["a0"], marks["k"] = t_vm, a0, k
                     run.check(st, f"the VM ({EL_VM_GB:.0f} GB more keep) with 3 conversations running: idle slots retire "
                               "one a tick, purged, their memory returned; the running ones keep running",
-                              k >= 1 and len(ret) == k and len(purged) == k and running == [r.label for r in reqs] and
+                              1 <= k <= 5 and len(ret) == k and len(purged) == k and running == [r.label for r in reqs] and
                               (f0 or 0) - (f1 or 0) >= 0.8 * k * per,
                               {"retired": k, "expected": EL_RETIRE, "retire_after_s": marks["vm"]["retire_after_s"],
                                "returned_gb": marks["vm"]["returned_gb"], "per_slot_gb": round(per, 3),
@@ -2032,8 +2045,9 @@ def stage_elastic(run: Run) -> None:
                               "no slot added", order == [r.label for r in q] and waited >= 2 and
                               all(r.r.get("status") == 200 for r in q) and sl.get("added") == marks["a0"],
                               marks["queue"])
+                    marks["k_total"] = sl.get("retired", 0) - sl.get("added", 0)   # absent now
                     sim.set_keep(None)
-                    ok = hl.wait(lambda s: (s.get("addable") or 0) >= min(marks["k"], 8 - (s.get("present") or 0)) > 0, 10)
+                    ok = hl.wait(lambda s: (s.get("addable") or 0) >= 8 - (s.get("present") or 0) > 0, 10)
                     marks["lowered"] = {"health": hl.last(), "addable_back": ok}
                     marks["b_t0"] = now()
                 elif name == "after-B":
@@ -2041,26 +2055,28 @@ def stage_elastic(run: Run) -> None:
                     adds = [x for x in srv.elog.since(0) if re.search(r"strata batch: slot \d+ added at its", x)]
                     marks["back"] = {"health": sl, "add_lines": adds}
                     marks["b_end"] = now()
-                    marks["solo_room"] = el_converge(srv, sim, target, k0)   # other programs again, before S starts
                     run.check(st, "the keep lowered: slots come back as requests are admitted (8 present again)",
                               marks["lowered"]["addable_back"] and sl.get("present") == 8 and
-                              sl.get("added", 0) - marks["a0"] == marks["k"] and len(adds) == marks["k"] and
+                              sl.get("added", 0) - marks["a0"] == marks["k_total"] and len(adds) == marks["k_total"] and
                               room_gb(sl) is not None and room_gb(sl) > 0,
-                              {"added": sl.get("added", 0) - marks["a0"], "retired_before": marks["k"],
+                              {"added": sl.get("added", 0) - marks["a0"], "absent_before": marks["k_total"],
                                "add_lines": adds, "slots": sl})
                 elif name == "S-running":
+                    r00 = hl.last().get("retired", 0)
+                    room = el_converge(srv, sim, target, k0, tries=4)
                     while now() - marks["b_end"] < 6.5:   # past RETIRE_MIN_IDLE_S
                         time.sleep(0.1)
-                    room = el_converge(srv, sim, target, k0, tries=2)
                     sl = hl.last()
                     r0 = sl.get("retired", 0)
                     f0, em = srv.footprint(), srv.elog.mark()
                     t_vm = now()
                     sim.set_keep((sim.keep or k0) + EL_VM_GB)
-                    r1 = hl.settle("retired", r0, 4.0, 25)
+                    hl.settle("retired", r0, 4.0, 25)
+                    r1 = get_json(srv.url, "/health")["slots"].get("retired", r0)
                     f1 = srv.footprint()
                     lines = srv.elog.since(em)
                     marks["solo"] = {"room_before_gb": room, "keep_gb": round(sim.keep, 2), "retired": r1 - r0,
+                                     "retired_while_set": r0 - r00,
                                      "t_vm": t_vm, "retire_at": hl.rises("retired", t_vm),
                                      "returned_gb": round((f0 or 0) - (f1 or 0), 2),
                                      "retire_lines": [x for x in lines if re.search(r"strata batch: slot \d+ retired", x)],
@@ -2076,7 +2092,8 @@ def stage_elastic(run: Run) -> None:
                                "site_d_lines": len(site_d)})
                     run.check(st, "a long solo decode: the raised keep retires idle slots before its DONE (at the solo "
                               "round's tick), memory returned, no gap over 2 s in its tokens",
-                              k2 >= 1 and ms["s_running_after"] and all(x < end for x in ms["retire_at"]) and
+                              k2 >= 1 and ms["retired_while_set"] == 0 and ms["s_running_after"] and
+                              all(x < end for x in ms["retire_at"]) and
                               len(site_d) == k2 and max_gap(r) < 2.0 and ms["returned_gb"] >= 0.8 * k2 * per,
                               {k: v for k, v in ms.items() if k != "retire_lines"})
                     sim.set_keep(None)
@@ -2086,6 +2103,9 @@ def stage_elastic(run: Run) -> None:
             data["on_wall_s"] = round(now() - t0, 1)
             gaps = {lab: max_gap(got[lab]) for lab in ("l0", "l1", "l2")}
             data["long_max_gap_s"] = gaps
+            data["slots_trace"] = slots_trace(srv.slog.since(0), t0)
+            data["health_rows"] = [[round(t - t0, 2), sl.get("present"), sl.get("retired"), sl.get("added"),
+                                    sl.get("room_mib"), sl.get("admitting")] for t, sl, _ in hl.rows]
         finally:
             hl.stop()
     eq = {k: run.same(refs[k], v) for k, v in got.items()}
