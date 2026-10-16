@@ -10026,6 +10026,12 @@ int main(int argc, char** argv) {
         const me::ElasticSettings el_set = me::ElasticSettings::from_env();
         auto el_now = [] { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); };
         std::vector<double> el_idle_since(bs.size(), el_now());   // stamped at an add, every BDONE and every BADM (4.2)
+        // B3 (4.4): when sequence 0's live conversation was last set - every request's DONE, and a move into sequence 0
+        // (the moved conversation's own idle_since) - and the move itself (assigned below, once copy_from_slot exists).
+        // STRATA_METAL_SLOTS_MOVE0=0: no move (rank 3 is then rank 4, as in B2)
+        double el_live_used = -1e300;
+        const bool el_move0_on = [] { const char* v = std::getenv("STRATA_METAL_SLOTS_MOVE0"); return !(v && v[0] == '0'); }();
+        std::function<bool(int)> el_move0;
         me::ElasticGate el_gate;
         double el_last_tick = -1e300;
         long long el_added = 0, el_retired = 0;
@@ -10046,8 +10052,26 @@ int main(int argc, char** argv) {
             in_lines.erase(std::remove(in_lines.begin(), in_lines.end(), std::string("BROOM")), in_lines.end());
             return in_lines.size() != n0;
         };
+        // B3 (4.4): sequence 0 may take slot b's conversation (sites a and b only) when that loses no newer one: nothing
+        // is live, the live conversation is older than the slot's, the conversation cache parks it (the normal park, which
+        // the move does first), or another present slot holds it (running or idle: its ids start with it)
+        auto el_may_take0 = [&](size_t b) -> bool {
+            me::ElasticSeq0 x;
+            x.on = el_move0_on && el_move0;
+            x.live = live_ok && !live.empty();
+            x.live_used = el_live_used;
+            x.slot_idle_since = el_idle_since[b];
+            x.cache_parks = x.live && conversations.enabled() && conversations.wants((int64_t) live.size());
+            if (me::elastic_seq0_may_take(x)) return true;
+            for (size_t c = 0; c < bs.size() && x.on && x.live && live_imgs.empty() && !x.held_by_slot; ++c)
+                x.held_by_slot = c != b && me::window_slot_present((int) c + 1) && (bs[c].active || bs[c].cached) &&
+                                 bs[c].cvec == cvec_cached && bs[c].ids.size() >= live.size() &&
+                                 std::equal(live.begin(), live.end(), bs[c].ids.begin());
+            return me::elastic_seq0_may_take(x);
+        };
         // the slots as the retire choice sees them (4.1, 4.2).  live_rank: sequence 0's live conversation counts as
-        // holding a slot's (sites a and b only); protect: a slot a read is about to take (site c: the BYIELD's)
+        // holding a slot's, and sequence 0 may take one (rank 3; sites a and b only); protect: a slot a read is about to
+        // take (site c: the BYIELD's)
         auto el_views = [&](bool live_rank, int protect) {
             std::vector<bool> named(bs.size(), false);
             {   // a BGEN or BYIELD still waiting names its slot
@@ -10078,7 +10102,7 @@ int main(int argc, char** argv) {
                     held = conversations.best(sl.ids, std::vector<ImgKey>{}, sl.cvec).tokens >= (int64_t) sl.ids.size() - 1;
                 for (size_t c = 0; c < bs.size() && !held; ++c)
                     held = c != b && bs[c].cached && !bs[c].active && !bs[c].partial && bs[c].cvec == sl.cvec && starts(bs[c].ids);
-                x.rank = held ? 2 : 4;   // rank 3 (the move into sequence 0) is B3's
+                x.rank = held ? 2 : live_rank && el_may_take0(b) ? 3 : 4;   // 3: moved into sequence 0 first (B3)
             }
             return v;
         };
@@ -10113,6 +10137,9 @@ int main(int argc, char** argv) {
         };
         auto el_retire = [&](int b, const char* why, char site, const me::ElasticSlotView& x) -> bool {
             std::string e;
+            // B3 (4.4): rank 3 (sites a and b only) - the conversation into sequence 0 first; a failed move retires it as
+            // rank 4 (the conversation is lost: the next turn reads its prompt again)
+            const bool moved = x.rank == 3 && (site == 'a' || site == 'b') && el_move0 && el_move0(b);
             if (me::window_slot_retire(b + 1, e) != 1) {   // purged first (window_slot_retire)
                 std::fprintf(stderr, "strata batch: elastic: slot %d not retired: %s\n", b, e.c_str());
                 return false;
@@ -10122,10 +10149,12 @@ int main(int argc, char** argv) {
             sl.ids.clear();
             sl.checks.clear();
             ++el_retired;
-            static const char* const rank_txt[5] = {"", "it held nothing", "its conversation is held elsewhere", "",
-                                                    "its conversation was held only there"};
-            std::fprintf(stderr, "strata batch: slot %d retired (%s, site %c; idle %.1f s, rank %d: %s); %d present\n", b, why, site, x.idle_s,
-                         x.rank, rank_txt[std::clamp(x.rank, 1, 4)], me::window_slots_present());
+            static const char* const rank_txt[5] = {"", "it held nothing", "its conversation is held elsewhere",
+                                                    "its conversation moved into sequence 0", "its conversation was held only there"};
+            const int rk = x.rank == 3 && !moved ? 4 : x.rank;
+            std::fprintf(stderr, "strata batch: slot %d retired (%s, site %c; idle %.1f s, rank %d: %s%s); %d present\n", b, why, site, x.idle_s,
+                         x.rank, rank_txt[std::clamp(rk, 1, 4)], x.rank == 3 && !moved ? " - the move failed" : "",
+                         me::window_slots_present());
             return true;
         };
         // the tick (6.1, 6.2).  now: BROOM (outside the rate limit, a SLOTS line always); protect: site c's BYIELD slot
@@ -10323,6 +10352,53 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+#if defined(STRATA_GPU_METAL)
+        // B3 (docs/METAL_ELASTIC_B_SPEC.md 4.4): slot b's conversation moved into sequence 0 as the live one, before slot
+        // b is retired (rank 3), with the steps a request takes when it continues from an idle slot (slot_source): the
+        // live conversation parked first (the normal switch-time park, with its rules), then the slot's sequence copied
+        // into sequence 0.  Only at a tick of sites a and b (no prompt read and no solo decode holds sequence 0).  False:
+        // nothing moved - the park failed (the live conversation as it was), or the copy failed (sequence 0 then holds
+        // nothing: the next request reads its prompt)
+        if (el_on)
+            el_move0 = [&](int b) -> bool {
+                BSlot& sl = bs[(size_t) b];
+                if (!sl.cached || sl.ids.empty() || sl.active || sl.partial || sl.img) return false;
+                const auto t0 = Clock::now();
+                const size_t n_live = live_ok ? live.size() : 0;
+                const size_t cc0 = conversations.size();
+                if (!park_current(0)) {
+                    std::fprintf(stderr, "strata batch: elastic: slot %d's conversation not moved into sequence 0: parking the live "
+                                         "one failed (%s)\n", b, err.c_str());
+                    err.clear();
+                    return false;
+                }
+                const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::string e;
+                if (!copy_from_slot(b, nullptr, e)) {
+                    std::fprintf(stderr, "strata batch: elastic: slot %d's conversation not moved into sequence 0: the copy failed "
+                                         "(%s); sequence 0 holds nothing now\n", b, e.c_str());
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    live_ok = false;
+                    tail_ckpt_len = -1;
+                    return false;
+                }
+                live = sl.ids;
+                live_imgs.clear();
+                checks = std::move(sl.checks);   // prefixes of its ids (its turn's checkpoint): sequence 0's chain now
+                for (ConvCheckpoint& c : checks) c.used = ++check_clock;
+                cvec_cached = sl.cvec;
+                live_ok = true;
+                tail_ckpt_len = -1;
+                el_live_used = el_idle_since[(size_t) b];   // the conversation's own age, not the move's
+                std::fprintf(stderr, "strata batch: slot %d's conversation (%zu tokens) moved into sequence 0 in %.1f ms (the live one "
+                                     "before it: %zu tokens, its park %.1f ms; parked conversations %zu -> %zu)\n", b, live.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), n_live, park_ms, cc0,
+                             conversations.size());
+                return true;
+            };
+#endif
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
@@ -13388,6 +13464,9 @@ int main(int argc, char** argv) {
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt);
             std::fflush(stdout);
+#if defined(STRATA_GPU_METAL)
+            el_live_used = el_now();   // B3 (4.4): sequence 0's live conversation is this request's now
+#endif
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

@@ -40,7 +40,7 @@ struct ElasticSettings {
 
 /// One slot as the retire choice sees it.  busy: active, partial (a read that gave way) or the slot being read into
 /// (admit_slot, a BYIELD's slot); named: a BGEN or BYIELD for it still waits in the input (4.1).  rank (4.2): 1 holds
-/// nothing, 2 its conversation is held elsewhere, 3 sequence 0 may take it (B3), 4 held only here.
+/// nothing, 2 its conversation is held elsewhere, 3 sequence 0 may take it (B3: elastic_seq0_may_take), 4 held only here.
 struct ElasticSlotView {
     bool present = false, busy = false, named = false;
     int rank = 4;
@@ -79,6 +79,23 @@ inline int elastic_pick_idle(const std::vector<ElasticSlotView>& v, const Elasti
     int b = elastic_pick(v, std::max(s.retire_min_idle_s, s.idle_s), 2);
     if (b < 0 && s.idle_cached_s > 0) b = elastic_pick(v, std::max(s.retire_min_idle_s, s.idle_cached_s), 4);
     return b;
+}
+
+/// B3 (4.4): sequence 0 and an idle slot whose conversation is held nowhere else, as the move into sequence 0 sees them
+/// (sites a and b only: the caller).
+struct ElasticSeq0 {
+    bool on = true;               // STRATA_METAL_SLOTS_MOVE0 (0: never - rank 3 is then rank 4, as in B2)
+    bool live = false;            // sequence 0 holds a live conversation (live_ok, not empty)
+    double live_used = 0;         // when it was last set: a request's DONE, or a move (the moved conversation's idle_since)
+    double slot_idle_since = 0;   // the slot's idle_since stamp
+    bool cache_parks = false;     // the conversation cache will park the live one (enabled, and it wants its length)
+    bool held_by_slot = false;    // another present slot, running or idle, holds it (its ids start with it)
+};
+
+/// Rank 3: sequence 0 may take the slot's conversation when that loses no newer one - nothing is live, the live
+/// conversation is older than the slot's, the move's own park (the normal one) keeps it, or another slot holds it.
+inline bool elastic_seq0_may_take(const ElasticSeq0& x) {
+    return x.on && (!x.live || x.live_used < x.slot_idle_since || x.cache_parks || x.held_by_slot);
 }
 
 /// macOS's cumulative swap-outs (host_statistics64), logged in SLOTS lines, not counted as pressure (6.2 step 0).

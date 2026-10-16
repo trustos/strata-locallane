@@ -702,6 +702,27 @@ int main() {
         check(elastic_pick_idle(v, st) == -1, "(j7) KEEP_PRESENT: idleness never goes below it (7 present)", elastic_pick_idle(v, st));
         std::vector<ElasticSlotView> none = {V(true, true, false, 1, 99), V(false, false, false, 1, 99)};
         check(elastic_pick(none, 0, 4) == -1 && elastic_retirable(none, 0) == 0, "(j8) every present slot busy: none", 0);
+        // B3 (4.4): rank 3 (moved into sequence 0 first) after ranks 1-2, before 4 even when 4 is idle longer
+        std::vector<ElasticSlotView> r3 = {V(true, false, false, 4, 90), V(true, false, false, 3, 10), V(true, false, false, 2, 6)};
+        check(elastic_pick(r3, 5, 4) == 2, "(j9) rank 2 before 3", elastic_pick(r3, 5, 4));
+        r3[2].present = false;
+        check(elastic_pick(r3, 5, 4) == 1, "(j10) rank 3 before 4 (idle longer)", elastic_pick(r3, 5, 4));
+    }
+    // (k) B3: sequence 0 may take an idle slot's conversation (rank 3) when that loses no newer one (4.4)
+    {
+        ElasticSeq0 x;
+        x.live = true; x.live_used = 200; x.slot_idle_since = 100;   // the live conversation is newer than the slot's
+        check(!elastic_seq0_may_take(x), "(k1) a newer live conversation, held nowhere else, no cache to park it: no", 0);
+        x.cache_parks = true;
+        check(elastic_seq0_may_take(x), "(k2) ... the cache parks it (the move's park): yes", 0);
+        x.cache_parks = false; x.held_by_slot = true;
+        check(elastic_seq0_may_take(x), "(k3) ... another slot holds it: yes", 0);
+        x.held_by_slot = false; x.live_used = 50;
+        check(elastic_seq0_may_take(x), "(k4) the live conversation older than the slot's: yes", 0);
+        x.live_used = 200; x.live = false;
+        check(elastic_seq0_may_take(x), "(k5) nothing live: yes", 0);
+        x.on = false; x.cache_parks = true;
+        check(!elastic_seq0_may_take(x), "(k6) STRATA_METAL_SLOTS_MOVE0=0: never", 0);
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
