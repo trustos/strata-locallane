@@ -3425,6 +3425,11 @@ int main(int argc, char** argv) {
         ss.ple.consts = strata::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
+#if defined(STRATA_GPU_METAL)
+        // R1b (docs/METAL_READ2_SPEC.md; used only with STRATA_METAL_PLE_FIRST=1 and Direct I/O): the table's file, for
+        // the window's helper readers
+        strata::metal_engine::window_ple_path(o.ple_gguf);
+#endif
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
@@ -11757,6 +11762,26 @@ int main(int argc, char** argv) {
                         if (r2 < b0 && b0 - r2 < strata::metal_engine::window_prompt_min_rows()) r2 = b0;
                         strata::metal_engine::window_prompt_ahead(ids.data() + r, r2 - r, r);
                     }
+                    // R1b (STRATA_METAL_PLE_FIRST=1; else window_prompt_first is false and nothing changes): no piece
+                    // before the first hides its PLE rows, so while slots decode a helper reads them now and the slots'
+                    // windows run meanwhile (until the rows are in, at most 400 ms), taken from the windows after it
+                    double first_ms = 0;
+                    if (q == a0 && decode_share > 0.0 && batch_on() &&
+                        strata::metal_engine::window_prompt_first(ids.data() + q, r - q, q)) {
+                        const auto tf = Clock::now();
+                        in_prompt_read = true;
+                        while (batch_on() && !strata::metal_engine::window_prompt_first_ready() &&
+                               std::chrono::duration<double, std::milli>(Clock::now() - tf).count() < 400.0)
+                            if (!batch_step()) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
+                        in_prompt_read = false;
+                        first_ms = std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
+                        il_ms += first_ms;
+                        if (trace) {
+                            std::fprintf(stderr, "strata trace: the first piece's PLE rows read while the slots decoded %.0f ms\n",
+                                         first_ms);
+                            std::fflush(stderr);
+                        }
+                    }
 #else
                     const int64_t r = std::min(b0, q + piece);
 #endif
@@ -11814,7 +11839,13 @@ int main(int argc, char** argv) {
                                      (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
+#if defined(STRATA_GPU_METAL)
+                    // (R1b: less the windows that ran before the first piece, so the slots' share stays the same)
+                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count() -
+                                          first_ms;
+#else
                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+#endif
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {

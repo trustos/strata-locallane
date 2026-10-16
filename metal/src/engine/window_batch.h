@@ -216,6 +216,20 @@ int64_t window_prompt_min_rows();
 /// else between the pieces (a BYIELD, a cancel, another read) just leaves them unused.  The tokens are copied.
 void window_prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
 
+/// R1b (docs/METAL_READ2_SPEC.md; STRATA_METAL_PLE_FIRST=1, else only stored): the PLE table's file, told when the
+/// table opens in Direct mode, so the window can open a helper reader on it for a read's first piece (whose rows no
+/// piece before it hides, R1).  Call before the window is up.
+void window_ple_path(const std::string& path);
+
+/// R1b (STRATA_METAL_PLE_FIRST=1, else false and nothing happens): a read's first piece, tokens[0, n) from cell pos0,
+/// told by the driver just before it would run, while slots are decoding: its first chunk's PLE rows are started on
+/// the helper's own reader, from the window's state now, and true is returned; the driver then runs the slots'
+/// windows until window_prompt_first_ready() (the windows keep the window's own table) and runs the piece.  A hint
+/// only, like window_prompt_ahead: the chunk at pos0 takes the rows only for exactly its own row ids.
+bool window_prompt_first(const int64_t* tokens, int64_t n, int64_t pos0);
+/// The rows window_prompt_first started are read (or none were started): the first piece will not wait for them.
+bool window_prompt_first_ready();
+
 /// R2a (docs/METAL_READ_SPEC.md; STRATA_METAL_MTP_PREFILL_WINDOW=1, else only stored): the checkpoints a read of a
 /// prompt of prompt_len tokens saves at its cuts (the root, message, turn and pin cells; <= 0 for none, up to 4), told
 /// before it reads.  The draft layer then keeps the 2,114 rows before each, besides the prompt's last 2,114, so a

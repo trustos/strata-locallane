@@ -223,6 +223,57 @@ void refusals(k::PleTable& t, const k::PleConsts& c) {
     CHECK(true, "the destructor joined the helper");
 }
 
+// R1b (docs/METAL_READ2_SPEC.md, PleFirst, the hint form): a first piece's rows read on the helper's OWN reader of the
+// same file are byte for byte the window's own gather_batch, for pieces of 1..2,048 tokens, while the window's table
+// serves a decode window's rows on this thread (no table has two callers); other row ids (another prev, another token,
+// another length) do not match; a missing file leaves it off (start does nothing, finished() at once)
+void first_piece(k::PleTable& t, const k::PleConsts& c, const std::string& path, const char* what) {
+    std::mt19937 rng(29);
+    me::PleFirst pf;
+    std::string err;
+    CHECK(pf.open(path, err) && pf.on(), "%s: the helper's reader opens: %s", what, err.c_str());
+    CHECK(pf.pos() < 0 && pf.finished(), "%s: nothing started: finished, no cell", what);
+    const int C = 2048;
+    std::vector<float> got((size_t) C * 2560), want((size_t) C * 2560), dec((size_t) 8 * 2560);
+    for (int n : {1, 63, 64, 500, 2047, 2048}) {
+        const std::vector<int64_t> tok = tokens_of(rng, n);
+        int32_t p[2] = {(int32_t) (rng() % 248000), -1};
+        const int32_t p0[2] = {p[0], p[1]};
+        std::fill(got.begin(), got.end(), -1.0f);
+        pf.start(c, tok.data(), n, p0, 4096 + n, got.data());
+        CHECK(pf.pos() == 4096 + n, "%s: %d tokens: started for its cell", what, n);
+        {   // a decode window's rows on the window's table meanwhile
+            const std::vector<int64_t> dt = tokens_of(rng, 8);
+            int32_t dp[2] = {-1, -1};
+            std::vector<uint32_t> drows((size_t) 8 * k::PLE_N_HEADS);
+            me::ple_rows_of(dt.data(), 8, dp, c, drows.data());
+            CHECK(t.gather_batch(drows.data(), 8, dec.data(), err), "%s: the decode window's gather: %s", what, err.c_str());
+        }
+        std::vector<uint32_t> rows((size_t) n * k::PLE_N_HEADS);
+        me::ple_rows_of(tok.data(), n, p, c, rows.data());
+        CHECK(t.gather_batch(rows.data(), (size_t) n, want.data(), err), "%s: gather_batch: %s", what, err.c_str());
+        pf.join();
+        CHECK(pf.finished(), "%s: %d tokens: finished after join", what, n);
+        CHECK(pf.ahead().matches(rows.data(), n), "%s: %d tokens: the piece's own row ids match", what, n);
+        CHECK(std::memcmp(got.data(), want.data(), (size_t) n * 2560 * 4) == 0, "%s: %d tokens on the helper differ", what, n);
+        if (n > 1) {
+            std::vector<uint32_t> r2((size_t) n * k::PLE_N_HEADS);
+            int32_t q[2] = {(int32_t) ((p0[0] + 1) % 248000), 7};
+            me::ple_rows_of(tok.data(), n, q, c, r2.data());
+            CHECK(!pf.ahead().matches(r2.data(), n), "%s: %d tokens: another prev does not match", what, n);
+            CHECK(!pf.ahead().matches(rows.data(), n - 1), "%s: %d tokens: a shorter piece does not match", what, n);
+        }
+        pf.drop();
+        CHECK(pf.pos() < 0 && pf.finished() && !pf.ahead().ready(), "%s: dropped", what);
+    }
+    me::PleFirst none;
+    CHECK(!none.open(path + ".missing", err) && !none.on(), "%s: a missing file leaves it off", what);
+    const std::vector<int64_t> tok = tokens_of(rng, 70);
+    const int32_t p[2] = {-1, -1};
+    none.start(c, tok.data(), 70, p, 0, got.data());
+    CHECK(none.pos() < 0 && none.finished(), "%s: off: start does nothing", what);
+}
+
 int run(const std::string& dir) {
     const std::string path = write_table(dir);
     if (path.empty()) { std::fprintf(stderr, "cannot write the table in %s\n", dir.c_str()); return 2; }
@@ -242,6 +293,7 @@ int run(const std::string& dir) {
         if (g_fail) break;
         pieces(t, c, m.name);
         refusals(t, c);
+        first_piece(t, c, path, m.name);
     }
     std::filesystem::remove(path);
     std::printf("ple_ahead_test: %d checks, %d failed\n", g_checks, g_fail);

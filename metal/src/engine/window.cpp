@@ -192,6 +192,10 @@ public:
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
     // R1 (STRATA_METAL_PLE_AHEAD, prompt_chain.inc): the driver's next prompt piece (window_prompt_ahead)
     void prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
+    // R1b (STRATA_METAL_PLE_FIRST=1, prompt_chain.inc): a read's first piece, its PLE rows read on the helper's own
+    // table while the driver runs the slots' windows (window_prompt_first / window_prompt_first_ready)
+    bool prompt_first(const int64_t* tokens, int64_t n, int64_t pos0);
+    bool prompt_first_ready() const { return ple_first_.finished(); }
     // R2a (STRATA_METAL_MTP_PREFILL_WINDOW=1, mtp_window.h): the checkpoints a read of a prompt of prompt_len tokens
     // saves at its cuts (window_mtp_keep), its next periodic checkpoint (window_mtp_next_check), and the prompt length
     // of one mtp_prefill call (the free mtp_prefill)
@@ -508,6 +512,11 @@ private:
     // rows read on a helper thread while the GPU runs this piece.  Nothing here is allocated or used when it is off.
     PleAhead ple_ahead_;
     mtl::Buffer ple_ahead_buf_;          // the rows read ahead (C x n_embd floats); swapped with pb_.pemb when used
+    // R1b (STRATA_METAL_PLE_FIRST=1, docs/METAL_READ2_SPEC.md): a read's first piece's rows, read on the helper's own
+    // table while the slots decode (ple_ahead.h); its buffer is swapped with pb_.pemb when used.  Off: nothing opened.
+    PleFirst ple_first_;
+    mtl::Buffer ple_first_buf_;
+    struct { int64_t started = 0, used = 0, dropped = 0; double helper_ms = 0, join_ms = 0; } pf_;
     const int64_t* pa_next_ = nullptr;   // Window::prompt's own next chunk, for the chunk running now
     int pa_next_n_ = 0;
     std::vector<int64_t> pa_hint_;       // the driver's next piece (window_prompt_ahead): its first chunk's tokens

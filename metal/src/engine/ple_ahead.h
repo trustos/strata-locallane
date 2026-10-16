@@ -15,10 +15,13 @@
 
 #include "strata/kernels/ngram.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,6 +73,7 @@ public:
         join();
         drop();
         if (table == nullptr || n <= 0 || out == nullptr) return;
+        done_.store(false, std::memory_order_relaxed);
         tok_.assign(tokens, tokens + n);
         rows_.resize((size_t) n * strata::kernels::PLE_N_HEADS);
         n_ = n;
@@ -81,8 +85,12 @@ public:
             ple_rows_of(tok_.data(), n_, q, consts_, rows_.data());
             ok_ = table->gather_batch(rows_.data(), (size_t) n_, out, err_);
             ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            done_.store(true, std::memory_order_release);
         });
     }
+
+    /// The helper has nothing left to do (it ended, or none was started): join() will not wait.
+    bool finished() const { return !th_.joinable() || done_.load(std::memory_order_acquire); }
 
     /// Wait for the helper; returns the ms this call waited (0 when no helper runs).
     double join() {
@@ -118,6 +126,7 @@ public:
 
 private:
     std::thread th_;
+    std::atomic<bool> done_{false};
     strata::kernels::PleConsts consts_{};
     std::vector<int64_t> tok_;
     std::vector<uint32_t> rows_;
@@ -125,6 +134,70 @@ private:
     bool ready_ = false, ok_ = false;
     double ms_ = 0;
     std::string err_;
+};
+
+/// R1b of docs/METAL_READ2_SPEC.md (STRATA_METAL_PLE_FIRST=1), the hint form.  R1 hides a piece's PLE rows behind the
+/// GPU time of the piece before it; a read's first piece has none, so its rows (133-183 ms per read beside decoders)
+/// were read on the host while the GPU waited.  When slots are decoding, the driver now names the first piece before
+/// it runs (window_prompt_first) and runs the slots' windows while this helper reads the rows on its OWN PleTable: the
+/// same file, its own reader worker and I/O pool, so the windows keep the window's table on the caller's thread and no
+/// table ever has two callers.  The piece takes the rows only for exactly the row ids they were read for
+/// (PleAhead::matches, its ids computed the normal way); the table is immutable and every reader decodes a row the
+/// same way, so equal ids give equal bytes (ple_ahead_test checks it): only the time the rows are fetched moves.
+/// (The simple form, the first piece's rows split over 2-8 readers at once, gained 1.12-1.22x on the real table:
+/// the SSD's random reads are the limit, not the threads; read2b-p1/ple_first_bench.txt.)
+class PleFirst {
+public:
+    PleFirst() = default;
+    PleFirst(const PleFirst&) = delete;
+    PleFirst& operator=(const PleFirst&) = delete;
+
+    /// Open the helper's reader on `path` (Direct, 256 reads in flight, a small row cache for the repeats inside one
+    /// piece, no keep-alive: the window's table keeps the SSD awake).  False (and off) if it cannot be opened.
+    bool open(const std::string& path, std::string& err) {
+        ahead_.drop();
+        pos_ = -1;
+        auto t = std::make_unique<strata::kernels::PleTable>();
+        strata::kernels::PleIoOptions o;
+        o.mode = strata::kernels::PleIo::Direct;
+        o.max_inflight = 256;
+        o.cache_rows = 1u << 16;
+        o.io_thread = true;
+        if (!t->open(path, err, o)) {
+            tab_.reset();
+            return false;
+        }
+        tab_ = std::move(t);
+        return true;
+    }
+    bool on() const { return tab_ != nullptr; }
+
+    /// Start reading the rows of tokens[0, n) after `prev` (the piece at cell pos0) into out (n x 2560 floats, valid
+    /// until the rows are taken or dropped).  Drops what was started before.
+    void start(const strata::kernels::PleConsts& consts, const int64_t* tokens, int n, const int32_t prev[2],
+               int64_t pos0, float* out) {
+        drop();
+        if (!on() || n <= 0 || out == nullptr) return;
+        ahead_.start(tab_.get(), consts, tokens, n, prev, out);
+        pos_ = pos0;
+    }
+    /// The cell of the piece started (-1: none).
+    int64_t pos() const { return pos_; }
+    /// Nothing started, or its rows are read: taking them will not wait.
+    bool finished() const { return pos_ < 0 || ahead_.finished(); }
+    /// Wait for the rows (the ms this waited); then ahead().matches(...) says whether they are this piece's.
+    double join() { return ahead_.join(); }
+    const PleAhead& ahead() const { return ahead_; }
+    /// Forget what was started (joined first).
+    void drop() {
+        ahead_.drop();
+        pos_ = -1;
+    }
+
+private:
+    std::unique_ptr<strata::kernels::PleTable> tab_;   // (declared before ahead_: its thread is joined first)
+    PleAhead ahead_;
+    int64_t pos_ = -1;
 };
 
 }  // namespace strata::metal_engine

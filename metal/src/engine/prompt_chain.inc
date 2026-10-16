@@ -51,6 +51,12 @@ bool pc_env_on(const char* name) {
 }
 bool pc_qsa_kvh() { static const bool on = pc_env_on("STRATA_METAL_QSA_KVH"); return on; }
 bool pc_qsa_merge_h() { static const bool on = pc_env_on("STRATA_METAL_QSA_MERGE_H"); return on; }
+//   R1b STRATA_METAL_PLE_FIRST=1    a read's first piece (no piece before it to hide its PLE rows, R1): while slots
+//                                   decode, the driver names it first (window_prompt_first) and runs their windows
+//                                   while a helper reads its rows on its own table (PleFirst, ple_ahead.h); Direct I/O
+//                                   only (the file from window_ple_path)
+bool pc_ple_first() { static const bool on = pc_env_on("STRATA_METAL_PLE_FIRST"); return on; }
+std::string g_ple_first_path;   // window_ple_path: the PLE table's file (Direct mode), empty when not told
 }  // namespace
 
 bool Window::coop_k4() {
@@ -133,6 +139,20 @@ bool Window::pc_setup(int C) {
     }
     if (pc_qsa_merge_h() && first)
         std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_MERGE_H=1: the prompt path's QSA merge writes fp16 directly\n");
+    if (pc_ple_first() && first && ple_on_) {   // R1b: the helper's reader opened once, here (init_slots' memory reading counts it)
+        std::string e;
+        const bool direct = ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Direct;
+        const bool ok = direct && !g_ple_first_path.empty() && ple_first_.open(g_ple_first_path, e);
+        std::fprintf(stderr, "strata metal: STRATA_METAL_PLE_FIRST=1: %s%s%s\n",
+                     ok ? "a read's first piece's PLE rows are read on a helper reader while the slots decode" : "off",
+                     !direct ? " (the table is not read with Direct I/O)" : g_ple_first_path.empty() ? " (no table path)" : "",
+                     e.empty() ? "" : (" (" + e + ")").c_str());
+    }
+    if (ple_first_.on()) {   // R1b: its rows (made here so init_slots' memory rule counts them)
+        ple_first_.drop();
+        if (ple_first_buf_.ptr) cx_->free(ple_first_buf_);
+        ple_first_buf_ = F32(MT * N);
+    }
     if (ple_ahead_mode() > 0 && ple_on_) {   // R1: the rows read ahead (made here so init_slots' memory rule counts them)
         ple_ahead_.drop();
         if (ple_ahead_buf_.ptr) cx_->free(ple_ahead_buf_);
@@ -205,6 +225,18 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 ++pa_.dropped;
             }
             ple_ahead_.drop();
+        }
+        if (!have && ple_first_.pos() == pos0) {   // R1b: the first piece's rows, read while the slots decoded
+            pf_.join_ms += ple_first_.join();
+            if (ple_first_.ahead().matches(rows.data(), nT)) {   // exactly these row ids (else read the normal way)
+                std::swap(b.pemb, ple_first_buf_);   // the dispatches below bind b.pemb by address
+                ++pf_.used;
+                have = true;
+            } else {
+                ++pf_.dropped;
+            }
+            pf_.helper_ms += ple_first_.ahead().gather_ms();
+            ple_first_.drop();
         }
         if (!have && !ss.ple.table->gather_batch(rows.data(), (size_t) nT, b.pemb.as<float>(), err)) return false;
     }
@@ -674,6 +706,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = 0;
     const auto pa0 = pa_;
+    const auto pf0 = pf_;
     const int64_t mk_rows0 = mk_.rows, mk_skip0 = mk_.skipped;
     struct NextOff {   // R1: Window::prompt's next chunk is only valid inside this call
         Window* w;
@@ -714,6 +747,24 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                      (long long) (pa_.dropped - pa0.dropped), (long long) (pa_.checked - pa0.checked),
                      (long long) (pa_.bad - pa0.bad), pa_.helper_ms - pa0.helper_ms, pa_.join_ms - pa0.join_ms,
                      (long long) pa_.used, (long long) pa_.dropped, (long long) pa_.checked, (long long) pa_.bad);
+    if (pf_.used + pf_.dropped > pf0.used + pf0.dropped && (std::getenv("STRATA_METAL_TRACE") || std::getenv("STRATA_METAL_PROFILE")))
+        std::fprintf(stderr, "strata metal: PLE first (R1b): %lld tokens at cell %lld: the first piece's rows %s; helper %.1f ms, "
+                             "the piece waited %.1f ms (in all: %lld started, %lld used, %lld dropped)\n", (long long) n,
+                     (long long) pos0, pf_.used > pf0.used ? "read while the slots decoded" : "dropped (other row ids)",
+                     pf_.helper_ms - pf0.helper_ms, pf_.join_ms - pf0.join_ms, (long long) pf_.started, (long long) pf_.used,
+                     (long long) pf_.dropped);
+    return true;
+}
+
+// R1b: a read's first piece (window_prompt_first): its first chunk's rows started on the helper's own table now, from
+// the state the window holds (its ss.ple_prev); the chunk at pos0 takes them only for exactly its own row ids
+bool Window::prompt_first(const int64_t* tokens, int64_t n, int64_t pos0) {
+    if (!ple_first_.on() || !ple_on_ || stream_ || tokens == nullptr || n <= 0 || !ple_first_buf_.ptr || !ss_) return false;
+    const int k = (int) std::min<int64_t>(n, prompt_chunk_cap());
+    if ((size_t) k * N * sizeof(float) > ple_first_buf_.bytes) return false;
+    const int32_t pv[2] = {ss_->ple_prev[0], ss_->ple_prev[1]};
+    ple_first_.start(ss_->ple.consts, tokens, k, pv, pos0, ple_first_buf_.as<float>());
+    ++pf_.started;
     return true;
 }
 
