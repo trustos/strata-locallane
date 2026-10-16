@@ -915,6 +915,7 @@ class StrataEngine:
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
+        self.batch_asked = asked                        # D1: /health's slots.max
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -962,6 +963,14 @@ class StrataEngine:
                                                         # (an engine whose slots take text only: INFO batch_vision=0)
             self.vision_waiting = 0                     # EN2: ... those of `waiting` that are such requests (never
                                                         # in wait_lens: they take no slot and no read gives way to them)
+            # D1 (opt-in, STRATA_PARALLEL_FIFO=1): the waiting requests go in arrival order.  Each text request takes
+            # a ticket when it arrives and keeps it (also when its read gives way, BYIELD, or it moves from the solo
+            # path to a slot); only the oldest ticket waiting may take the control lines or claim a free slot.  A
+            # request with pictures beside text-only slots takes none: it never takes a slot, so it never holds the
+            # head of the queue (it waits as before).
+            self.fifo_next = 0
+            self.ctl_queue: list[list] = []             # [ticket, after_epoch]: the requests waiting for the control lines
+            self.slot_queue: list[int] = []             # the tickets of the requests waiting for a free slot
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -1436,19 +1445,53 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, vision: bool = False):
+    @staticmethod
+    def parallel_fifo() -> bool:
+        """D1: STRATA_PARALLEL_FIFO=1 - the requests waiting for the control lines or a batch slot go in arrival
+        order (read when a request arrives: it keeps its mode)."""
+        return os.environ.get("STRATA_PARALLEL_FIFO") == "1"
+
+    def _fifo_ticket(self) -> int:
+        """D1: the next arrival's ticket."""
+        with self.slot_cv:
+            self.fifo_next += 1
+            return self.fifo_next
+
+    def _ctl_head(self) -> int | None:
+        """D1 (the caller holds slot_cv): the oldest ticket among the requests waiting for the control lines that may
+        take them now - not a read that gave way while the requests that waited then have not gone yet (#656)."""
+        ready = [q[0] for q in self.ctl_queue if q[1] is None or self.ctl_epoch > q[1] or self.waiting <= 1]
+        return min(ready) if ready else None
+
+    def _slot_turn(self, ticket: int | None) -> bool:
+        """D1 (the caller holds slot_cv): no request that arrived earlier waits for a slot.  Without a ticket (the
+        switch off, or a request with pictures) always."""
+        return ticket is None or not self.slot_queue or min(self.slot_queue) >= ticket
+
+    def _slot_queue_leave(self, ticket: int | None) -> None:
+        """D1 (the caller holds slot_cv): `ticket` no longer waits for a slot; the next one may claim."""
+        if ticket is not None and ticket in self.slot_queue:
+            self.slot_queue.remove(ticket)
+            self.slot_cv.notify_all()
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, vision: bool = False,
+                      ticket: int | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `vision` (EN2): a request with pictures beside text-only slots.  It is counted in vision_waiting too and its
         prompt length stays out of wait_lens: it never takes a slot, so a solo request is not STOPped into one for it
-        (`_text_waiting`) and no read gives way to it (`_shorter_waiting`); it waits for the solo request's DONE."""
+        (`_text_waiting`) and no read gives way to it (`_shorter_waiting`); it waits for the solo request's DONE.
+        `ticket` (D1, STRATA_PARALLEL_FIFO=1): the lines go to the oldest ticket waiting (_ctl_head)."""
         entry = [plen]
+        q = [ticket, after_epoch] if ticket is not None else None
         with self.slot_cv:
             self.waiting += 1
             if vision:
                 self.vision_waiting += 1
             else:
                 self.wait_lens.append(entry)
+            if q is not None:
+                self.ctl_queue.append(q)
         beat = time.monotonic()
         try:
             while True:
@@ -1459,6 +1502,8 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    if turn and q is not None:          # D1: the oldest ticket first
+                        turn = self._ctl_head() in (None, ticket)
                 if turn and self.ctl.acquire(timeout=0.5):
                     if self.alive():
                         break
@@ -1479,6 +1524,9 @@ class StrataEngine:
                     self.vision_waiting = max(0, self.vision_waiting - 1)
                 elif entry in self.wait_lens:
                     self.wait_lens.remove(entry)
+                if q is not None:                       # D1: the next ticket's turn
+                    self.ctl_queue[:] = [x for x in self.ctl_queue if x is not q]
+                    self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
@@ -1543,7 +1591,9 @@ class StrataEngine:
         # STOPped into a slot for it, and no read gives way to it.
         vsolo = bool(embeddings) and not self._vision_batched()
         vwait = False       # ... counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to solo)
-        ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
+        # D1 (opt-in): this request's place in the arrival order (none for a picture beside text-only slots)
+        ticket = self._fifo_ticket() if self.parallel_fifo() and not vsolo else None
+        ok = yield from self._take_control(cancel, len(prompt), vision=vsolo, ticket=ticket)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1556,7 +1606,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt), vision=vsolo)
+                    ok = yield from self._take_control(cancel, len(prompt), vision=vsolo, ticket=ticket)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1666,17 +1716,22 @@ class StrataEngine:
                         # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         while True:
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                # (D1: only when no request that arrived earlier waits for a slot)
+                                slot = self.pick_slot(prompt) if self._slot_turn(ticket) else None
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
+                                        self._slot_queue_leave(ticket)
+                                    btrace("slot claimed", slot, "ticket", ticket)
                                     break
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
+                                    if ticket is not None:  # D1: in the queue for a slot, in arrival order
+                                        self.slot_queue.append(ticket)
                             if holding:
                                 self.ctl.release()
                                 holding = False
@@ -1692,12 +1747,12 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self.pick_slot(prompt) is None or not self._slot_turn(ticket):
                                     self.slot_cv.wait(timeout=1.0)
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), ticket=ticket)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1709,7 +1764,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ticket=ticket)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1865,6 +1920,7 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+                    self._slot_queue_leave(ticket)
             if vwait:                                   # EN2: it no longer waits for the slots to drain
                 with self.slot_cv:
                     self.solo_waiting = max(0, self.solo_waiting - 1)
@@ -1933,6 +1989,19 @@ class StrataEngine:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
         return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
                                         bool(self.slot_held[b]), self.slot_used[b]))
+
+    def slots_health(self) -> dict:
+        """D1: /health's view of the batch slots - max (the parallel asked), present (what the engine runs), busy,
+        free, waiting (for the control lines) and admitting (waiting for a slot) - and the conversation cache's
+        budget (INFO conversation_cache_mib: with STRATA_METAL_CC_YIELD=1 what the engine gave it).  A snapshot, no
+        lock taken: /health never waits behind a request."""
+        present = int(getattr(self, "batch", 0) or 0)
+        busy = sum(1 for b in list(getattr(self, "slot_busy", []) or [])[:present] if b)
+        mib = (getattr(self, "info", None) or {}).get("conversation_cache_mib")
+        return {"slots": {"max": int(getattr(self, "batch_asked", 0) or 0), "present": present, "busy": busy,
+                          "free": max(0, present - busy), "waiting": int(getattr(self, "waiting", 0) or 0),
+                          "admitting": int(getattr(self, "admitting", 0) or 0)},
+                "conversation_cache": {"budget_mib": mib if isinstance(mib, int) and mib > 0 else 0}}
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
@@ -5432,10 +5501,13 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "images": svc.vision is not None, "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                body = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                        "images": svc.vision is not None, "api_key": bool(svc.api_key),
+                        "image_generation": svc.images is not None,
+                        "loaded": svc.loaded(), "service": "strata"}
+                if hasattr(svc.engine, "slots_health"):      # D1: the slots in use and free, the cache's budget
+                    body.update(svc.engine.slots_health())
+                self._json(200, body)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
