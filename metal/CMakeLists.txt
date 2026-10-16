@@ -148,3 +148,8 @@ target_include_directories(cc_mmap_probe PRIVATE ${STRATA_ROOT}/include)
 target_compile_definitions(cc_mmap_probe PRIVATE STRATA_GPU_METAL=1)
 add_test(NAME cc_mmap_probe COMMAND cc_mmap_probe)
 set_tests_properties(cc_mmap_probe PROPERTIES ENVIRONMENT STRATA_METAL_CC_MMAP=1)
+# B5 (docs/METAL_ELASTIC_B_SPEC.md 6.4, 12): macOS's memory-pressure source, the event injected (the handler called with
+# each level; never memory_pressure -S)
+add_executable(pressure_source_test tests/host/pressure_source_test.cpp)
+target_include_directories(pressure_source_test PRIVATE src/engine)
+add_test(NAME pressure_source_test COMMAND pressure_source_test)
