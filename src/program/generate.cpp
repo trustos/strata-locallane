@@ -111,6 +111,8 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 namespace strata::metal_engine { void set_host_reserve(uint64_t bytes); }
 #include "../../metal/src/engine/window_batch.h"   // EN2: the batch slots' sequences in the decode window
 #include "../../metal/src/engine/window_sample.h"  // Metal sampling: sampling_on() for the INFO line
+#include "../../metal/src/engine/arena_budget.h"   // B2: the elastic slots' ledger (ElasticIn, elastic_plan, ElasticGate)
+#include "../../metal/src/engine/elastic_driver.h" // B2: the driver's settings and the retire choice
 #endif
 
 #include <array>
@@ -8045,6 +8047,7 @@ int main(int argc, char** argv) {
         // A2 (STRATA_METAL_CC_YIELD=1): the window gave the conversation cache what the slots left, at least its floor
         // (window_cc_budget_mib; -1: not decided there, the budget asked stands).  The cache below and the INFO line
         // take the budget given.
+        const int64_t el_cc_asked_mib = o.conversation_cache_mib;   // B2: Cmax, the budget asked (the ledger's ceiling)
         if (const int64_t cc = strata::metal_engine::window_cc_budget_mib(); cc >= 0 && cc < o.conversation_cache_mib)
             o.conversation_cache_mib = cc;
 #endif
@@ -9606,8 +9609,21 @@ int main(int argc, char** argv) {
             st->eof = true;
             st->cv.notify_one();
         }).detach();
+#if defined(STRATA_GPU_METAL)
+        std::function<void()> el_idle_tick;   // B2 site (b): set once the slots exist, with the elastic slots only
+#endif
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
+#if defined(STRATA_GPU_METAL)
+            // B2 site (b): the idle wait wakes each second for the elastic tick, which runs with in_mu released (it scans
+            // in_lines under it)
+            while (el_idle_tick && in_lines.empty() && !in_eof) {
+                if (in_cv.wait_for(lk, std::chrono::seconds(1), [&] { return !in_lines.empty() || in_eof; })) break;
+                lk.unlock();
+                el_idle_tick();
+                lk.lock();
+            }
+#endif
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
@@ -9712,6 +9728,11 @@ int main(int argc, char** argv) {
                 // ended ran 114.8 tok/s back on the solo path (with MTP) against 83.5 staying in its slot.
                 const char* sa = std::getenv("STRATA_METAL_SOLO_AGAIN");
                 std::printf("INFO batch_vision=0 solo_again=%d\n", sa != nullptr && sa[0] != '\0' && std::atoi(sa) == 0 ? 0 : 1);
+                if (strata::metal_engine::window_slots_elastic()) {   // B2: the slots present now (bit b: slot b); the cap is batch_slots
+                    int mask = 0;
+                    for (int b = 0; b < o.batch && b < 30; ++b) mask |= strata::metal_engine::window_slot_present(b + 1) ? 1 << b : 0;
+                    std::printf("INFO slots_elastic=1 slots_present=%d\n", mask);
+                }
             }
 #endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
@@ -9993,6 +10014,207 @@ int main(int argc, char** argv) {
             in_lines.pop_front();
             return true;
         };
+#if defined(STRATA_GPU_METAL)
+        // B2 (docs/METAL_ELASTIC_B_SPEC.md 3, 4, 6, 7; STRATA_METAL_SLOTS_ELASTIC=1): a slot is added when a request is
+        // admitted to it (BGEN, BYIELD) and there is room, and an idle one is retired at a tick - after a batch window
+        // (site a), in the idle wait (b), at a prompt read's chunk boundary (c), at a solo decode's round end (d) - under
+        // pressure or after IDLE_S idle.  The conversation cache's unfilled budget gives way first.  Main thread only.
+        namespace me = strata::metal_engine;
+        const bool el_on = o.batch > 0 && me::window_slots_elastic();
+        const me::ElasticSettings el_set = me::ElasticSettings::from_env();
+        auto el_now = [] { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); };
+        std::vector<double> el_idle_since(bs.size(), el_now());   // stamped at an add, every BDONE and every BADM (4.2)
+        me::ElasticGate el_gate;
+        double el_last_tick = -1e300;
+        long long el_added = 0, el_retired = 0;
+        int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1;
+        bool el_nothing_said = false;
+        const double el_mib = 1048576.0;
+        const double el_cc_max = (double) std::max<int64_t>(el_cc_asked_mib, o.conversation_cache_mib) * el_mib;
+        auto el_mask = [&] {
+            int m = 0;
+            for (size_t b = 0; b < bs.size() && b < 30; ++b) m |= me::window_slot_present((int) b + 1) ? 1 << b : 0;
+            return m;
+        };
+        // BROOM lines waiting: taken (the tick runs at once and says SLOTS)
+        auto el_take_broom = [&] {
+            std::lock_guard<std::mutex> lk(in_mu);
+            const size_t n0 = in_lines.size();
+            in_lines.erase(std::remove(in_lines.begin(), in_lines.end(), std::string("BROOM")), in_lines.end());
+            return in_lines.size() != n0;
+        };
+        // the slots as the retire choice sees them (4.1, 4.2).  live_rank: sequence 0's live conversation counts as
+        // holding a slot's (sites a and b only); protect: a slot a read is about to take (site c: the BYIELD's)
+        auto el_views = [&](bool live_rank, int protect) {
+            std::vector<bool> named(bs.size(), false);
+            {   // a BGEN or BYIELD still waiting names its slot
+                std::lock_guard<std::mutex> lk(in_mu);
+                for (const std::string& l : in_lines) {
+                    const size_t k = l.rfind("BGEN ", 0) == 0 ? 5 : l.rfind("BGENI ", 0) == 0 ? 6 : l.rfind("BYIELD ", 0) == 0 ? 7 : 0;
+                    if (k == 0) continue;
+                    const int b = std::atoi(l.c_str() + k);
+                    if (b >= 0 && b < (int) bs.size()) named[(size_t) b] = true;
+                }
+            }
+            const double t = el_now();
+            std::vector<me::ElasticSlotView> v(bs.size());
+            for (size_t b = 0; b < bs.size(); ++b) {
+                const BSlot& sl = bs[b];
+                me::ElasticSlotView& x = v[b];
+                x.present = me::window_slot_present((int) b + 1);
+                x.busy = sl.active || sl.partial || (int) b == admit_slot || (int) b == protect;
+                x.named = named[b];
+                x.idle_s = t - el_idle_since[b];
+                if (!x.present) continue;
+                if (!sl.cached || sl.ids.empty()) { x.rank = 1; continue; }
+                auto starts = [&](const std::vector<int32_t>& whole) {
+                    return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
+                };
+                bool held = live_rank && live_ok && cvec_cached == sl.cvec && starts(live);
+                if (!held && conversations.enabled())
+                    held = conversations.best(sl.ids, std::vector<ImgKey>{}, sl.cvec).tokens >= (int64_t) sl.ids.size() - 1;
+                for (size_t c = 0; c < bs.size() && !held; ++c)
+                    held = c != b && bs[c].cached && !bs[c].active && !bs[c].partial && bs[c].cvec == sl.cvec && starts(bs[c].ids);
+                x.rank = held ? 2 : 4;   // rank 3 (the move into sequence 0) is B3's
+            }
+            return v;
+        };
+        // one reading (5.1) with the cache's fields; idle: the slots a pressure retire may take now
+        auto el_read = [&](int idle, me::ElasticIn& in, me::ElasticPlan& p) -> bool {
+            in = me::ElasticIn{};
+            in.idle = idle;
+            if (conversations.enabled()) {
+                in.cc_budget = (double) conversations.budget();
+                in.cc_held = (double) conversations.bytes();
+                in.cc_floor = el_set.cc_floor_mib * el_mib;
+                in.cc_max = el_cc_max;
+            }
+            std::string e;
+            if (me::window_slot_room(in, p, e)) return true;
+            std::fprintf(stderr, "strata batch: elastic: no reading: %s\n", e.c_str());
+            return false;
+        };
+        auto el_line = [&](const me::ElasticIn& in, const me::ElasticPlan& p, int pressure) {
+            const int mask = el_mask();
+            std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
+                        "added=%lld retired=%lld swapouts=%llu\n", mask, p.addable, (long long) std::floor(p.room / el_mib),
+                        (long long) (in.cc_budget / el_mib), (long long) (in.cc_held / el_mib), in.level, pressure,
+                        p.slack < 0 ? 1 : 0, el_added, el_retired, (unsigned long long) me::elastic_swapouts());
+            std::fflush(stdout);
+            el_said_mask = mask;
+            el_said_addable = p.addable;
+            el_said_level = in.level;
+            el_said_pressure = pressure;
+        };
+        auto el_retire = [&](int b, const char* why, const me::ElasticSlotView& x) -> bool {
+            std::string e;
+            if (me::window_slot_retire(b + 1, e) != 1) {   // purged first (window_slot_retire)
+                std::fprintf(stderr, "strata batch: elastic: slot %d not retired: %s\n", b, e.c_str());
+                return false;
+            }
+            BSlot& sl = bs[(size_t) b];
+            sl.cached = false;
+            sl.ids.clear();
+            sl.checks.clear();
+            ++el_retired;
+            static const char* const rank_txt[5] = {"", "it held nothing", "its conversation is held elsewhere", "",
+                                                    "its conversation was held only there"};
+            std::fprintf(stderr, "strata batch: slot %d retired (%s; idle %.1f s, rank %d: %s); %d present\n", b, why, x.idle_s,
+                         x.rank, rank_txt[std::clamp(x.rank, 1, 4)], me::window_slots_present());
+            return true;
+        };
+        // the tick (6.1, 6.2).  now: BROOM (outside the rate limit, a SLOTS line always); protect: site c's BYIELD slot
+        auto el_tick = [&](char site, bool now, int protect) {
+            if (!el_on) return;
+            now = el_take_broom() || now;
+            const double t = el_now();
+            if (!now && (t - el_last_tick) * 1000.0 < el_set.tick_ms) return;
+            el_last_tick = t;
+            std::vector<me::ElasticSlotView> v = el_views(site == 'a' || site == 'b', protect);
+            me::ElasticIn in;
+            me::ElasticPlan p;
+            if (!el_read(me::elastic_retirable(v, el_set.retire_min_idle_s), in, p)) return;
+            bool changed = false;
+            // 1. withdraw: the cache's unfilled budget cut to what is free (nothing evicted, no memory moves)
+            if (p.withdraw && conversations.enabled()) {
+                const size_t before = conversations.budget();
+                const auto sb = conversations.set_budget((size_t) std::max(0.0, p.budget_to));
+                std::fprintf(stderr, "strata batch: elastic: the conversation cache's budget withdrawn %.0f -> %.0f MiB (held %.0f MiB, "
+                                     "free %.2f GB, site %c)\n", before / el_mib, sb.budget / el_mib, in.cc_held / el_mib, p.free / 1e9, site);
+                changed = true;
+            }
+            // 2. (B4) evictions give nothing back without STRATA_METAL_CC_MMAP: skipped.  3. retire one idle slot per tick
+            // once the gate holds (two deficit readings 1 s apart, or WARN); 4. none idle: admissions stop (addable 0)
+            const bool open = el_gate.feed(p, t);
+            if (open && p.retire > 0) {
+                const int b = me::elastic_pick(v, el_set.retire_min_idle_s, 4);
+                if (b >= 0) changed = el_retire(b, "pressure", v[(size_t) b]) || changed;
+            } else if (open && p.nothing_left) {
+                if (!el_nothing_said)
+                    std::fprintf(stderr, "strata batch: elastic: pressure with every remaining slot running: %.2f GB beside the keep "
+                                         "(%.1f GB): admissions stop until it clears\n", p.slack_w / 1e9, me::arena_keep(in.m) / 1e9);
+                el_nothing_said = true;
+            } else if (!open && !p.deficit && !p.warn) {
+                if (p.normal) el_nothing_said = false;
+                const int b = me::elastic_pick_idle(v, el_set);   // idleness alone: ranks 1-2 after IDLE_S
+                if (b >= 0) changed = el_retire(b, "idle", v[(size_t) b]) || changed;
+            }
+            if (changed) el_read(0, in, p);
+            const int pressure = open ? 1 : 0;
+            if (changed || now || p.addable != el_said_addable || in.level != el_said_level || pressure != el_said_pressure ||
+                el_mask() != el_said_mask)
+                el_line(in, p, pressure);
+        };
+        // an add at admission (3.1): BGEN (bgen) or BYIELD to an absent slot b.  True: b is present now.  Otherwise a
+        // SLOTS line with addable=0 and, for a BGEN, "ERR BGEN: no room ..." after it (the server's pump has addable=0
+        // before its request thread reads the ERR)
+        auto el_add = [&](int b, bool bgen) -> bool {
+            const std::vector<me::ElasticSlotView> v = el_views(false, -1);
+            me::ElasticIn in;
+            me::ElasticPlan p;
+            int r = 0;
+            std::string e;
+            if (el_read(me::elastic_retirable(v, el_set.retire_min_idle_s), in, p) && p.addable >= 1) r = me::window_slot_add(b + 1, e);
+            if (r == 1) {
+                ++el_added;
+                el_idle_since[(size_t) b] = el_now();
+                bs[(size_t) b] = BSlot{};
+                std::string cut;
+                if (conversations.enabled()) {   // 5.3: the cache keeps at most what is left free beside the slot
+                    const me::ElasticAdd a = me::elastic_add(in, p);
+                    if (a.budget_to < in.cc_budget) {
+                        const auto sb = conversations.set_budget((size_t) std::max(0.0, a.budget_to));
+                        cut = "; the conversation cache's budget " + std::to_string((long long) (in.cc_budget / el_mib)) + " -> " +
+                              std::to_string((long long) (sb.budget / el_mib)) + " MiB";
+                    }
+                }
+                std::fprintf(stderr, "strata batch: slot %d added at its %s (room %.2f GB before it)%s; %d present\n", b,
+                             bgen ? "BGEN" : "BYIELD", p.room / 1e9, cut.c_str(), me::window_slots_present());
+            } else if (!e.empty()) {
+                std::fprintf(stderr, "strata batch: elastic: slot %d not added: %s\n", b, e.c_str());
+            }
+            me::ElasticIn in2;
+            me::ElasticPlan p2;
+            if (el_read(0, in2, p2)) {
+                if (r != 1) p2.addable = 0;
+                el_line(in2, p2, el_said_pressure < 0 ? 0 : el_said_pressure);
+            }
+            if (r != 1 && bgen) {
+                if (r < 0) std::printf("ERR BGEN: slot %d: %s\n", b, e.c_str());
+                else std::printf("ERR BGEN: no room for slot %d (room %lld MiB, a slot needs %lld MiB)\n", b,
+                                 (long long) std::floor(p.room / el_mib), (long long) std::ceil((in.per + in.add_hyst) / el_mib));
+                std::fflush(stdout);
+            }
+            return r == 1;
+        };
+        if (el_on) {
+            el_idle_tick = [&] { el_tick('b', false, -1); };
+            std::fprintf(stderr, "strata batch: elastic slots: %d of %d present; IDLE_S %.0f, RETIRE_MIN_IDLE_S %.0f, KEEP_PRESENT %d, "
+                                 "TICK_MS %.0f, the cache's floor %.0f MiB of %.0f asked\n", me::window_slots_present(), o.batch,
+                         el_set.idle_s, el_set.retire_min_idle_s, el_set.keep_present, el_set.tick_ms, el_set.cc_floor_mib,
+                         el_cc_max / el_mib);
+        }
+#endif
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
 #if defined(STRATA_GPU_METAL)
@@ -10220,6 +10442,9 @@ int main(int argc, char** argv) {
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+#if defined(STRATA_GPU_METAL)
+                    el_idle_since[(size_t) b] = el_now();   // B2: idle from here (4.2)
+#endif
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -10237,6 +10462,9 @@ int main(int argc, char** argv) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+#if defined(STRATA_GPU_METAL)
+                        el_idle_since[(size_t) b] = el_now();   // B2: idle from here (4.2)
+#endif
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
@@ -10473,6 +10701,9 @@ int main(int argc, char** argv) {
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
+#if defined(STRATA_GPU_METAL)
+                    el_tick('a', false, -1);   // B2 site (a): a window boundary
+#endif
                     continue;
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
@@ -10488,6 +10719,12 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) continue;   // for a prompt read that has ended meanwhile
+#if defined(STRATA_GPU_METAL)
+            if (el_on && line == "BROOM") {   // B2: the tick now, and a SLOTS line
+                el_tick('a', true, -1);
+                continue;
+            }
+#endif
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
@@ -10524,6 +10761,10 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+#if defined(STRATA_GPU_METAL)
+                // B2: an absent slot is added before the prompt is read (3.1); no room: SLOTS, then ERR BGEN: no room
+                if (el_on && !strata::metal_engine::window_slot_present((int) b + 1) && !el_add((int) b, true)) continue;
+#endif
                 admit_slot = (int) b;
                 admit_max_new = mn;
                 line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
@@ -11780,12 +12021,23 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+#if defined(STRATA_GPU_METAL)
+                    el_tick('c', false, ys);   // B2 site (c): a chunk boundary (never the read's slot, nor the BYIELD's)
+#endif
                     if (ys >= 0) {
                         // only where the rest is read the same way after it (more than a chunk and more than a short
                         // read left), text only, and into a slot that is not decoding
+#if defined(STRATA_GPU_METAL)
+                        bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                                   (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
+                                   b0 - q > std::max<int64_t>(C, o.short_read);
+                        // B2: a BYIELD to an absent slot adds it first (3.1); with no room the yield is not taken
+                        if (can && el_on && !strata::metal_engine::window_slot_present(ys + 1) && !el_add(ys, false)) can = false;
+#else
                         const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                          (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                          b0 - q > std::max<int64_t>(C, o.short_read);
+#endif
                         std::string ye;
                         const auto ty = Clock::now();
                         std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -12944,6 +13196,9 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+#if defined(STRATA_GPU_METAL)
+                el_tick('d', false, -1);   // B2 site (d): a solo decode's round end, its commit done (withdraw, retire only)
+#endif
             }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
@@ -13169,6 +13424,9 @@ int main(int argc, char** argv) {
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+#if defined(STRATA_GPU_METAL)
+                el_idle_since[(size_t) admit_slot] = el_now();   // B2: a BADM 0's slot is idle from here (4.2)
+#endif
                 std::fflush(stdout);
                 admit_slot = -1;
             }

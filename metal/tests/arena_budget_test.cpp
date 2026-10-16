@@ -1,6 +1,7 @@
 // metal/tests/arena_budget_test.cpp - the SSD-streaming arena's size rule (src/engine/arena_budget.h), on the sizes of
 // the Macs it was measured on.  No GPU: plain arithmetic.  Exit 0 = every check passed.
 #include "../src/engine/arena_budget.h"
+#include "../src/engine/elastic_driver.h"
 
 #include <cmath>
 #include <cstdio>
@@ -676,6 +677,31 @@ int main() {
             in.backoff = true;
             check(elastic_plan(in).addable == 0, "(i) a refusal's back-off: addable 0 with room for 4", 0);
         }
+    }
+    // (j) B2: which idle slot a retire takes (METAL_ELASTIC_B_SPEC.md 4.1-4.3, elastic_driver.h)
+    {
+        auto V = [](bool present, bool busy, bool named, int rank, double idle) {
+            ElasticSlotView x;
+            x.present = present; x.busy = busy; x.named = named; x.rank = rank; x.idle_s = idle;
+            return x;
+        };
+        std::vector<ElasticSlotView> v = {V(true, true, false, 1, 99), V(true, false, true, 1, 99), V(true, false, false, 1, 3),
+                                          V(false, false, false, 1, 99), V(true, false, false, 4, 50), V(true, false, false, 2, 20),
+                                          V(true, false, false, 2, 40), V(true, false, false, 4, 90)};
+        check(elastic_pick(v, 5, 4) == 6, "(j1) busy, named, under RETIRE_MIN_IDLE_S and absent are never taken; rank 2 before 4, the longest idle first", elastic_pick(v, 5, 4));
+        check(elastic_retirable(v, 5) == 4, "(j2) the idle slots a pressure retire may take", elastic_retirable(v, 5));
+        check(elastic_pick(v, 5, 4) != 2 && elastic_pick(v, 2, 4) == 2, "(j3) RETIRE_MIN_IDLE_S protects a slot that just ended", elastic_pick(v, 2, 4));
+        ElasticSettings st;
+        st.idle_s = 30; st.retire_min_idle_s = 5;
+        check(elastic_pick_idle(v, st) == 6, "(j4) idleness: rank 2 after IDLE_S (40 s >= 30)", elastic_pick_idle(v, st));
+        st.idle_s = 45;
+        check(elastic_pick_idle(v, st) == -1, "(j5) idleness: ranks 3-4 stay without IDLE_CACHED_S", elastic_pick_idle(v, st));
+        st.idle_cached_s = 60;
+        check(elastic_pick_idle(v, st) == 7, "(j6) IDLE_CACHED_S set: rank 4 after it (90 s)", elastic_pick_idle(v, st));
+        st.keep_present = 7;
+        check(elastic_pick_idle(v, st) == -1, "(j7) KEEP_PRESENT: idleness never goes below it (7 present)", elastic_pick_idle(v, st));
+        std::vector<ElasticSlotView> none = {V(true, true, false, 1, 99), V(false, false, false, 1, 99)};
+        check(elastic_pick(none, 0, 4) == -1 && elastic_retirable(none, 0) == 0, "(j8) every present slot busy: none", 0);
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
