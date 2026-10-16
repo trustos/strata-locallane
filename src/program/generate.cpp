@@ -10067,18 +10067,27 @@ int main(int argc, char** argv) {
         // B3 (4.4): sequence 0 may take slot b's conversation (sites a and b only) when that loses no newer one: nothing
         // is live, the live conversation is older than the slot's, the conversation cache parks it (the normal park, which
         // the move does first), or another present slot holds it (running or idle: its ids start with it)
-        auto el_may_take0 = [&](size_t b) -> bool {
+        auto el_held_by_slot = [&](size_t b) -> bool {   // another present slot holds the live conversation
+            if (!live_ok || live.empty() || !live_imgs.empty()) return false;
+            for (size_t c = 0; c < bs.size(); ++c)
+                if (c != b && me::window_slot_present((int) c + 1) && (bs[c].active || bs[c].cached) && bs[c].cvec == cvec_cached &&
+                    bs[c].ids.size() >= live.size() && std::equal(live.begin(), live.end(), bs[c].ids.begin()))
+                    return true;
+            return false;
+        };
+        auto el_seq0 = [&](size_t b) {
             me::ElasticSeq0 x;
             x.on = el_move0_on && el_move0;
             x.live = live_ok && !live.empty();
             x.live_used = el_live_used;
             x.slot_idle_since = el_idle_since[b];
             x.cache_parks = x.live && conversations.enabled() && conversations.wants((int64_t) live.size());
+            return x;
+        };
+        auto el_may_take0 = [&](size_t b) -> bool {
+            me::ElasticSeq0 x = el_seq0(b);
             if (me::elastic_seq0_may_take(x)) return true;
-            for (size_t c = 0; c < bs.size() && x.on && x.live && live_imgs.empty() && !x.held_by_slot; ++c)
-                x.held_by_slot = c != b && me::window_slot_present((int) c + 1) && (bs[c].active || bs[c].cached) &&
-                                 bs[c].cvec == cvec_cached && bs[c].ids.size() >= live.size() &&
-                                 std::equal(live.begin(), live.end(), bs[c].ids.begin());
+            x.held_by_slot = x.on && x.live && el_held_by_slot(b);
             return me::elastic_seq0_may_take(x);
         };
         // the slots as the retire choice sees them (4.1, 4.2).  live_rank: sequence 0's live conversation counts as
@@ -10487,10 +10496,25 @@ int main(int argc, char** argv) {
                 const auto t0 = Clock::now();
                 const size_t n_live = live_ok ? live.size() : 0;
                 const size_t cc0 = conversations.size();
+                // 20.2: park_current returns true when it skipped the park too; the live conversation as before it, to see
+                // whether the cache holds it now
+                me::ElasticSeq0 x0 = el_seq0((size_t) b);
+                x0.on = true;
+                x0.held_by_slot = x0.live && el_held_by_slot((size_t) b);
+                const std::vector<int32_t> live0 = x0.live ? live : std::vector<int32_t>{};
+                const std::vector<ImgKey> imgs0 = x0.live ? live_imgs : std::vector<ImgKey>{};
+                const bool cvec0 = cvec_cached;
                 if (!park_current(0)) {
                     std::fprintf(stderr, "strata batch: elastic: slot %d's conversation not moved into sequence 0: parking the live "
                                          "one failed (%s)\n", b, err.c_str());
                     err.clear();
+                    return false;
+                }
+                const int64_t cached0 = x0.live && conversations.enabled() ? conversations.best(live0, imgs0, cvec0).tokens : 0;
+                if (!me::elastic_seq0_move_keeps_live(x0, (int64_t) live0.size(), cached0)) {
+                    std::fprintf(stderr, "strata batch: elastic: slot %d's conversation not moved into sequence 0: the live one (%zu "
+                                         "tokens, newer) was not parked (the park was skipped; the cache holds %lld of it)\n", b,
+                                 live0.size(), (long long) cached0);
                     return false;
                 }
                 const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

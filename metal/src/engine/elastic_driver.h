@@ -148,6 +148,15 @@ inline bool elastic_seq0_may_take(const ElasticSeq0& x) {
     return x.on && (!x.live || x.live_used < x.slot_idle_since || x.cache_parks || x.held_by_slot);
 }
 
+/// After the move's park (20.2): the copy into sequence 0 goes ahead only when it loses no newer conversation.
+/// park_current returns true when it skipped the park as well (make_room, the RAM admission, the RAM floor after the
+/// capture, bad_alloc), so `cache_parks` (the cache wants it) does not say it was kept: the cache must now hold it, its
+/// best match all of it but at most the last token (`cached_tokens` of `live_tokens`).  x is as before the park.
+inline bool elastic_seq0_move_keeps_live(const ElasticSeq0& x, int64_t live_tokens, int64_t cached_tokens) {
+    if (!x.on) return false;
+    if (!x.live || x.live_used < x.slot_idle_since || x.held_by_slot) return true;
+    return cached_tokens >= live_tokens - 1;
+}
 
 /// macOS's cumulative swap-outs (host_statistics64), logged in SLOTS lines, not counted as pressure (6.2 step 0).
 inline uint64_t elastic_swapouts() {

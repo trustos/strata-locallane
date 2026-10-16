@@ -944,6 +944,34 @@ int main() {
         const ElasticSettings st = ElasticSettings::from_env();
         check(st.own_file, "(n15) the default: STRATA_METAL_SLOTS_OWN_FILE on (0 reads arena_avail as before)", 0);
     }
+    // (o) B3's move after a skipped park (20.2).  park_current returns true when it skipped the park as well (make_room,
+    // the RAM admission or floor, bad_alloc): the copy into sequence 0 may go ahead only when it loses no newer
+    // conversation - nothing was live, the live one is older than the slot's, another slot holds it, or the cache now
+    // holds it (its best match all of it but at most the last token, the reuse rule)
+    {
+        ElasticSeq0 x;
+        x.on = true;
+        x.live = true;
+        x.live_used = 200;         // a request's DONE after the slot's turn ended
+        x.slot_idle_since = 100;
+        x.cache_parks = true;      // what made it rank 3
+        check(elastic_seq0_move_keeps_live(x, 1500, 1499) && elastic_seq0_move_keeps_live(x, 1500, 1500),
+              "(o1) live newer, the park stored it (1499 or 1500 of 1500): the move goes ahead", 0);
+        check(!elastic_seq0_move_keeps_live(x, 1500, 0), "(o2) live newer, the park skipped (nothing cached): no move, rank 4", 0);
+        check(!elastic_seq0_move_keeps_live(x, 1500, 1200), "(o3) live newer, only an older shorter entry (1200): no move", 0);
+        ElasticSeq0 y = x;
+        y.live = false;
+        check(elastic_seq0_move_keeps_live(y, 0, 0), "(o4) nothing live: the move loses nothing", 0);
+        y = x;
+        y.live_used = 50;
+        check(elastic_seq0_move_keeps_live(y, 1500, 0), "(o5) the live one older than the slot's: the move goes ahead", 0);
+        y = x;
+        y.held_by_slot = true;
+        check(elastic_seq0_move_keeps_live(y, 1500, 0), "(o6) another slot holds the live one: the move goes ahead", 0);
+        y = x;
+        y.on = false;
+        check(!elastic_seq0_move_keeps_live(y, 1500, 1500), "(o7) STRATA_METAL_SLOTS_MOVE0=0: never", 0);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
