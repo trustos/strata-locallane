@@ -97,6 +97,9 @@ public:
     Buffer try_alloc(size_t bytes, bool zero);
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     void free(Buffer& b);
+    // the buffer's pages discarded now (setPurgeableState: Empty), for a free that should give the memory back at once;
+    // its contents are gone.  Elastic slots' self-test (METAL_ELASTIC_B_SPEC.md 13.2 X2) measures it against a plain free
+    void purge(const Buffer& b);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
     // times over; commits and waits.  Returns the GPU time (GPUEndTime - GPUStartTime) in seconds.

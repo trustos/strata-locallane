@@ -230,7 +230,7 @@ public:
     int slots_present() const;
     bool owner_absent(const strata::core::SessionState* ss) const;   // the session of a slot not present (R12)
     int slot_add(int q, std::string& err);      // 1 added, 0 no memory (Metal refused), -1 an error
-    int slot_retire(int q, std::string& err);   // 1 retired, -1 an error
+    int slot_retire(int q, std::string& err, bool purge = false);   // 1 retired, -1 an error (purge: pages discarded first)
     bool slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err);   // the reading + elastic_plan (in: the cache, idle, us)
     int64_t prompt_piece_rows() const;   // window_prompt_chunk
     int64_t prompt_piece_min() const;    // window_prompt_min_rows
@@ -398,7 +398,7 @@ private:
     bool refusing_ = false;    // the refusal is logged once per streak
     void sim_read();
     bool fill_seq(Seq& s, bool run_time, int refuse_k);   // init_slots' buffers in its order (run_time: try_alloc, no clear)
-    void free_seq(Seq& s);
+    void free_seq(Seq& s, bool purge = false);
     void zero_seq_state(Seq& s);   // what is read before it is written: GDN states, both histories, PLE history, tails, dead; hp 0
     RowBind rb_[MAXT];                         // vectors sized once in init_slots (36/12), never resized afterwards
     bool slots_asked_ = false;                 // init_slots ran (once only, whatever it allocated)

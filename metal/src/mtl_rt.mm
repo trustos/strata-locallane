@@ -213,6 +213,10 @@ Buffer Context::wrap(void* p, size_t bytes) {
     return r;
 }
 
+void Context::purge(const Buffer& b) {
+    if (b.handle) [(__bridge id<MTLBuffer>) b.handle setPurgeableState:MTLPurgeableStateEmpty];
+}
+
 void Context::free(Buffer& b) {
     if (b.handle) {
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;

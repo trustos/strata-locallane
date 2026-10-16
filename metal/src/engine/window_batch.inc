@@ -275,10 +275,10 @@ bool Window::fill_seq(Seq& s, bool run_time, int refuse_k) {
     return ok;
 }
 
-void Window::free_seq(Seq& x) {
+void Window::free_seq(Seq& x, bool purge) {
     for (auto* v : {&x.gst, &x.ghist[0], &x.ghist[1], &x.kq, &x.vq, &x.ksc, &x.vsc, &x.tail, &x.dead, &x.pooled})
-        for (auto& b : *v) if (b.handle) cx_->free(b);
-    if (x.pleHist.handle) cx_->free(x.pleHist);
+        for (auto& b : *v) if (b.handle) { if (purge) cx_->purge(b); cx_->free(b); }
+    if (x.pleHist.handle) { if (purge) cx_->purge(x.pleHist); cx_->free(x.pleHist); }
 }
 
 void Window::zero_seq_state(Seq& s) {
@@ -396,17 +396,17 @@ int Window::slot_add(int q, std::string& err) {
     return 1;
 }
 
-int Window::slot_retire(int q, std::string& err) {
+int Window::slot_retire(int q, std::string& err, bool purge) {
     if (!elastic_) { err = kNotElastic; return -1; }
     if (bpending_) { err = kBatchPending; return -1; }
     if (q < 1 || q > n_slots()) { err = "metal window: slot_retire: no slot sequence " + std::to_string(q) + " (1.." + std::to_string(n_slots()) + ")"; return -1; }
     if (!present(q)) { err = "metal window: slot_retire: sequence " + std::to_string(q) + " is absent"; return -1; }
     const double gb = 1e9;
     const uint64_t live0 = cx_->live();
-    free_seq(*seqs_[(size_t) q - 1]);   // the command buffers are synchronous: no window holds these buffers now
+    free_seq(*seqs_[(size_t) q - 1], purge);   // the command buffers are synchronous: no window holds these buffers now
     seqs_[(size_t) q - 1].reset();
-    std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d) retired (%.3f GB); present %d of %d, live %.2f GB\n", q - 1, q,
-                 (double) (live0 - cx_->live()) / gb, slots_present(), n_slots(), (double) cx_->live() / gb);
+    std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d) retired (%.3f GB%s); present %d of %d, live %.2f GB\n", q - 1, q,
+                 (double) (live0 - cx_->live()) / gb, purge ? ", pages purged first" : "", slots_present(), n_slots(), (double) cx_->live() / gb);
     return 1;
 }
 
@@ -1795,11 +1795,20 @@ int Window::selftest() {
             for (int q = Pn + 1; q <= n - 2; ++q) rows.push_back(q);
             std::string e;
             d = bsteps(rows, 3);
-            const int r = d.empty() ? slot_retire(n - 1, e) : -1;
-            const std::string d2 = d.empty() ? bsteps(rows, 3) : "";
-            ok(d.empty() && r == 1 && d2.empty() && !present(n - 1),
+            double a0 = 0, a1 = 0, a2 = 0;
+            const double f0 = foot(a0);
+            const int r = d.empty() ? slot_retire(n - 1, e, true) : -1;   // against X1's plain free: the pages purged first
+            const double f1 = foot(a1);
+            const std::string d2 = d.empty() ? bsteps(rows, 1) : "";
+            sleep_s(1.0);
+            const double f2 = foot(a2);
+            const std::string d3 = d2.empty() ? bsteps(rows, 2) : "";
+            std::fprintf(stderr, "strata metal: self-test: X2: a retire with the pages purged first: footprint %.2f -> %.2f GB at once -> %.2f GB "
+                                 "1 s later; available %.2f -> %.2f -> %.2f GB\n", f0 / gb, f1 / gb, f2 / gb, a0 / gb, a1 / gb, a2 / gb);
+            ok(d.empty() && r == 1 && d2.empty() && d3.empty() && !present(n - 1),
                "X2: S=" + std::to_string(rows.size()) + " [" + list(rows) + "], 3 windows, slot_retire(" + std::to_string(n - 1) +
-                   ") between, 3 more: every row's token and logits equal the reference" + (d.empty() ? "" : ": " + d) + (d2.empty() ? "" : ": " + d2) +
+                   ") between (pages purged), 3 more: every row's token and logits equal the reference" + (d.empty() ? "" : ": " + d) +
+                   (d2.empty() ? "" : ": " + d2) + (d3.empty() ? "" : ": " + d3) +
                    (r == 1 ? "" : " (retire: " + e + ")"));
         }
         // X3. add slot n back: try_alloc, the state zeroed, the K/V not cleared
@@ -1892,6 +1901,7 @@ int Window::selftest() {
             sim_write("keep_gb -1\n");
             const int r3 = slot_add(q, e);   // the back-off is the ledger's (addable 0); slot_add itself makes the slot
             tp[(size_t) q] = -1;
+            refused_ms_ = -1;   // the back-off ends here for the rest of the test (X6 reads addable)
             ok(r0 == 1 && r1 == 0 && same1 && r2 == 0 && same2 && room && in.backoff && pl.addable == 0 && r3 == 1 && zero_state(q) &&
                    state_hash(0) == h0 && state_hash(1) == h1,
                "X7: refuse_alloc 1 and 100: slot_add 0, the slot absent, live() unchanged; the ledger's back-off (addable 0); then "
