@@ -469,6 +469,214 @@ int main() {
             check(y.made == 0 && y.bind == 2 && y.cache == fl, "(h) a 50 GB mapped n-gram table: the resident cap binds, no slot, the floor", y.room);
         }
     }
+    // (i) elastic slots, step B (STRATA_METAL_SLOTS_ELASTIC=1, elastic_plan; docs/METAL_ELASTIC_B_SPEC.md 5, 6, 13.2): the
+    // run-time ledger on the live engine's shape of (h): 45.99 GB of Metal buffers and 15.81 GB held before any slot,
+    // Q2_0 wrapped (38.51 GB), 1.987 GB a slot, 8 the cap, keep 20.6 (or the stand-in 42.6), n-gram 0.5, margin 1.0,
+    // A2's floor 2048 MiB, --conversation-cache-mib 16384.  A reading holds what is held: each present slot adds its
+    // bytes to the live Metal bytes and to the footprint, and the cache's held bytes to the footprint.
+    {
+        const double per = 1.987 * kGB, wlv = 38.51 * kGB, fl = 2048.0 * 1048576.0, cmax = 16384.0 * 1048576.0;
+        auto reading = [&](double avail, int present, double budget, double held, int idle) {
+            ElasticIn in;
+            in.m.phys = 137.4 * kGB;
+            in.m.working_set = 128.8 * kGB;
+            in.m.available = avail * kGB;
+            in.m.proc_footprint = 15.81 * kGB + present * per + held * kGB;
+            in.live = 45.99 * kGB + present * per;
+            in.wrapped = wlv;
+            in.per = per;
+            in.present = present;
+            in.range = 8;
+            in.idle = idle;
+            in.cc_budget = budget * kGB;
+            in.cc_held = held * kGB;
+            in.cc_floor = fl;
+            in.cc_max = cmax;
+            return in;
+        };
+        auto near = [](double bytes, double gb, double tol_gb) { return std::fabs(bytes - gb * kGB) <= tol_gb * kGB; };
+        // i1: 5.5 row 1 - after start under the stand-in keep: 4 of 8 made, the cache A2 gave (3.96 GB), nothing held
+        {
+            ElasticIn in = reading(48.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            check(near(p.slack, 0, 0.05) && near(p.room, 1.81, 0.02) && p.addable == 0 && !p.withdraw && !p.deficit && p.retire == 0 &&
+                      p.bind == 0 && near(p.free, 3.96, 0.01),
+                  "(i1) after start, stand-in keep: slack 0, room 1.81, addable 0, no withdraw, no retire", p.room);
+        }
+        // i2: row 2 - the VM stops (+22 GB): 4 can be added; each add leaves the cache its 3.96 GB; after the 4, T = 17.0
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            bool ok = p.addable == 4 && near(p.slack, 22.0, 0.05) && near(p.room, 23.81, 0.02);
+            double avail = 70.06;
+            for (int k = 0; k < 4; ++k) {   // one admission at a time: the add's budget, then the slot is held
+                ElasticIn a = reading(avail, 4 + k, 3.96, 0, 4);
+                a.m.keep_gb = 42.6;
+                const ElasticPlan pa = elastic_plan(a);
+                const ElasticAdd ad = elastic_add(a, pa);
+                ok = ok && pa.addable >= 1 && ad.evict == 0 && near(ad.budget_to, 3.96, 0.001);
+                avail -= per / kGB;
+            }
+            ElasticIn after = reading(avail, 8, 3.96, 0, 8);
+            after.m.keep_gb = 42.6;
+            const ElasticPlan pf = elastic_plan(after);
+            check(ok && pf.addable == 0 && near(pf.grow_to, 17.0, 0.05) && pf.grow_to <= cmax,
+                  "(i2) +22 GB: addable 4, each add keeps the cache's 3.96 GB, then T = 17.0 GB", pf.grow_to);
+        }
+        // i3: row 3 - the real VM beside 8 slots (5 running, 3 idle), the default keep, 7.1 GB available, the cache at
+        // 4.29 GB holding 3.0: withdraw to 3.0; the gate opens on the second reading 1 s later; retire 3, one per plan;
+        // then nothing left at -9.0 and no admission
+        {
+            ElasticIn in = reading(7.1, 8, 4.29, 3.0, 3);
+            ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            bool ok = near(p.free, -15.0, 0.05) && near(p.slack, -16.3, 0.05) && p.withdraw && near(p.budget_to, 3.0, 0.001) &&
+                      near(p.slack_w, -15.0, 0.05) && p.deficit && p.evict == 0 && p.retire == 1 && p.retire_need == 3 &&
+                      p.addable == 0 && !g.feed(p, 0.0) && g.feed(p, 1.0);
+            double avail = 7.1, budget = p.budget_to / kGB;
+            int present = 8, idle = 3, retired = 0;
+            for (int tick = 2; tick < 10 && idle > 0; ++tick) {
+                if (p.retire != 1) { ok = false; break; }
+                --present; --idle; ++retired; avail += per / kGB;   // the retire's memory back (read at the next tick)
+                p = elastic_plan(reading(avail, present, budget, 3.0, idle));
+                ok = ok && !p.withdraw && g.feed(p, (double) tick);
+            }
+            check(ok && retired == 3 && p.nothing_left && p.retire == 0 && near(p.slack, -9.04, 0.05) && p.addable == 0,
+                  "(i3) the VM beside 8: withdraw to 3.0, the gate on the 2nd reading, 3 retired one per plan, then nothing left", p.slack);
+        }
+        // i4: slack -0.5 - the withdraw clears it, the gate stays closed, nothing is retired
+        {
+            ElasticIn in = reading(48.06 - 0.5, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            check(near(p.slack, -0.5, 0.01) && p.withdraw && near(p.budget_to, 3.46, 0.01) && !p.deficit && p.retire == 0 &&
+                      !g.feed(p, 0) && !g.feed(p, 5),
+                  "(i4) slack -0.5: withdraw only (to 3.46), the gate closed", p.budget_to);
+        }
+        // i5: the gate - a deficit at 0, 0.5 and 1.1 s opens on the third reading; a reading without one resets it
+        {
+            ElasticPlan d;
+            d.deficit = true;
+            ElasticPlan none;
+            ElasticGate g;
+            const bool a = !g.feed(d, 0.0) && !g.feed(d, 0.5) && g.feed(d, 1.1);
+            ElasticGate h;
+            const bool b = !h.feed(d, 0.0) && !h.feed(none, 0.6) && !h.feed(d, 1.2) && !h.feed(d, 2.1) && h.feed(d, 2.3);
+            check(a && b, "(i5) the gate: two deficit readings >= 1 s apart; a reading without one resets the count", 0);
+        }
+        // i6: no flap - after a retire at any deficit that opened the gate, the room is under a slot + 1 GB: addable 0
+        {
+            bool ok = true;
+            for (double D = 1.01; D <= 20.0; D += 0.01) {
+                ElasticIn x = reading(20.61 + 1.5 - D, 6, 0, 0, 2);   // free = -D (the RAM term binds)
+                x.cc_floor = 0;   // no cache: the floor does not hide the room
+                x.cc_max = 0;
+                const ElasticPlan p = elastic_plan(x);
+                if (!(p.deficit && p.retire == 1)) { ok = false; break; }
+                ElasticIn after = x;
+                after.present = 5;
+                after.idle = 1;
+                after.live -= per;
+                after.m.proc_footprint -= per;
+                after.m.available += per;
+                ok = ok && elastic_plan(after).addable == 0;
+            }
+            check(ok, "(i6) after a retire at a deficit of 1.01..20 GB: addable 0 (no flap)", 0);
+        }
+        // i7: WARN with room to spare - addable 0, the gate opens on one reading, an idle slot retires
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 2);
+            in.m.keep_gb = 42.6;
+            in.level = 2;
+            const ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            check(p.addable == 0 && p.warn && g.feed(p, 0) && p.retire == 1 && p.retire_need == 2 && !p.withdraw,
+                  "(i7) level 2, ample room: addable 0, the gate open on one reading, the idle slots retire", p.room);
+        }
+        // i8: CRITICAL, cc_mmap - the floor is 0 for the plan: evict to the floor, retire the idle slots, then (none
+        // idle) the floor goes too, down to the pinned bytes
+        {
+            ElasticIn in = reading(7.1 + 3 * 1.987, 5, 3.0, 3.0, 0);
+            in.level = 4;
+            in.cc_mmap = true;
+            ElasticPlan p = elastic_plan(in);
+            const bool a = p.warn && near(p.evict, 3.0 - fl / kGB, 0.001) && p.retire == 0 && near(p.evict_floor, fl / kGB, 0.001) &&
+                           p.nothing_left;
+            in.cc_pinned = 0.5 * kGB;
+            p = elastic_plan(in);
+            const bool b = near(p.evict_floor, fl / kGB - 0.5, 0.001);
+            ElasticIn idle = reading(7.1, 8, 3.0, 3.0, 3);
+            idle.level = 4;
+            idle.cc_mmap = true;
+            p = elastic_plan(idle);
+            const bool c = p.retire == 1 && p.retire_need == 3 && p.evict_floor == 0 && near(p.evict, 3.0 - fl / kGB, 0.001);
+            check(a && b && c, "(i8) level 4: evict to the floor, retire the idle, then the floor to the pinned bytes", fl);
+        }
+        // i9: cc_mmap off and on - off: no eviction, retire at once; on: the eviction first, which may clear the deficit
+        {
+            ElasticIn in = reading(20.61 + 1.5 - 3.0, 6, 6.0, 6.0, 2);   // free -3.0, nothing unfilled
+            const ElasticPlan off = elastic_plan(in);
+            in.cc_mmap = true;
+            const ElasticPlan on = elastic_plan(in);
+            in.m.available -= 5.0 * kGB;   // free -8.0: the eviction (3.85 above the floor) does not clear it
+            const ElasticPlan on2 = elastic_plan(in);
+            check(off.evict == 0 && off.retire == 1 && near(on.evict, 3.0, 0.001) && on.retire == 0 && near(on2.evict, 6.0 - fl / kGB, 0.001) &&
+                      on2.retire == 1 && on2.retire_need == 2,
+                  "(i9) MMAP off: retire at once; on: evict first (3.0 clears it; at -8.0 3.85 does not, then retire)", on2.evict);
+        }
+        // i10: Us - 2 present slots with 10K and 60K cells touched, the rest promised
+        {
+            const double us = elastic_untouched(per, 10000) + elastic_untouched(per, 60000);
+            ElasticIn in = reading(30.0, 2, 0, 0, 0);
+            const ElasticPlan p0 = elastic_plan(in);
+            in.us = us;
+            const ElasticPlan p1 = elastic_plan(in);
+            check(near(us, 2 * 1.987 - (0.2645 + 0.975), 0.002) && near(p0.free_ram - p1.free_ram, us / kGB, 1e-9) &&
+                      near(p0.free_anon - p1.free_anon, us / kGB, 1e-9) && p1.free_res == p0.free_res,
+                  "(i10) Us for 10K and 60K cells: 2 x 1.987 - (0.2645 + 0.975) GB, off the RAM and anonymous terms", us);
+        }
+        // i11: a sweep - available 20..80 GB, held 0..budget, 0..8 present, 0..present idle, levels 1/2/4, mmap off/on
+        {
+            bool ok = true;
+            int cases = 0;
+            for (int level : {1, 2, 4})
+                for (int mm = 0; mm < 2; ++mm)
+                    for (int present = 0; present <= 8; ++present)
+                        for (int idle = 0; idle <= present; idle += std::max(1, present / 3))
+                            for (double budget : {0.0, 2.15, 4.29, 17.18})
+                                for (double held = 0; held <= budget + 1e-9; held += std::max(0.5, budget / 4)) {
+                                    int prev_addable = 1 << 20;
+                                    for (double av = 80.0; av >= 20.0; av -= 0.25) {
+                                        ElasticIn in = reading(av, present, budget, held, idle);
+                                        in.level = level;
+                                        in.cc_mmap = mm == 1;
+                                        in.cc_pinned = held / 3 * kGB;
+                                        const ElasticPlan p = elastic_plan(in);
+                                        const double Fl = std::min(fl, std::max(cmax, budget * kGB)), Fp = level >= 4 ? 0.0 : Fl;
+                                        ++cases;
+                                        ok = ok && p.addable >= 0 && p.addable <= 8 - present && p.retire_need <= idle && p.retire <= 1 &&
+                                             p.addable <= prev_addable && p.grow_to >= Fl - 1 && p.grow_to <= std::max(cmax, budget * kGB) + 1;
+                                        if (budget > 0) ok = ok && p.budget_to <= budget * kGB + 1 && (p.budget_to >= std::min(Fp, budget * kGB) - 1 || held * kGB >= p.budget_to);
+                                        ok = ok && (p.slack_end >= -in.retire_hyst - 1 || p.retire_need == idle || level >= 2);
+                                        ok = ok && p.evict + p.evict_floor <= held * kGB - in.cc_pinned + 1;
+                                        if (level >= 2) ok = ok && p.addable == 0;
+                                        prev_addable = p.addable;
+                                    }
+                                }
+            check(ok, "(i11) sweep: addable <= absent and falls with memory, retires <= idle, budgets in range, the plan clears or no idle is left",
+                  (double) cases);
+        }
+        // the back-off after a real refusal: addable 0 whatever the room
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            in.backoff = true;
+            check(elastic_plan(in).addable == 0, "(i) a refusal's back-off: addable 0 with room for 4", 0);
+        }
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
