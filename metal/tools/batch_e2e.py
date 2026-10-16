@@ -2121,7 +2121,7 @@ STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictur
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
           "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
-          "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 420}
+          "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360}
 
 
 def main() -> None:
