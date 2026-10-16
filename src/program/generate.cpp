@@ -10033,6 +10033,12 @@ int main(int argc, char** argv) {
         const bool el_move0_on = [] { const char* v = std::getenv("STRATA_METAL_SLOTS_MOVE0"); return !(v && v[0] == '0'); }();
         std::function<bool(int)> el_move0;
         me::ElasticGate el_gate;
+        // B4 (STRATA_METAL_CC_MMAP=1, 5.3, 5.4, 6.2 step 2): the cache's memory comes from mmap, so an eviction gives it
+        // back to macOS; then pressure evicts before it retires, an add may take parked bytes above the floor, and the
+        // budget grows back.  Without it none of these run (a withdrawn budget stays withdrawn)
+        const bool el_cc_mmap = strata::core::conversation_segments_mmap();
+        me::ElasticGrow el_grow;
+        long long el_evicted = 0, el_grown = 0;
         double el_last_tick = -1e300;
         long long el_added = 0, el_retired = 0;
         int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1;
@@ -10115,6 +10121,8 @@ int main(int argc, char** argv) {
                 in.cc_held = (double) conversations.bytes();
                 in.cc_floor = el_set.cc_floor_mib * el_mib;
                 in.cc_max = el_cc_max;
+                in.cc_pinned = (double) conversations.pinned_bytes();
+                in.cc_mmap = el_cc_mmap;   // B4: the room counts parked bytes above the floor; steps 2 and 5.3 evict
             }
             std::string e;
             if (me::window_slot_room(in, p, e)) return true;
@@ -10124,10 +10132,11 @@ int main(int argc, char** argv) {
         auto el_line = [&](const me::ElasticIn& in, const me::ElasticPlan& p, int pressure) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
-                        "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d\n", mask, p.addable,
-                        (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib), (long long) (in.cc_held / el_mib),
-                        in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired, (unsigned long long) me::elastic_swapouts(),
-                        (long long) std::floor(p.free / el_mib), (long long) std::floor(in.m.available / el_mib), p.bind);
+                        "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d evicted=%lld grown=%lld\n", mask,
+                        p.addable, (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib),
+                        (long long) (in.cc_held / el_mib), in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired,
+                        (unsigned long long) me::elastic_swapouts(), (long long) std::floor(p.free / el_mib),
+                        (long long) std::floor(in.m.available / el_mib), p.bind, el_evicted, el_grown);
             std::fflush(stdout);
             el_said_mask = mask;
             el_said_addable = p.addable;
@@ -10149,12 +10158,36 @@ int main(int argc, char** argv) {
             sl.ids.clear();
             sl.checks.clear();
             ++el_retired;
+            el_grow.cut(el_now());   // B4 (5.4): no growth within CC_GROW_QUIET_S of a retire
             static const char* const rank_txt[5] = {"", "it held nothing", "its conversation is held elsewhere",
                                                     "its conversation moved into sequence 0", "its conversation was held only there"};
             const int rk = x.rank == 3 && !moved ? 4 : x.rank;
             std::fprintf(stderr, "strata batch: slot %d retired (%s, site %c; idle %.1f s, rank %d: %s%s); %d present\n", b, why, site, x.idle_s,
                          x.rank, rank_txt[std::clamp(rk, 1, 4)], x.rank == 3 && !moved ? " - the move failed" : "",
                          me::window_slots_present());
+            return true;
+        };
+        // B4 (6.2 step 2, 5.3; STRATA_METAL_CC_MMAP only): evict `bytes` of parked conversations, the oldest unpinned
+        // first - the budget lowered to what is held less them (the plan keeps that at the floor or above, at CRITICAL at
+        // the pinned bytes).  Their memory leaves the process at once (munmap), which the next reading shows.  Whole
+        // conversations go, so the last one may take the held bytes a little below the target
+        auto el_evict = [&](double bytes, const char* why, const me::ElasticIn& in) -> bool {
+            if (!el_cc_mmap || !conversations.enabled() || bytes <= 0) return false;
+            const size_t held = conversations.bytes(), n0 = conversations.size(), b0 = conversations.budget();
+            const size_t mapped0 = strata::core::conversation_segments_mapped();
+            const auto sb = conversations.set_budget((size_t) std::max(0.0, (double) held - bytes));
+            el_grow.cut(el_now());
+            if (sb.freed == 0) return sb.budget != b0;
+            el_evicted += (long long) (n0 - conversations.size());   // conversations, for the SLOTS line
+            me::ElasticIn in2;
+            me::ElasticPlan p2;
+            const bool read2 = el_read(0, in2, p2);
+            std::fprintf(stderr, "strata batch: elastic: the conversation cache evicted %zu conversations, %.0f MiB (%s; asked %.0f MiB; "
+                                 "held %.0f -> %.0f MiB, budget %.0f -> %.0f MiB, mapped %.0f -> %.0f MiB): footprint %.2f -> %.2f GB, "
+                                 "available %.2f -> %.2f GB\n", n0 - conversations.size(), sb.freed / el_mib, why, bytes / el_mib,
+                         held / el_mib, conversations.bytes() / el_mib, b0 / el_mib, sb.budget / el_mib, mapped0 / el_mib,
+                         strata::core::conversation_segments_mapped() / el_mib, in.m.proc_footprint / 1e9,
+                         (read2 ? in2.m.proc_footprint : 0.0) / 1e9, in.m.available / 1e9, (read2 ? in2.m.available : 0.0) / 1e9);
             return true;
         };
         // the tick (6.1, 6.2).  now: BROOM (outside the rate limit, a SLOTS line always); protect: site c's BYIELD slot
@@ -10176,13 +10209,29 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: elastic: the conversation cache's budget withdrawn %.0f -> %.0f MiB (held %.0f MiB, "
                                      "free %.2f GB, site %c)\n", before / el_mib, sb.budget / el_mib, in.cc_held / el_mib, p.free / 1e9, site);
                 changed = true;
+                el_grow.cut(t);
             }
-            // 2. (B4) evictions give nothing back without STRATA_METAL_CC_MMAP: skipped.  3. retire one idle slot per tick
-            // once the gate holds (two deficit readings 1 s apart, or WARN); 4. none idle: admissions stop (addable 0)
+            // 2. (B4, STRATA_METAL_CC_MMAP) once the gate holds (two deficit readings 1 s apart, or WARN): evict parked
+            // conversations above the floor, the oldest unpinned first (every site: it touches no slot and no sequence),
+            // then read again.  Without the switch an eviction gives nothing back: skipped.  3. retire one idle slot per
+            // tick if the gate still holds; 4. none idle: admissions stop (addable 0).  At CRITICAL with no idle slot left
+            // (MMAP only), the floor goes too, down to the pinned bytes
             const bool open = el_gate.feed(p, t);
+            if (open && in.cc_mmap && p.evict > 0) {
+                char why[48];
+                std::snprintf(why, sizeof why, "pressure, site %c", site);
+                if (el_evict(p.evict, why, in)) {
+                    changed = true;
+                    if (!el_read(me::elastic_retirable(v, el_set.retire_min_idle_s), in, p)) return;
+                }
+            }
             if (open && p.retire > 0) {
                 const int b = me::elastic_pick(v, el_set.retire_min_idle_s, 4);
                 if (b >= 0) changed = el_retire(b, "pressure", site, v[(size_t) b]) || changed;
+            } else if (open && in.cc_mmap && p.evict_floor > 0) {
+                char why[48];
+                std::snprintf(why, sizeof why, "critical: the floor, site %c", site);
+                changed = el_evict(p.evict_floor, why, in) || changed;
             } else if (open && p.nothing_left) {
                 if (!el_nothing_said)
                     std::fprintf(stderr, "strata batch: elastic: pressure with every remaining slot running: %.2f GB beside the keep "
@@ -10192,6 +10241,21 @@ int main(int argc, char** argv) {
                 if (p.normal) el_nothing_said = false;
                 const int b = me::elastic_pick_idle(v, el_set);   // idleness alone: ranks 1-2 after IDLE_S
                 if (b >= 0) changed = el_retire(b, "idle", site, v[(size_t) b]) || changed;
+            }
+            // B4 (5.4, MMAP only): the budget grows back to T after CC_GROW_S of room on every reading, at NORMAL, and
+            // CC_GROW_QUIET_S after the last withdraw, eviction, retire or add's cut (a budget only: no memory moves)
+            if (!changed && in.cc_mmap && conversations.enabled()) {
+                const double g = el_grow.feed(t, in.cc_budget, p.grow_to, in.level, el_set.cc_grow_s, el_set.cc_grow_quiet_s,
+                                              256.0 * el_mib);
+                if (g > 0) {
+                    const size_t before = conversations.budget();
+                    const auto sb = conversations.set_budget((size_t) g);
+                    ++el_grown;
+                    std::fprintf(stderr, "strata batch: elastic: the conversation cache's budget grown back %.0f -> %.0f MiB (of %.0f asked; "
+                                         "held %.0f MiB, free %.2f GB, %d absent, site %c)\n", before / el_mib, sb.budget / el_mib,
+                                 el_cc_max / el_mib, in.cc_held / el_mib, p.free / 1e9, std::max(0, in.range - in.present), site);
+                    changed = true;
+                }
             }
             if (changed) el_read(0, in, p);
             const int pressure = open ? 1 : 0;
@@ -10208,7 +10272,17 @@ int main(int argc, char** argv) {
             me::ElasticPlan p;
             int r = 0;
             std::string e;
-            if (el_read(me::elastic_retirable(v, el_set.retire_min_idle_s), in, p) && p.addable >= 1) r = me::window_slot_add(b + 1, e);
+            bool evicted = false;
+            if (el_read(me::elastic_retirable(v, el_set.retire_min_idle_s), in, p) && p.addable >= 1) {
+                // B4 (5.3, MMAP only): the room counted parked bytes above the floor; the ones the slot needs go first
+                if (in.cc_mmap && conversations.enabled()) {
+                    const me::ElasticAdd a0 = me::elastic_add(in, p);
+                    char why[48];
+                    std::snprintf(why, sizeof why, "slot %d's add", b);
+                    evicted = a0.evict > 0 && el_evict(a0.evict, why, in);
+                }
+                r = me::window_slot_add(b + 1, e);
+            }
             if (r == 1) {
                 ++el_added;
                 el_idle_since[(size_t) b] = el_now();
@@ -10219,7 +10293,8 @@ int main(int argc, char** argv) {
                     if (a.budget_to < in.cc_budget) {
                         const auto sb = conversations.set_budget((size_t) std::max(0.0, a.budget_to));
                         cut = "; the conversation cache's budget " + std::to_string((long long) (in.cc_budget / el_mib)) + " -> " +
-                              std::to_string((long long) (sb.budget / el_mib)) + " MiB";
+                              std::to_string((long long) (sb.budget / el_mib)) + " MiB" + (evicted ? " (parked ones evicted first)" : "");
+                        el_grow.cut(el_now());   // B4 (5.4)
                     }
                 }
                 std::fprintf(stderr, "strata batch: slot %d added at its %s (room %.2f GB before it)%s; %d present\n", b,
@@ -10247,6 +10322,10 @@ int main(int argc, char** argv) {
                                  "TICK_MS %.0f, the cache's floor %.0f MiB of %.0f asked\n", me::window_slots_present(), o.batch,
                          el_set.idle_s, el_set.retire_min_idle_s, el_set.keep_present, el_set.tick_ms, el_set.cc_floor_mib,
                          el_cc_max / el_mib);
+            if (el_cc_mmap)
+                std::fprintf(stderr, "strata batch: elastic: the conversation cache's memory from mmap (STRATA_METAL_CC_MMAP=1): pressure "
+                                     "evicts parked conversations above the floor before it retires a slot, and the budget grows back "
+                                     "after %.0f s of room (%.0f s after a cut)\n", el_set.cc_grow_s, el_set.cc_grow_quiet_s);
         }
 #endif
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
