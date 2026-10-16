@@ -477,3 +477,68 @@ acceptance check. Step 7 needs the canaries.
   1,196-1,231 later). The two warm pairs give +4.3% (on first) and +3.9% (off first). Beside decoders, the pairs give
   +12.8%, +3.1% and +4.8%, and the slots' longest stalls are not longer.
 - **Logs:** `agent-sdk-mvp/logs/strata/rounds/read-r1-{check,check-mixed,parity,ab}/`.
+
+## 9. R2a results (2026-10-16)
+
+- **What.** During a prompt read, the draft (MTP) layer skips the prompt rows no draft can read. A draft at cell c
+  reads the cells [c - 2,050, c], and it drafts only at or past the prompt's last row, or past a checkpoint that a
+  later request resumes at. So the layer keeps the last 2,114 rows (2,050 + CUDA's 64-cell margin) before three
+  places: the prompt's end, each checkpoint the read saves at a cut (root, message, turn, pin), and the periodic
+  checkpoint (the first chunk end at or past `pp_next_check`). Each bound is rounded down to a multiple of 4. CUDA's
+  `MtpDrafter::prefill` already skips this way (`first_needed`); Metal's branch did not.
+- **Built (opt-in `STRATA_METAL_MTP_PREFILL_WINDOW=1`; unset = today's engine).** mb-read `da8d8df`, plus `a282336`.
+  - `metal/src/engine/mtp_window.h` holds the rule. `Window::mtp_prefill` skips whole groups of today's 8-row
+    grouping, so the rows it keeps have the same K/V bytes.
+  - The driver tells the window the cut checkpoints and the next periodic one: `window_mtp_keep` and
+    `window_mtp_next_check`, two Metal blocks in `generate.cpp`. `mtp.cpp`'s Metal call passes `prompt_len_`.
+  - `a282336`: with the opt-in `--prompt-cache-tail`, every row is computed. Its checkpoint can land at any chunk end
+    near the prompt's end. The daily config does not use it, and with it off the binary is the one measured here.
+- **The saving, sized from `full=false`.** `mtp_prefill` runs `mtp_encode` with `full=false`: the host embedding
+  rows, the input projections, the k/v/indexer GEMVs and `qsa_prep`, with no attention and no experts. That is the
+  profile's "drafter rows", 88-97 ms per 2,048-row piece. A 20K read from 0 computes 4,241 of its 20,000 rows: 2,120
+  before the periodic checkpoint at 16,384, and 2,121 before the turn cut and the end. Drafter time per 20K read fell
+  from about 850 to 200 ms alone, and from 950 to 210 ms beside decoders.
+- **CUDA/HIP:** `unifdef -USTRATA_GPU_METAL` of `generate.cpp` and `mtp.cpp` against 67ce601 shows no difference.
+- **Unit tests:** `mtp_window_test` runs 671 checks, 0 failed. It simulates the driver's parts, pieces, chunks and
+  periodic and tail checkpoints, then tests:
+  - the bounds (multiples of 4, 2,114);
+  - prompts from 1 to 65,000 tokens (today's groups; prompts shorter than the window skip nothing);
+  - resumes at every checkpoint with 1-9,000 new rows;
+  - BYIELD continuations;
+  - that broken rules are caught.
+- **Answers** (temperature 0):
+  - `batch_e2e.py parity` with R2a and R1 on for every server: 14 of 14 PASS (`--batch` 2/4/8 8 of 8, together 2/4/8).
+  - The references equal 67ce601's: 22 of 22.
+  - In four more `--batch 0` servers (flag 0 1 1 0), all 22 answers were equal in every server.
+- **Drafts.** In solo use the drafts are unchanged, because a draft never reads a skipped cell:
+  - Twelve 20K reads followed by 200 tokens, alternated: 81/121 and 83/118 accepted/offered in every read of both arms.
+  - A resume test, flag off/on:
+    - A: a 20K prompt: 83/120 both.
+    - B1: A's first 17,273 tokens plus a new question. It resumes at A's periodic checkpoint (16,384) and reads 914
+      tokens, so its drafts reach 1,136 cells that only A wrote: 33/49 both.
+    - B2: the same at 18,973 tokens: 22/40 and 22/38.
+    - C: A's next turn: 54/80 both.
+  - On the 22 parity prompts, `--batch 0` drafting varies from run to run with the same binary and flag. Total
+    accepted/offered: off 2,569/3,253 and 2,654/3,463; on 2,605/3,361 and 2,523/3,139. Two runs with the same flag
+    differ as much as on against off. The `--parallel 8` servers above repeat exactly.
+  - So R2a has no measurable acceptance cost.
+- **Speed** (`read_prof.py --after 200`, `strata-q2_0.json`, R1 on in both arms). R2a off and on ran in ABBA order,
+  3 runs of each, in one pause of 562 s:
+
+  | | read tok/s off | on | pairs | drafter rows per piece (ms) | GPU per piece (ms) | first 200 tokens after the read (tok/s) |
+  |---|---|---|---|---|---|---|
+  | 20K alone (6 reads each) | 1,664 | 1,665 (+0.0%; mean of read times +1.6%) | -1.5%, +1.0%, +5.4% | 88.5 -> 20.5 | 1,145 -> 1,175 | 93.7 -> 94.4 (engine 95.9 -> 96.7) |
+  | 20K beside 7 decoders | 1,041 | 1,103 (+5.9%; mean +3.9%) | +11.3%, -2.2%, +3.4% | 97 -> 21 | 1,216 -> 1,218 | 20.7 -> 20.9 (slots do not draft) |
+
+  Beside decoders, the slots' longest stall went from 1,520 to 1,465 ms and their rate during the read from 49.4 to
+  49.0 tok/s.
+- **Why a read alone gains little.** It saves about 650 ms of drafter time a read (5%), but its pieces ran 2.6% longer
+  on the GPU. The same happened with R1 (1-2%). The likely cause, not proven: without the light-load gap between pieces
+  the GPU runs hotter (section 1.5). The pairs spread over 7 points, so 3 pairs cannot resolve a 2% gain.
+- **Not covered.** On Metal the draft layer's K/V is one buffer per process.
+  - A request that returns from a batch slot to solo drafting may read cells that other reads overwrote. That is true
+    today as well.
+  - With R2a, other reads overwrite fewer cells, so that request's drafts can differ. Its answers cannot.
+- **GPU use:** three pauses, 311 + 562 + 358 s. Test servers now stop only when idle (`batch_e2e` waits for
+  `in_flight` 0; `read_prof`'s mixed mode cancels its decoders first). There were no exit crashes.
+- **Logs:** `agent-sdk-mvp/logs/strata/rounds/read-r2a-{resume,parity,ab,accept}/`.
