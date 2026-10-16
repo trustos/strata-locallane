@@ -1762,12 +1762,14 @@ int Window::selftest() {
             const strata::core::QsaState* st = o->qsa_states && o->qsa_alloc > 0 ? o->qsa_states + o->qsa_ord0 : nullptr;
             const bool kv_before = st == nullptr || kv_of(st, kv, e) == 1;
             const uint64_t h0 = state_hash(0), h1 = state_hash(1), live0 = cx_->live();
-            double a0 = 0, a1 = 0, a2 = 0;
+            double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
             const double f0 = foot(a0);
             const int r = slot_retire(q, e);
             const double f1 = foot(a1);
             sleep_s(1.0);
             const double f2 = foot(a2);
+            sleep_s(2.0);
+            const double f3 = foot(a3);
             bool g = r == 1 && live0 - cx_->live() == per && !present(q) && seq_of(o) == -1 && owner_absent(o) && !owner_absent(ss_) &&
                      !owner_absent(view(1).owner);
             int sq[1] = {q};
@@ -1781,9 +1783,11 @@ int Window::selftest() {
                "X1: slot_retire(" + std::to_string(q) + "): live() down by exactly " + std::to_string(per) + " B, absent, seq_of -1, "
                "owner_absent (window_seq_of would abort), run_batch / seq_copy / seq_copy_kv / seq_reset / seq_checkpoint_save/restore "
                "refuse, kv_of finds nothing" + (st ? "" : " (no QSA states: kv_of not checked)") + ", nothing else changes (last: " + e + ")");
-            std::fprintf(stderr, "strata metal: self-test: X1: footprint %.2f -> %.2f GB at once -> %.2f GB 1 s later; available %.2f -> %.2f "
-                                 "-> %.2f GB (%s)\n", f0 / gb, f1 / gb, f2 / gb, a0 / gb, a1 / gb, a2 / gb,
-                         a1 - a0 > 0.5 * per ? "the memory leaves at once" : a2 - a0 > 0.5 * per ? "available lags, back within 1 s" : "available lags past 1 s");
+            std::fprintf(stderr, "strata metal: self-test: X1: footprint %.2f -> %.2f GB at once -> %.2f GB 1 s later -> %.2f GB 3 s later; "
+                                 "available %.2f -> %.2f -> %.2f -> %.2f GB (%s)\n", f0 / gb, f1 / gb, f2 / gb, f3 / gb, a0 / gb, a1 / gb,
+                         a2 / gb, a3 / gb,
+                         a1 - a0 > 0.5 * per ? "the memory leaves at once" : a2 - a0 > 0.5 * per ? "available lags, back within 1 s"
+                                                                     : a3 - a0 > 0.5 * per ? "available lags, back within 3 s" : "available lags past 3 s");
         }
         // X2. no running row cut: the prompts' slots and the twins but the last two run; slot n - 1 (idle) retires between
         {
@@ -1943,33 +1947,45 @@ int Window::selftest() {
             line("the real reading", in0, p0);
             g = g && plan_eq(p0, elastic_plan(in0)) && in0.live == (double) cx_->live() && in0.present == n && in0.range == n_slots() &&
                 in0.per == (double) per && in0.m.keep_gb < 0;
-            // the keep for a deficit of 1 GB + 1.5 slots over the RAM term as read: 2 retires
-            const double keep_x = arena_keep(in0.m) + p0.free_ram + 1.0 * kGB + 1.5 * (double) per;
-            char body[64];
-            std::snprintf(body, sizeof body, "keep_gb %.6f\n", keep_x / gb);
-            sim_write(body);
+            // the keep that puts the RAM term 1 GB + 1.5 slots under 0 for a reading taken just before (2 retires asked):
+            // pinned again before the gate's second reading, because macOS's available moves by GBs within a second
+            // (the first run of this test: 44.6 to 72.5 GB around this step)
+            double keep_x = 0;
+            char body[64] = "";
+            auto pin = [&]() {
+                const ArenaMem m = mem_reading();
+                const double us = present(n) ? elastic_untouched((double) per, 0) : 0.0;
+                keep_x = m.available - arena_ple_reserve(m) - 1.0 * kGB - us + 1.0 * kGB + 1.5 * (double) per;
+                std::snprintf(body, sizeof body, "keep_gb %.6f\n", keep_x / gb);
+                sim_write(body);
+            };
             ElasticGate gate;
+            pin();
             g = g && read_room((int) idle_q.size(), in1, p1);
             line("the pretended keep", in1, p1);
             const double t1 = now_ms() / 1000.0;
             const bool first = gate.feed(p1, t1);
             sleep_s(1.05);
+            pin();
             g = g && read_room((int) idle_q.size(), in2, p2);
+            line("the pretended keep, 1 s later", in2, p2);
             const bool open = gate.feed(p2, now_ms() / 1000.0);
             const int need = p2.retire_need;
             // the RAM term binds unless the pretended keep (about available + 1 GB) also lowers a cap below it (a reading of more
             // than about 85 GB available): then more retires are asked, at most the idle ones
-            ok(g && plan_eq(p1, elastic_plan(in1)) && std::fabs(in1.m.keep_gb * gb - keep_x) < 1e4 && p1.deficit && p1.retire == 1 &&
+            ok(g && plan_eq(p1, elastic_plan(in1)) && plan_eq(p2, elastic_plan(in2)) && std::fabs(in2.m.keep_gb * gb - keep_x) < 1e4 &&
+                   p1.deficit && p1.retire == 1 &&
                    (p1.bind == 0 ? p1.retire_need == 2 : p1.retire_need >= 2) && !first && open && need >= 1 && p1.addable == 0,
                "X6: slot_room = elastic_plan on its reading; the sim keep " + std::to_string(keep_x / gb) + " GB: a deficit, " +
                    std::to_string(p1.retire_need) + " retires asked (2 with the RAM term binding), the gate closed on the first reading and "
                    "open 1 s later" + (g ? "" : ": " + e));
-            // the retires, one per reading
+            // the retires the plan asked for, one per reading (the keep as pinned last); what each reading after a retire sees
+            // is logged: whether the memory shows in available at once (X1)
             int retired = 0;
             ElasticPlan pk = p2;
             ElasticIn ik = in2;
             bool rg = true;
-            while (pk.retire == 1 && retired < need && retired < (int) idle_q.size()) {
+            while (retired < need && retired < (int) idle_q.size()) {
                 const uint64_t lv = cx_->live();
                 const int q = idle_q[(size_t) retired];
                 rg = rg && slot_retire(q, e) == 1 && lv - cx_->live() == per;
