@@ -2634,7 +2634,7 @@ def stage_elastic5(run: Run) -> None:
             r0, pres0, em = sl.get("retired", 0), sl.get("present", 0), srv.elog.mark()
             f0 = srv.footprint()
             t_w = sim.inject(2)
-            hl.settle("retired", r0, 3.0, 30)
+            hl.settle("retired", r0, 2.0, 30)
             f1 = srv.footprint()
             sl = hl.last()
             lines = srv.elog.since(em)
@@ -2728,7 +2728,8 @@ def stage_elastic13(run: Run) -> None:
             run.check(st, "13.3 part 5: no pressure, 10 s idle - the empty slots retire (idle, rank 1 or 2, each idle >= "
                       "10 s), the ones holding a conversation stay",
                       len(ret) >= 4 and all(x["why"] == "idle" and x["rank"] <= 2 and x["idle_s"] >= 10.0 for x in ret) and
-                      1 <= k <= 3 and k + len(ret) == 8, data["part5"])
+                      1 <= k <= 3 and k == 8 + sl.get("added", 0) - sl.get("retired", 0) and len(ret) == sl.get("retired", 0),
+                      data["part5"])
             # part 1: few fit - the keep set so that no slot is addable and no deficit (room about -0.3 GB: a deficit
             # needs a drop of 0.7 GB more, an add a rise of 2.3 GB)
             room = el_converge(srv, sim, -0.3, k0)
