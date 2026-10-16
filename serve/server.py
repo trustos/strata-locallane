@@ -1452,6 +1452,16 @@ class StrataEngine:
     def _addable_now(self) -> int:
         return max(0, self.slot_addable - self._absent_claims()) if getattr(self, "elastic", False) else 0
 
+    def _no_slot_coming(self, ticket: int | None) -> bool:
+        """B2 (the caller holds slot_cv): elastic slots, none present, none busy (no add claimed, no read parked by
+        BYIELD, none parked after a refusal: nothing will free or add one) and none the engine may add - no slot can
+        come for a waiting request, maybe for as long as the memory stays taken.  The oldest request waiting for a slot
+        (D1: no earlier ticket waits for one) then goes to the solo path instead (one at a time, in arrival order: the
+        control lines); the ones behind it wait their turn for that, never forever for a slot.  Never while a request
+        with pictures waits for the slots to drain (EN2: it goes first, as before)."""
+        return (getattr(self, "elastic", False) and not any(self.slot_present) and not any(self.slot_busy)
+                and self._addable_now() == 0 and getattr(self, "solo_waiting", 0) == 0 and self._slot_turn(ticket))
+
     def _park_slot(self, slot: int) -> None:
         """#1994: the engine refused a BGEN for `slot`.  Keep it busy here for SLOT_PARK_S (no request owns it), then
         give it back: the engine's view has caught up, or the next refusal parks it again."""
@@ -1654,6 +1664,7 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        to_solo = False     # B2: it left the wait for a slot that cannot come (_no_slot_coming) for the solo path
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -1691,9 +1702,12 @@ class StrataEngine:
                 with self.slot_cv:
                     # (EN2: a request with pictures waiting for the control lines takes no slot: not a reason to go
                     # to one; it waits for this request's DONE)
-                    alone = not any(self.slot_busy) and (vsolo or (self._text_waiting() == 0 and self.solo_waiting == 0))
-                if alone and (left > 1 or vsolo or (getattr(self, "elastic", False) and not any(self.slot_present)
-                                                    and self._addable_now() == 0)):
+                    # B2: with no slot that can come, the solo path even with others waiting (they follow in turn)
+                    nsc = self._no_slot_coming(ticket)
+                    alone = not any(self.slot_busy) and (vsolo or nsc or
+                                                         (self._text_waiting() == 0 and self.solo_waiting == 0))
+                if alone and (left > 1 or vsolo or nsc or (getattr(self, "elastic", False) and not any(self.slot_present)
+                                                           and self._addable_now() == 0)):
                     if vwait:                               # it goes now: the slots may be claimed again
                         with self.slot_cv:
                             vwait = False
@@ -1783,6 +1797,17 @@ class StrataEngine:
                                         self._slot_queue_leave(ticket)
                                     btrace("slot claimed", slot, "ticket", ticket)
                                     break
+                                if self._no_slot_coming(ticket):
+                                    # B2: none present, none busy, none the engine may add (and its turn): no slot can
+                                    # come, maybe for long.  Out of the queue for a slot, to the solo path (it holds the
+                                    # control lines here); the requests behind it follow there in their turn
+                                    if admit_wait:
+                                        admit_wait = False
+                                        self.admitting = max(0, self.admitting - 1)
+                                        self._slot_queue_leave(ticket)
+                                    to_solo = True
+                                    btrace("no slot can come: the solo path", "ticket", ticket)
+                                    break
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
@@ -1803,7 +1828,8 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None or not self._slot_turn(ticket):
+                                if ((self.pick_slot(prompt) is None or not self._slot_turn(ticket))
+                                        and not self._no_slot_coming(ticket)):
                                     self.slot_cv.wait(timeout=1.0)
                             if cancel.is_set():
                                 return
@@ -1812,6 +1838,8 @@ class StrataEngine:
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
+                        if to_solo:
+                            break                           # (out of this loop too: the solo path, below)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
@@ -1900,6 +1928,9 @@ class StrataEngine:
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
+                if to_solo:                                 # B2: no slot can come: the solo path, holding the lines
+                    to_solo = False
+                    continue
                 self.ctl.release()
                 holding = False
                 if not cont:

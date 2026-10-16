@@ -268,6 +268,72 @@ class Elastic(ElasticService):
         self.assertGreaterEqual(len(self.log_rows("ADD ")), 1, self.log.read_text())
 
 
+class NoSlotCanCome(ElasticService):
+    """B2 review (blocking): elastic slots with none present and none addable (idle retires with KEEP_PRESENT=0, then
+    a deficit or WARN reading: the 8-way local fan-out under pressure).  Concurrent requests must not park in the wait
+    for a slot forever: the oldest goes to the solo path, the ones behind follow in their turn."""
+
+    def requests(self, n: int, stagger: float, during=None) -> list[int]:
+        """n LONGREPLY requests `stagger` s apart; every answer right, none refused; the order they ended in.
+        `during`: called once the first runs and the others wait."""
+        done, errors, lock = [], [], threading.Lock()
+
+        def go(k):
+            try:
+                r = self.chat(f"R{k} LONGREPLY please")
+                self.assertEqual(r["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+                with lock:
+                    done.append(k)
+            except Exception as e:   # noqa: BLE001 - reported below (a 503, a timeout, a wrong answer)
+                errors.append((k, e))
+        threads = [threading.Thread(target=go, args=(k,), daemon=True) for k in range(n)]
+        for th in threads:
+            th.start()
+            time.sleep(stagger)
+        if during:
+            during()
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(done), list(range(n)), self.log.read_text())
+        s = self.get("/health")["slots"]
+        self.assertEqual((s["waiting"], s["admitting"]), (0, 0))
+        self.assertEqual((self.engine.slot_queue, self.engine.ctl_queue), ([], []))
+        return done
+
+    def start_none(self, fifo=True):
+        self.start(2, present=0, addable=0, env={"STRATA_PARALLEL_FIFO": "1"} if fifo else {})
+        self.assertTrue(self.wait_for(lambda: self.get("/health")["slots"].get("absent") == 2))
+
+    def test_three_requests_go_solo_in_order(self):
+        self.start_none()
+        self.assertEqual(self.requests(3, 0.1), [0, 1, 2])
+        self.assertEqual(len(self.log_rows("GEN ")), 3, self.log.read_text())
+        self.assertEqual(self.log_rows("BGEN"), [], self.log.read_text())
+
+    def test_five_requests_go_solo_in_order(self):
+        self.start_none()
+        self.assertEqual(self.requests(5, 0.05), [0, 1, 2, 3, 4])
+        self.assertEqual(len(self.log_rows("GEN ")), 5, self.log.read_text())
+        self.assertEqual(self.log_rows("BGEN"), [], self.log.read_text())
+
+    def test_five_requests_end_without_d1s_order_too(self):
+        self.start_none(fifo=False)
+        self.requests(5, 0.05)
+        self.assertEqual(self.log_rows("BGEN"), [], self.log.read_text())
+
+    def test_room_back_mid_wait_brings_the_slot_path_back(self):
+        """addable 0 -> 1 while the requests wait (the fake says it after the running GEN): a later one is admitted
+        to a slot the engine adds; every answer right, none refused."""
+        self.start_none()
+        self.requests(4, 0.08, during=lambda: (self.wait_for(lambda: self.engine.waiting >= 3),
+                                                self.set_ctl("addable 1\n")))
+        self.assertGreaterEqual(len(self.log_rows("ADD ")), 1, self.log.read_text())
+        self.assertGreaterEqual(len(self.log_rows("BGEN")), 1, self.log.read_text())
+        self.assertEqual(self.log_rows("NOROOM"), [])
+        self.assertEqual(self.log_rows("WINDOW-ABSENT"), [])
+
+
 class PickSlotElastic(unittest.TestCase):
     def engine(self, n, present, addable):
         e = StrataEngine("missing-executable", [], lazy=True)
