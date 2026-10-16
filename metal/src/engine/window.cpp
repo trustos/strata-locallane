@@ -400,6 +400,19 @@ private:
     bool fill_seq(Seq& s, bool run_time, int refuse_k);   // init_slots' buffers in its order (run_time: try_alloc, no clear)
     void free_seq(Seq& s, bool purge = false);
     void zero_seq_state(Seq& s);   // what is read before it is written: GDN states, both histories, PLE history, tails, dead; hp 0
+    // B6 (folded into B2, METAL_ELASTIC_B_SPEC.md 3.3 and 15.2): a slot added at run time has its K/V and pooled pages
+    // touched on helper threads (one byte per 16 KB page, 4 threads), so the first window that binds it does not fault
+    // the whole slot in.  The helpers only write those pages (no alloc, no free); every method that reads or writes the
+    // slot's buffers joins them first (warm_join).  STRATA_METAL_SLOTS_WARM=0: no touch.
+    struct Warm {
+        std::vector<std::thread> th;
+        std::atomic<int> left{0};   // helpers still running
+        double t0 = 0;              // now_ms() at the start
+    };
+    std::unique_ptr<Warm> warm_[MAXT];
+    void warm_start(int q);
+    void warm_join(int q);          // 1..n: that slot's helpers (nothing when none); 0: every slot's
+    double warm_us() const;         // Us (5.1): per - the cleared state, for each slot whose helpers still run
     RowBind rb_[MAXT];                         // vectors sized once in init_slots (36/12), never resized afterwards
     bool slots_asked_ = false;                 // init_slots ran (once only, whatever it allocated)
     bool bpending_ = false;                    // a batch window ran and is not committed (every state writer refuses)
@@ -1533,6 +1546,7 @@ void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    warm_join(0);
     if (logpos_) std::fclose(logpos_);
     if (std::getenv("STRATA_METAL_PROFILE") == nullptr) return;
     auto line = [](const char* what, const Prof& x) {
