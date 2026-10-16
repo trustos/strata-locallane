@@ -8042,6 +8042,11 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // A2 (STRATA_METAL_CC_YIELD=1): the window gave the conversation cache what the slots left, at least its floor
+        // (window_cc_budget_mib; -1: not decided there, the budget asked stands).  The cache below and the INFO line
+        // take the budget given.
+        if (const int64_t cc = strata::metal_engine::window_cc_budget_mib(); cc >= 0 && cc < o.conversation_cache_mib)
+            o.conversation_cache_mib = cc;
 #endif
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();

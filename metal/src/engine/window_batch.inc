@@ -30,6 +30,10 @@ static_assert(kBatchMaxRows == MAXT, "window_batch.h: kBatchMaxRows is the windo
 constexpr size_t kGst = 4 * 128 * 48 * 128, kHist = 4 * 10240 * 3, kTail = 4 * 4 * 128, kDead = 4 * 128,
                  kPleHist = 4 * 9 * 10240, kCellKV = 2 * 256, kCellSc = 2 * 2 * 4, kPooledRow = 4 * 128;
 
+// A2 (STRATA_METAL_CC_YIELD=1): the conversation cache's budget init_slots gave it, in MiB (window_cc_budget_mib); -1
+// when init_slots did not decide it (the switch off, no cache, or init_slots not run): the budget asked stands.
+int64_t g_cc_budget_mib = -1;
+
 bool env_is(const char* name, const char* value) {
     const char* e = std::getenv(name);
     return e != nullptr && std::string(e) == value;
@@ -109,8 +113,14 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     // 2. read memory, 3. the rule (arena_budget.h)
     const ArenaMem am = mem_reading();
     const double wrapped = stream_ ? 0.0 : (double) W_.bytes + (double) Wm_.bytes;
-    const SlotFit f = slots_fit(am, stream_, wrapped, (double) per, want);
     const bool forced = env_is("STRATA_METAL_SLOTS_FORCE", "1");
+    // A2 (opt-in): the conversation cache gives way to the slots - the rule runs with the cache at its floor
+    // (STRATA_METAL_CC_FLOOR_MIB, default 2048), and the cache gets what is left beside the slots made (slots_fit_cc)
+    const bool cc_yield = env_is("STRATA_METAL_CC_YIELD", "1") && am.host_reserve > 0;
+    double cc_floor = 2048.0 * 1048576.0;
+    if (const char* e = std::getenv("STRATA_METAL_CC_FLOOR_MIB")) cc_floor = std::max(0.0, (double) std::atoll(e)) * 1048576.0;
+    const SlotCacheFit cy = cc_yield ? slots_fit_cc(am, stream_, wrapped, (double) per, want, cc_floor, forced) : SlotCacheFit{};
+    const SlotFit f = cc_yield ? cy.f : slots_fit(am, stream_, wrapped, (double) per, want);
     const int rule = f.n;
     const int fit = forced ? want : rule;
     const int made = fit < 2 ? 0 : fit;
@@ -152,6 +162,23 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
                          "%.2f GB, wrapped %.2f GB, RAM %.1f GB, GPU working set %.1f GB, available %.1f GB]\n",
                  made, want, per / gb, (long long) max_cells_, note.c_str(), terms.c_str(), stream_ ? "streamed" : "wrapped",
                  am.allocated / gb, am.proc_footprint / gb, wrapped / gb, am.phys / gb, am.working_set / gb, am.available / gb);
+    if (cc_yield) {   // A2: the cache's budget, in whole MiB; the arena (streamed, planned next) and the driver take it from here
+        const int64_t asked_mib = (int64_t) (cy.budget / 1048576.0 + 0.5), given_mib = std::min(asked_mib, (int64_t) (cy.cache / 1048576.0));
+        g_cc_budget_mib = given_mib;
+        g_host_reserve = (double) given_mib * 1048576.0;
+        const char* term = cy.bind == 0 ? "the RAM term (available - keep)" : cy.bind == 1 ? "the anonymous cap" : "the resident cap";
+        char room[160];
+        std::snprintf(room, sizeof room, "%s leaves %.2f GB beside %d slot%s", term, cy.room / gb, cy.made, cy.made == 1 ? "" : "s");
+        std::string why;
+        if (forced) why = std::string("the slots are forced (STRATA_METAL_SLOTS_FORCE=1); ") + room;
+        else if (cy.made == want) why = std::string("all ") + std::to_string(want) + " slots fit beside the floor; " + room;
+        else if (cy.made >= 2) why = "slot " + std::to_string(cy.made + 1) + " does not fit beside the floor; " + room;
+        else why = std::string("fewer than 2 slots fit beside the floor (the rule allows ") + std::to_string(cy.f.n) + "): none; " + room;
+        why += cy.room >= cy.budget ? ", the whole cache fits" : cy.room < cy.floor ? ", under the floor: the cache keeps its floor" : ", all of it to the cache";
+        std::fprintf(stderr, "strata metal: batch slots: the conversation cache gives way (STRATA_METAL_CC_YIELD=1): %d slots made, conversation "
+                             "cache %lld of %lld MiB (floor %lld MiB); why: %s\n", fit < 2 ? 0 : fit, (long long) given_mib,
+                     (long long) asked_mib, (long long) (cy.floor / 1048576.0 + 0.5), why.c_str());
+    }
     // 4. fewer than 2: nothing allocated, no owner kept (the Metal buffers measured again against the reading)
     if (fit < 2) {
         const double a1 = (double) cx_->allocated();
@@ -1600,6 +1627,8 @@ bool window_up() { return g_the_window != nullptr && g_the_window->ready(); }
 }  // namespace
 
 uint64_t window_seq_bytes(int64_t max_cells) { return seq_bytes_at(window_cells(max_cells)); }
+
+int64_t window_cc_budget_mib() { return g_cc_budget_mib; }
 
 int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (w == nullptr) { err = kWindowNotUp; return -1; }

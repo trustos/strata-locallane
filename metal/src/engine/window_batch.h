@@ -69,6 +69,15 @@ uint64_t window_seq_bytes(int64_t max_cells);
 /// (0 PASS, 3 FAIL).  `w`: the Verifier's window handle (window_create()).
 int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
 
+/// A2 (opt-in, STRATA_METAL_CC_YIELD=1 with a conversation cache): at start the cache gives way to the slots.  The rule
+/// above runs with the cache's reserve at its floor (STRATA_METAL_CC_FLOOR_MIB, default 2048, at most the budget); the
+/// cache then gets what the three terms leave beside the slots made, at least the floor and at most
+/// --conversation-cache-mib (arena_budget.h slots_fit_cc; one log line says how many slots, how many MiB and why).
+/// window_init_slots sets the host reserve to it (a streamed arena, planned after the slots, counts that).  Returns
+/// that budget in MiB, or -1 when window_init_slots did not decide it (the switch off, no cache, not run yet): the
+/// driver then keeps the budget asked.
+int64_t window_cc_budget_mib();
+
 /// The number of slot sequences (0 when none, or when the window is not up).
 int window_slots();
 
