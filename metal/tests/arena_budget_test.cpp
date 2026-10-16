@@ -354,6 +354,121 @@ int main() {
         t.available = 13.0 * kGB;
         check(slots_fit(t, true, 0, per32, 8).n == 0, "(g) streamed 32 GiB, a 2 GB cache, available 13 GB: 0 (the cache in the RAM term)", 13.0 * kGB);
     }
+    // (h) A2 (STRATA_METAL_CC_YIELD=1, slots_fit_cc): the conversation cache gives way to the slots at start, down to a
+    // floor (STRATA_METAL_CC_FLOOR_MIB, 2048).  The live engine's shape (daily-engine.log 2026-10-16): Q2_0 wrapped
+    // (38.51 GB), 45.99 GB of Metal buffers, the process holding 15.81 GB, working set 128.8 GB, 137.4 GB of RAM (keep
+    // 20.6), 1.987 GB a slot (131,200 cells), 8 asked, a 16 GiB cache (17.18 GB), n-gram 0.5 + margin 1.0.  The caps hold
+    // 8 slots and the whole cache (resident 80.6 <= 96.2, anonymous 50.4 <= 82.4), so the RAM term decides.
+    {
+        ArenaMem lv;
+        lv.phys = 137.4 * kGB;
+        lv.working_set = 128.8 * kGB;
+        lv.allocated = 45.99 * kGB;
+        lv.proc_footprint = 15.81 * kGB;
+        lv.host_reserve = cc16;
+        const double wlv = 38.51 * kGB, per131 = 1.987 * kGB, fl = 2048.0 * 1048576.0, keep = arena_keep(lv);
+        auto at = [&](double avail) { ArenaMem x = lv; x.available = avail * kGB; return x; };
+        // the closed forms of the RAM term: n = floor((avail - keep - 1.5 - floor) / per), cache = avail - keep - 1.5 - n x per
+        auto n_closed = [&](double avail, double reserve) {
+            return std::max(0, std::min(8, (int) std::floor((avail * kGB - keep - 1.5 * kGB - reserve) / per131)));
+        };
+        auto cache_closed = [&](double avail, int n) { return avail * kGB - keep - 1.5 * kGB - n * per131; };
+        // memory free (58.0 available, as before the VM): 8 slots and the whole 16 GiB cache, flag off and on alike
+        {
+            const SlotCacheFit y = slots_fit_cc(at(58.0), false, wlv, per131, 8, fl);
+            check(slots_fit(at(58.0), false, wlv, per131, 8).n == 8 && y.made == 8 && y.cache == cc16 && y.f.reserve == fl,
+                  "(h) memory free, available 58.0: 8 slots and the whole 16 GiB cache (off: 8 too)", y.cache);
+            check(y.room >= cc16 && std::fabs(y.room - cache_closed(58.0, 8)) < 1e6 && y.bind == 0,
+                  "(h) available 58.0: the RAM term leaves 20.0 GB beside 8 slots, more than the 17.2 GB budget", y.room);
+        }
+        // the VM (~17-22 GB taken): 39.0 and 36.0 available.  Off: the 17.2 GB reserve alone is over what is left: 0.
+        // On: 7 slots with a 2.98 GB cache, and 5 with 3.96 GB (METAL_ELASTIC_SPEC 1.7: 7 / 2.99 and 5 / 3.96)
+        for (double av : {39.0, 36.0}) {
+            const int want_n = av == 39.0 ? 7 : 5;
+            const double want_c = av == 39.0 ? 2.98 : 3.96;
+            const SlotFit off = slots_fit(at(av), false, wlv, per131, 8);
+            const SlotCacheFit y = slots_fit_cc(at(av), false, wlv, per131, 8, fl);
+            char what[160];
+            std::snprintf(what, sizeof what, "(h) VM, available %.1f: off 0 slots; on %d slots, cache %.2f GB (floor 2.15)", av, want_n, want_c);
+            check(off.n == 0 && y.made == want_n && y.made == n_closed(av, fl) && std::fabs(y.cache - cache_closed(av, want_n)) < 1e6 &&
+                      std::fabs(y.cache - want_c * kGB) < 0.01 * kGB && y.bind == 0 && y.cache >= fl && y.cache < fl + per131,
+                  what, y.cache);
+        }
+        // the stand-in for the VM in the real-weight test: STRATA_METAL_KEEP_FREE_GB=42.6 (keep + 22 GB) at 58.0 available
+        // is the 36.0 reading with the default keep
+        {
+            ArenaMem k = at(58.0);
+            k.keep_gb = 42.6;
+            const SlotCacheFit y = slots_fit_cc(k, false, wlv, per131, 8, fl);
+            const SlotCacheFit z = slots_fit_cc(at(58.0 - 42.6 + keep / kGB), false, wlv, per131, 8, fl);   // the same room, default keep
+            check(slots_fit(k, false, wlv, per131, 8).n == 0 && y.made == 5 && y.made == z.made && std::fabs(y.cache - z.cache) < 1e6,
+                  "(h) KEEP_FREE_GB=42.6 at 58.0 available: off 0, on 5 slots (the 36.0 reading)", y.cache);
+        }
+        // the A0 config (a 4 GiB cache) at 39.0: off 6 slots; on 7 with the cache at 2.98 GB (the floor is 2 GiB of 4)
+        {
+            ArenaMem c4 = at(39.0);
+            c4.host_reserve = 4096.0 * 1048576.0;
+            const SlotCacheFit y = slots_fit_cc(c4, false, wlv, per131, 8, fl);
+            check(slots_fit(c4, false, wlv, per131, 8).n == 6 && y.made == 7 && std::fabs(y.cache - cache_closed(39.0, 7)) < 1e6,
+                  "(h) a 4 GiB cache at 39.0: off 6 slots, on 7 (cache 2.98 GB)", y.cache);
+        }
+        // extreme pressure: 2 slots do not fit beside the floor.  27.0 available: 1 would (6.39 - 1.5 - 2.15 = 2.74 GB);
+        // fewer than 2 make none, so the cache gets what is left beside none: 4.89 GB.  24.0: 1.89 GB left, under the
+        // floor: the cache keeps its floor (2.15 GB), no slot.
+        {
+            const SlotCacheFit y = slots_fit_cc(at(27.0), false, wlv, per131, 8, fl);
+            check(y.f.n == 1 && y.made == 0 && std::fabs(y.cache - cache_closed(27.0, 0)) < 1e6 && y.cache > fl && y.cache < cc16 &&
+                      slots_fit(at(27.0), false, wlv, per131, 8).n == 0,
+                  "(h) extreme, available 27.0: 1 slot fits (none made); the cache gets the 4.89 GB beside none", y.cache);
+            const SlotCacheFit u = slots_fit_cc(at(24.0), false, wlv, per131, 8, fl);
+            check(u.f.n == 0 && u.made == 0 && u.room < fl && u.cache == fl,
+                  "(h) extreme, available 24.0: no slot; 1.89 GB left is under the floor: the cache keeps the floor", u.cache);
+        }
+        // the floor, on a sweep of 20..70 GB available: the cache never goes under it; whenever slots are made, the floor
+        // was there beside them; a slot more would not fit beside it; the slots never fewer than the flag-off rule's, and
+        // more slots for more memory; the slots made + the cache given pass slots_fit itself (no term over its cap)
+        {
+            bool ok = true;
+            int prev = 0;
+            for (double av = 20.0; av <= 70.0; av += 0.05) {
+                const SlotCacheFit y = slots_fit_cc(at(av), false, wlv, per131, 8, fl);
+                ArenaMem given = at(av);
+                given.host_reserve = y.cache;
+                ok = ok && y.cache >= fl && y.cache <= cc16 && y.made >= slots_fit(at(av), false, wlv, per131, 8).n && y.made >= prev;
+                if (y.made >= 2) ok = ok && y.room >= fl && slots_fit(given, false, wlv, per131, y.made).n == y.made;
+                if (y.made >= 2 && y.made < 8) ok = ok && slot_room(y.f, false, y.made + 1) < fl;
+                prev = y.made;
+            }
+            check(ok && prev == 8, "(h) the floor, available 20..70 GB: cache in [floor, budget], slots >= off's and growing, the sum fits", fl);
+        }
+        // the identities: a floor at or over the budget is slots_fit itself (its n, the whole budget); no cache: 0 and slots_fit's n
+        {
+            bool same = true;
+            for (double av = 20.0; av <= 70.0; av += 0.37) {
+                const SlotFit off = slots_fit(at(av), false, wlv, per131, 8);
+                const SlotCacheFit y = slots_fit_cc(at(av), false, wlv, per131, 8, 2 * cc16);
+                same = same && y.f.n == off.n && y.floor == cc16 && y.cache == cc16;
+                ArenaMem none = at(av);
+                none.host_reserve = 0;
+                const SlotCacheFit z = slots_fit_cc(none, false, wlv, per131, 8, fl);
+                same = same && z.f.n == slots_fit(none, false, wlv, per131, 8).n && z.cache == 0;
+            }
+            check(same, "(h) floor >= budget: slots_fit's n and the whole budget; no cache: 0 and slots_fit's n", cc16);
+        }
+        // forced (STRATA_METAL_SLOTS_FORCE=1): want slots, the cache at its floor when nothing is left beside them
+        {
+            const SlotCacheFit y = slots_fit_cc(at(36.0), false, wlv, per131, 8, fl, true);
+            check(y.made == 8 && y.room < fl && y.cache == fl, "(h) forced at 36.0: 8 slots, the cache at its floor", y.cache);
+        }
+        // a binding cap, not the RAM term: a 50 GB mapped n-gram table (b) leaves 0.2 GB under the resident cap: no slot,
+        // and the cache keeps the floor (the resident term binds)
+        {
+            ArenaMem r = at(80.0);
+            r.ple_mapped = 50.0 * kGB;
+            const SlotCacheFit y = slots_fit_cc(r, false, wlv, per131, 8, fl);
+            check(y.made == 0 && y.bind == 2 && y.cache == fl, "(h) a 50 GB mapped n-gram table: the resident cap binds, no slot, the floor", y.room);
+        }
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

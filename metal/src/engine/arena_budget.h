@@ -195,6 +195,50 @@ inline SlotFit slots_fit(const ArenaMem& m, bool streamed, double wrapped, doubl
     return f;
 }
 
+/// What the slot rule's terms leave beside `n` slots, the conversation cache not counted: the least of
+///   RAM        available - keep - (n x per + n-gram + margin [+ 2 GB arena streamed])     (when there is a reading)
+///   anonymous  footprint_cap - (foot_base + n x per + n-gram + margin [+ 2 GB arena streamed])
+///   resident   resident_cap - (res_base + n x per + n-gram + margin)                         (wrapped only)
+/// A cache of exactly this many bytes passes slots_fit's test for n (every term is "<="). `bind`: the least term,
+/// 0 RAM, 1 anonymous, 2 resident.
+inline double slot_room(const SlotFit& f, bool streamed, int n, int* bind = nullptr) {
+    const double add = n * f.per + f.ple + f.margin;
+    double room = f.foot_cap - (f.foot_base + add + f.arena_min);
+    int b = 1;
+    if (!streamed && f.res_cap - (f.res_base + add) < room) { room = f.res_cap - (f.res_base + add); b = 2; }
+    if (f.avail > 0 && (f.avail - f.keep) - (add + f.arena_min) < room) { room = (f.avail - f.keep) - (add + f.arena_min); b = 0; }
+    if (bind) *bind = b;
+    return room;
+}
+
+/// A2 (STRATA_METAL_CC_YIELD=1; window_batch.inc init_slots): at start the conversation cache gives way to the slots.
+/// The slots are decided by slots_fit with the cache's reserve at `floor` (at most its budget, m.host_reserve); the
+/// cache then gets what the three terms leave beside the slots made (none when fewer than 2 fit, `want` when forced),
+/// at least the floor and at most its budget.  A floor at or over the budget is slots_fit itself: its n, the whole
+/// budget.  With no cache (budget 0) the cache gets 0 and n is slots_fit's.
+struct SlotCacheFit {
+    SlotFit f;            // the slot rule with the cache at the floor (f.reserve == floor)
+    int made = 0;         // the slots init_slots makes: f.n, 0 when f.n < 2, want when forced
+    double budget = 0;    // the cache's budget asked (m.host_reserve)
+    double floor = 0;     // the floor used: min(floor asked, budget)
+    double room = 0;      // what the least term leaves beside the `made` slots (slot_room; before the clamp)
+    int bind = 0;         // that term: 0 RAM, 1 anonymous, 2 resident
+    double cache = 0;     // the cache's budget given: room clamped to [floor, budget]
+};
+inline SlotCacheFit slots_fit_cc(const ArenaMem& m, bool streamed, double wrapped, double per, int want, double floor,
+                                 bool forced = false) {
+    SlotCacheFit r;
+    r.budget = m.host_reserve > 0 ? m.host_reserve : 0.0;
+    r.floor = std::min(std::max(floor, 0.0), r.budget);
+    ArenaMem at = m;
+    at.host_reserve = r.floor;
+    r.f = slots_fit(at, streamed, wrapped, per, want);
+    r.made = forced ? std::max(want, 0) : (r.f.n < 2 ? 0 : r.f.n);
+    r.room = slot_room(r.f, streamed, r.made, &r.bind);
+    r.cache = std::min(r.budget, std::max(r.floor, r.room));
+    return r;
+}
+
 /// Just before the arena is filled: the bytes it may still have when macOS can now give `available_now` (it shrinks,
 /// never grows; the explicit STRATA_METAL_ARENA_GB is kept as it is).
 inline double arena_shrink(const ArenaMem& m, double planned, double available_now) {
