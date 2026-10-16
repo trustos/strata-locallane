@@ -2,8 +2,8 @@
 
 Branch `mb-elastic-b`, from `mb-elastic` at `4059b91` (A2 `STRATA_METAL_CC_YIELD=1` and D1 `STRATA_PARALLEL_FIFO=1`, on
 `mb-read`: R1 and R2a). Every line number was read at `4059b91`. The parent design is `docs/METAL_ELASTIC_SPEC.md` (§1
-the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1 is built; its
-results are at the end (§15).
+the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1 and B2 (with B6
+folded in) are built; their results are at the end (§15, §16).
 
 **Revised after review (2026-10-16).** A skeptic's review asked for these changes, all made below:
 - `set_budget` stops when only pinned entries are left, clamps the budget to at least the bytes held, never 0, and
@@ -843,3 +843,110 @@ B2 (the driver and the server: adds at admission, retires at the four tick sites
 `/health`, and `slot_retire` purging first), B3 (parking a conversation into sequence 0), B4 (the cache's
 segments from `mmap`), B5 (macOS's pressure events), B6 (the page touch before a slot is published), and the
 end-to-end test of §13.3.
+
+---
+
+## 16. Results: B2 (2026-10-16)
+
+Built on `mb-elastic-b`, on B1 (`3d1c867`), in these commits:
+- `9d942e6` (window): the switch now works in serving. The table keeps every slot asked for, with whatever the start's
+  fit allows present (0 or 1 too). `window_slot_retire` always purges first. B6 is folded in: an added slot's K/V,
+  scale and pooled pages are touched on 4 helper threads, joined before any use of the slot, and counted in `Us`
+  while they run. `STRATA_METAL_SLOTS_WARM=0` turns the touch off.
+- `84d1c04`: `ConversationCache::set_budget`, `budget()`, `configured()` and the `retain` guard, to §11's contract.
+- `9f46dd1`: `verify.cpp` keeps every shell.
+- `8cd7af7`, `7793aaf`, `85ff484` (driver): §7, with the retire choice in the new `metal/src/engine/elastic_driver.h`.
+  A `SLOTS` line is also printed whenever the room moves by 256 MiB, so `/health`'s room stays live. The line also
+  carries `free_mib`, `avail_mib` and `bind`, and the retire line names its tick site.
+- `c8be538` (server, §8) and `test_parallel_elastic.py`.
+- `1f65bfe`, `863cfb6`, `7822de6`: `batch_e2e.py elastic`. Test servers now stop with SIGINT and a wait.
+
+Not built: §5.4's growth. It is B4's: without `STRATA_METAL_CC_MMAP` a withdrawn budget stays withdrawn.
+
+### 16.1 Unit and fake-engine tests
+
+- `arena_budget_test`: every case passes, with the new (j1-j8) for the retire choice (rank, then the longest idle;
+  busy, named and recently ended slots never; idleness stops at `KEEP_PRESENT`).
+- `conversation_cache_test`: 4,231 checks in the Metal build (the `set_budget` cases among them), 4,219 without Metal.
+- `ctest`: 4 of 4.
+- `test_parallel_elastic` runs the fake engine behind the real server. Its 8 tests:
+  - adds at admission;
+  - "no room" is not a refusal: BROOM, and the request waits in FIFO order;
+  - a retired slot is absent and is added back;
+  - the solo rule, both ways;
+  - §8.2's order;
+  - `/health` without the switch keeps D1's keys.
+- The server's other tests: 496 in 44 modules (11 skipped) and 314 in `test_server` (`StartCrashReported` left out).
+  All pass.
+
+### 16.2 Real weights
+
+Three pauses (`tests/engine-pause.sh --max-s 600`), about 11 minutes of engine time in all (15:28-15:55). Logs are in
+`agent-sdk-mvp/logs/strata/rounds/elastic-b2-{1f65bfe,863cfb6,7822de6}/`.
+
+Setup:
+- `--batch 8` with the live config, plus the night candidate's cache (`--conversation-cache-mib 4096
+  --conversation-cache-slots 16`).
+- `STRATA_METAL_CC_YIELD=1 STRATA_PARALLEL_FIFO=1 STRATA_METAL_SLOTS_IDLE_S=3600`, so only pressure retires.
+- The same schedule ran on a switch-off server first. Those answers are the references.
+- "The VM" means the sim file's `keep_gb` raised by 17 GB. Before it, the keep was set so the room was 12.3 GB, with
+  answers running, which makes the deficit ask for 4 retires.
+
+**`7822de6`: 9 of 9 checks pass.**
+- **Start.** 8 of 8 present, room 20.8 GB. With 3 long answers running, keep 29.3 GB: room 12.6 GB, nothing retired.
+- **The VM.**
+  - The cache's unfilled budget went first: 4096 to 2579 MiB (held 2579, free −4.51 GB).
+  - Then 4 idle slots retired, one per tick, 1.86, 2.89, 3.91 and 4.94 s after the write. Each was purged first.
+  - The footprint went 25.12 to 20.90 GB (4.23 GB, 4 × 1.055), and `avail` went 41.3 to 45.3 GB. The room went
+    −4.30 to −0.31 GB.
+  - The 3 running answers went on. Their largest token gap was 0.49 s, from the queued requests' prompt reads.
+  - `/health`: present 4, absent 4, addable 0, room_mib −443, pressure `deficit`, retired 4. The cache: budget 2578
+    of 4096 configured MiB, floor 2048.
+- **Queue.** 4 requests sent 0.4 s apart were served through the one free slot, in arrival order. Their first tokens
+  came at +0, 6.9, 13.9 and 20.9 s. `admitting` peaked at 3, all four got 200, and no slot was added.
+- **The keep lowered.** Room 24.1 GB, addable 4. The next 8 requests added 4 slots at their `BGEN` (each in about
+  6 ms), and 8 were present again.
+- **A 4096-token solo decode.** The keep was set while it ran (room 12.0 GB, nothing retired). Then the VM retired 4
+  slots at site (d), 30.0 to 32.9 s before its `DONE`. 4.22 GB came back, and the largest token gap was 0.052 s.
+- **Answers.** All 24 equal the switch-off engine's at temperature 0.
+
+**`1f65bfe` (the first run): 6 of 9.**
+- The 3 failures were the test's own:
+  - this config has no conversation cache, so there was nothing to withdraw;
+  - the retires were counted before the last two of them came.
+- The engine itself behaved as designed:
+  - all 5 idle slots retired;
+  - `pressure with every remaining slot running: −1.66 GB ... admissions stop`, and 4 requests queued in order;
+  - 5 slots were added back;
+  - answers 24 of 24 equal.
+- **A finding.** The RAM term moved by about 30 GB within seconds: the room read 22.5 GB, then 41 GB, then about
+  −17 GB. A keep set during one of these swings retired 2 slots that no VM had asked for. Likely causes are the
+  previous engine's memory being given back after it exited, or the pages of the mapped experts. The stage now sets
+  the keep while answers run. The third run saw `avail` steady at 40-45 GB.
+
+**Self-test** (`863cfb6`'s pause): switch on PASS, 62 checks; off PASS, 51 checks. X3 is B6's gate:
+
+| | first window after the add | next window |
+|---|---|---|
+| B1 | 38.28 ms | 25.77 ms (12.5 ms stall) |
+| B2 | 27.91 ms | 25.59 ms |
+
+The B2 figure is within 10%. The pages were touched 289 ms after the add, before the slot's first use. In serving,
+the pages took 327 to 1281 ms, done before first use. Once in the self-test, a first use waited 15 ms.
+
+### 16.3 The default and the other backends
+
+- The switch unset: the self-test passes with 51 checks, and the reference servers ran the same schedule.
+- Under `diff <(git show 67ce601:F | unifdef -USTRATA_GPU_METAL) <(unifdef -USTRATA_GPU_METAL F)`, every shared file
+  gives 0 lines: `generate.cpp`, `verify.cpp`, `mtp.cpp`, `conversation_cache.hpp` and `conversation_cache_test.cpp`.
+  CUDA and HIP are byte-identical.
+- The server's elastic path is keyed on `INFO slots_elastic=1`, which only a Metal engine with the switch prints.
+
+### 16.4 What is left of B
+
+- **B3** (rank 3: park the conversation into sequence 0 before a retire). Today a rank-4 retire loses that
+  conversation, and its next turn reads the prompt again.
+- **B4** (`STRATA_METAL_CC_MMAP`: evictions that give memory back, and the cache growing back, §5.4).
+- **B5** (macOS's pressure events). The RAM term's swings (16.2) may also need smoothing there.
+- Parts of §13.3 not yet run on the real weights: 1 (few slots fit at the start), 4 (B3), 5 (the idle retire), and 6
+  (the solo rule; the fake engine covers it).
