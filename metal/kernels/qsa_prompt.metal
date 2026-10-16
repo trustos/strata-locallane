@@ -21,6 +21,13 @@ constant bool coop_k4 = is_function_constant_defined(COOP_K4) ? COOP_K4 : true;
 constant int QSA_STOP [[function_constant(8)]];
 constant int qsa_stop = is_function_constant_defined(QSA_STOP) ? QSA_STOP : 0;
 
+// R9 of docs/METAL_READ2_SPEC.md (STRATA_METAL_QSA_KVH=1), function constant 9: kq / vq are the layer's K / V rows
+// already decoded to fp16 by qsa_kv_h below (int8 * scale rounded to fp16, the very expression this kernel decodes per
+// element otherwise), so the operands, and with them the partials, are bit for bit the same; ksc and the V scales are
+// then not read.  Undefined or false: the int8 rows, decoded here.
+constant bool QSA_KVH [[function_constant(9)]];
+constant bool qsa_kvh = is_function_constant_defined(QSA_KVH) && QSA_KVH;
+
 // grid (chunks, QKV, n_tok), 32 threads.  qh: the q heads as fp16 [t][QH][QD] (qcur rounded).
 kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* kq [[buffer(1)]],
                         device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
@@ -44,7 +51,8 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     for (int c = lane; c < QCH; c += 32) {
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
         cid[c] = id;
-        for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 4 + j] : half(0.0f);
+        if (!qsa_kvh)
+            for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 4 + j] : half(0.0f);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (qsa_stop == 1) { if (lane < HPG) { pp[lane * (QD + 2) + QD] = 1.0f; pp[lane * (QD + 2) + QD + 1] = 1.0f; } return; }
@@ -65,7 +73,8 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const auto ix = rk.get_multidimensional_index(i);
                     const int k = k0 + ix[0], id = cid[ix[1]];
                     const uint row = uint(id) * QKV + g;
-                    rk[i] = id >= 0 ? half(float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)])) : half(0.0f);
+                    rk[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)kq)[row * QD + k]
+                                                       : half(float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]));
                 }
             } else
 #pragma clang loop unroll(full)
@@ -75,8 +84,12 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 half4 w = half4(0.0h);
                 if (id >= 0) {
                     const uint row = uint(id) * QKV + g;
-                    const char4 q4 = *(device const char4*)(kq + row * QD + k);
-                    w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
+                    if (qsa_kvh) {
+                        w = *(device const half4*)((device const half*)kq + row * QD + k);
+                    } else {
+                        const char4 q4 = *(device const char4*)(kq + row * QD + k);
+                        w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
+                    }
                 }
                 rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
             }
@@ -120,7 +133,8 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
                     const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                     const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
-                    rv[i] = id >= 0 ? half(float(vq[(uint(id) * QKV + g) * QD + d]) * float(vs[c][d >> 6])) : half(0.0f);
+                    rv[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)vq)[(uint(id) * QKV + g) * QD + d]
+                                                       : half(float(vq[(uint(id) * QKV + g) * QD + d]) * float(vs[c][d >> 6]));
                 }
                 tPh = tP.template slice<32, 16>(c0, 0);
                 op.run(tPh, rv, acc);
@@ -140,6 +154,48 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
         }
     }
     if (lane < HPG) { pp[lane * (QD + 2) + QD] = mh; pp[lane * (QD + 2) + QD + 1] = lh; }
+}
+
+// R9 (STRATA_METAL_QSA_KVH=1): a QSA layer's K and V cache rows [0, nrow) (row = cell * QKV + kv head) as fp16, with
+// qsa_attn_mm's own decode (K: half4(float4(int8) * scale); V: half(float(int8) * scale) an element; the scale an
+// fp16 per 64 dims), 4 elements a thread: once a layer and prompt piece instead of once per selected cell and query
+// token.  grid ceil(nrow * QD / 4 / 256) x 256.
+kernel void qsa_kv_h(device const char* kq [[buffer(0)]], device const char* vq [[buffer(1)]],
+                     device const half* ksc [[buffer(2)]], device const half* vsc [[buffer(3)]], device half* kh [[buffer(4)]],
+                     device half* vh [[buffer(5)]], constant uint& nrow [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const uint e = gid * 4, row = e / QD, k = e % QD;
+    if (row >= nrow) return;
+    *(device half4*)(kh + e) = half4(float4(*(device const char4*)(kq + e)) * float(ksc[row * 4 + (k >> 6)]));
+    const float vs = float(vsc[row * 4 + (k >> 6)]);
+    const char4 v4 = *(device const char4*)(vq + e);
+    *(device half4*)(vh + e) = half4(half(float(v4.x) * vs), half(float(v4.y) * vs), half(float(v4.z) * vs), half(float(v4.w) * vs));
+}
+
+// M1 of docs/METAL_READ2_SPEC.md (STRATA_METAL_QSA_MERGE_H=1), the prompt path only: qsa_merge's arithmetic (qsa.metal)
+// with only the first plane written, and as fp16 - what act_f16 made of that plane for attn_output's GEMM - so the
+// merge and act_f16 in one pass, and the other planes and the sums (the decode GEMV's prepared activations, which the
+// prompt chain never reads) not written.  xh [t][QH * QD].  grid (QH, n_tok) x 256 (QD).
+kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
+                        device half* xh [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const int h = int(tg.x), t = int(tg.y);
+    const int nchunks = (QBUDGET + QCH - 1) / QCH;
+    const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
+    const int nc = int((width + QCH - 1) / QCH);
+    device const float* pp = part + (uint(t) * nchunks * QH + uint(h)) * (QD + 2);
+    float M = -INFINITY;
+    for (int k = 0; k < nc; ++k) M = max(M, pp[k * QH * (QD + 2) + QD]);
+    float L = 0.0f, o = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        device const float* q = pp + k * QH * (QD + 2);
+        const float e = exp(q[QD] - M);
+        L = fma(q[QD + 1], e, L);
+        o = fma(q[tid], e, o);
+    }
+    o = o / L;
+    const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
+    const float y = o * (1.0f / (1.0f + exp(-gate)));
+    xh[uint(t) * (QH * QD) + uint(h) * QD + tid] = half(y);
 }
 
 // qcur (fp32) -> fp16 for qsa_attn_mm

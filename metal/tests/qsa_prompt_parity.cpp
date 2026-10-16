@@ -1,6 +1,9 @@
 // metal/tests/qsa_prompt_parity.cpp - qsa_attn_mm (qsa_prompt.metal, the matrix units, fp16 operands) against qsa_attn
 // (fp32, itself checked by qsa_parity), both followed by qsa_merge: the attention output of T query tokens on random
 // int8 caches, within the budget (all cells, causal) and past it (2051 selected cells per token); then the speed.
+// Read study 2's levers (docs/METAL_READ2_SPEC.md), bit for bit at cells 0, 20,480 and 40,960: R9 (qsa_kv_h + qsa_attn_mm
+// with function constant 9 against qsa_attn_mm on the int8 rows: 0 partial floats may differ) and M1 (qsa_merge_h
+// against qsa_merge + act_f16: 0 halves may differ).
 //   qsa_prompt_parity [--bench]
 #include "coop_probe.h"
 #include "mtl_rt.h"
@@ -10,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -18,6 +22,72 @@ namespace {
 constexpr int QH = 24, QKV = 2, QD = 256, QB = 2051, NCH = 33;
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+
+// R9 and M1 (docs/METAL_READ2_SPEC.md, STRATA_METAL_QSA_KVH / STRATA_METAL_QSA_MERGE_H): the engine's dispatches on their
+// own random caches of 40,960 + T cells, a piece of T query tokens at cells 0 (within the budget), 20,480 and 40,960
+// (2051 picks a token).  Returns the failures.
+int read2_identity(mtl::Context& cx, int lib, ref::Rng& r) {
+    constexpr int T = 256;
+    constexpr uint32_t MAXC = 40960 + T;
+    const bool k4 = coop_k4(cx);
+    const int libd = cx.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal"});   // act_f16
+    const size_t nkv = (size_t)MAXC * QKV * QD, nq = (size_t)T * QH * QD, npart = (size_t)T * NCH * QH * (QD + 2);
+    mtl::Buffer kq = cx.alloc(nkv), vq = cx.alloc(nkv), ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4),
+                kh = cx.alloc(2 * nkv), vh = cx.alloc(2 * nkv), qcur = cx.alloc(4 * nq), qh = cx.alloc(2 * nq),
+                qfull = cx.alloc(4 * (size_t)T * QH * 2 * QD), ids = cx.alloc(4 * (size_t)T * QB), pa = cx.alloc(4 * npart),
+                pb = cx.alloc(4 * npart), xp = cx.alloc(4 * (4 * nq + nq / 16)), ha = cx.alloc(2 * nq), hb = cx.alloc(2 * nq);
+    for (size_t i = 0; i < nkv; ++i) { kq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); vq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); }
+    for (size_t i = 0; i < ksc.bytes / 2; ++i) { ksc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); vsc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); }
+    for (size_t i = 0; i < nq; ++i) qcur.as<float>()[i] = r.sym() * 3.0f;
+    for (size_t i = 0; i < (size_t)T * QH * 2 * QD; ++i) qfull.as<float>()[i] = r.sym();
+    mtl::Pipeline pq = cx.pipeline(lib, "qsa_q_f16"), pmm = cx.pipeline(lib, "qsa_attn_mm", mtl::Constants().b(7, k4)),
+                  pkh = cx.pipeline(lib, "qsa_attn_mm", mtl::Constants().b(7, k4).b(9, true)), pkv = cx.pipeline(lib, "qsa_kv_h"),
+                  pm = cx.pipeline(lib, "qsa_merge"), pmh = cx.pipeline(lib, "qsa_merge_h"), pact = cx.pipeline(libd, "act_f16");
+    auto D = [&](const mtl::Pipeline& p, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tg) {
+        mtl::Dispatch d; d.p = &p; d.args = std::move(args); d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz; d.tg[0] = tg; return d;
+    };
+    int fails = 0;
+    for (uint32_t pos0 : {0u, 20480u, 40960u}) {
+        for (int t = 0; t < T; ++t) {
+            const uint32_t n_kv = pos0 + t + 1;
+            int* o = ids.as<int>() + (size_t)t * QB;
+            if (n_kv <= (uint32_t)QB) { for (uint32_t c = 0; c < n_kv; ++c) o[c] = (int)c; continue; }
+            std::set<int> s;
+            while ((int)s.size() < QB) s.insert((int)(r.next() % n_kv));
+            int j = 0;
+            for (int c : s) o[j++] = c;
+        }
+        QsaArgs a{pos0, 0, MAXC, (uint32_t)T, 1e-6f};
+        const uint32_t nqq = (uint32_t)nq, nrow = (pos0 + T) * QKV, nh = (uint32_t)nq;
+        // R9: today's int8 path into pa, the fp16 rows into pb (both filled with the same bytes first: a float one
+        // path writes and the other does not shows as a difference)
+        std::memset(pa.ptr, 0xA5, pa.bytes);
+        std::memset(pb.ptr, 0xA5, pb.bytes);
+        cx.run({D(pq, {mtl::Arg::B(qcur), mtl::Arg::B(qh), mtl::Arg::V(nqq)}, (nqq + 255) / 256, 1, 1, 256),
+                D(pmm, {mtl::Arg::B(qh), mtl::Arg::B(kq), mtl::Arg::B(vq), mtl::Arg::B(ksc), mtl::Arg::B(vsc), mtl::Arg::B(ids), mtl::Arg::B(pa), mtl::Arg::V(a)}, NCH, QKV, T, 32)});
+        cx.run({D(pkv, {mtl::Arg::B(kq), mtl::Arg::B(vq), mtl::Arg::B(ksc), mtl::Arg::B(vsc), mtl::Arg::B(kh), mtl::Arg::B(vh), mtl::Arg::V(nrow)}, (nrow * QD / 4 + 255) / 256, 1, 1, 256),
+                D(pkh, {mtl::Arg::B(qh), mtl::Arg::B(kh), mtl::Arg::B(vh), mtl::Arg::B(ksc), mtl::Arg::B(vsc), mtl::Arg::B(ids), mtl::Arg::B(pb), mtl::Arg::V(a)}, NCH, QKV, T, 32)});
+        size_t dpart = 0, written = 0;
+        for (size_t i = 0; i < npart; ++i) {
+            dpart += std::memcmp(pa.as<float>() + i, pb.as<float>() + i, 4) != 0;
+            written += pa.as<uint32_t>()[i] != 0xA5A5A5A5u;
+        }
+        // M1: qsa_merge + act_f16 of plane 0 into ha, qsa_merge_h into hb (both on today's partials)
+        std::memset(ha.ptr, 0x5A, ha.bytes);
+        std::memset(hb.ptr, 0xA5, hb.bytes);
+        cx.run({D(pm, {mtl::Arg::B(pa), mtl::Arg::B(qfull), mtl::Arg::B(xp), mtl::Arg::V(a)}, QH, T, 1, 256),
+                D(pact, {mtl::Arg::B(xp), mtl::Arg::B(ha), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 1, 256)});
+        cx.run({D(pmh, {mtl::Arg::B(pa), mtl::Arg::B(qfull), mtl::Arg::B(hb), mtl::Arg::V(a)}, QH, T, 1, 256)});
+        size_t dhalf = 0;
+        for (size_t i = 0; i < nq; ++i) dhalf += ha.as<uint16_t>()[i] != hb.as<uint16_t>()[i];
+        const bool ok = dpart == 0 && dhalf == 0 && written > npart / 20;
+        fails += !ok;
+        std::printf("read2 pos0 %5u, T %d: R9 qsa_kv_h + qsa_attn_mm#kvh vs qsa_attn_mm: %zu of %zu partial floats differ "
+                    "(%zu written); M1 qsa_merge_h vs qsa_merge + act_f16: %zu of %zu halves differ  %s\n", pos0, T, dpart,
+                    npart, written, dhalf, nq, ok ? "PASS" : "FAIL");
+    }
+    return fails;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -155,6 +225,7 @@ int main(int argc, char** argv) {
             std::printf("score pos0 %u, T %d: qsa_score_mm vs qsa_score worst rel %.2e  %s\n", pos0, T, worst, ok ? "PASS" : "FAIL");
         }
     }
+    if (!bench) fails += read2_identity(cx, lib, r);
     if (!bench) std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }

@@ -151,6 +151,10 @@ struct PromptBufs {
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv;
+    // R9 (STRATA_METAL_QSA_KVH=1, docs/METAL_READ2_SPEC.md): one QSA layer's K and V rows as fp16, max_cells x 2 kv heads
+    // x 256 each (the QSA layers use it in turn); made once by the first pc_setup (init_slots' at start, before its
+    // memory reading sizes the slots and the conversation cache) and kept when pc_setup grows the chunk.  Null: off.
+    mtl::Buffer kvh_k, kvh_v;
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
