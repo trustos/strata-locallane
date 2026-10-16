@@ -63,9 +63,9 @@ struct ElasticGrow {
 };
 
 /// B5 (6.2 step 0): macOS's swap-outs as pressure.  The background rate measured on this Mac was 0 pages/s: the
-/// cumulative count stood at 73,759,187 from 15:28 to 21:20 on 2026-10-16 (every elastic run's SLOTS lines, the UTM VM
-/// up, the test queue's engines at 8 slots), and every 1 s sample of a 30-minute probe read 0 (METAL_ELASTIC_B_SPEC.md
-/// 19.1).  So a rate above `pps` over an interval of at least 1 s, on two intervals running, counts as WARN (the
+/// cumulative count stood at 73,759,187 from 15:28 to 21:12 on 2026-10-16 (every elastic run's SLOTS lines, the UTM VM
+/// up), and each of the 1,704 one-second samples of a 30-minute probe (20:42-21:12, the test queue's engine at a
+/// 69.7 GB footprint, then at 8 slots; free memory down to 9.3 GB) read 0 (METAL_ELASTIC_B_SPEC.md 19.1).  So a rate above `pps` over an interval of at least 1 s, on two intervals running, counts as WARN (the
 /// gate opens, nothing is added) until an interval at or below it.  A reading sooner than 1 s after the interval's
 /// start keeps the verdict; a counter that went down counts as 0; pps 0 is off.  feed: true while the rule holds.
 struct ElasticSwapRate {
