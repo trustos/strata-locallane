@@ -1830,12 +1830,27 @@ class SimFile:
         self.keep: float | None = None
         path.unlink(missing_ok=True)
 
+    def _write(self, body: str) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(body)
+        os.replace(tmp, self.path)
+
+    def _keep_line(self) -> str:
+        return f"keep_gb {self.keep:.3f}\n" if self.keep is not None else "keep_gb -1\n"
+
     def set_keep(self, gb: float | None) -> None:
         self.keep = gb
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(f"keep_gb {gb:.3f}\n" if gb is not None else "keep_gb -1\n")
-        os.replace(tmp, self.path)
+        self._write(self._keep_line())   # no event line: a keep change injects nothing (B5)
         say(f"  sim file: keep_gb {'%.2f' % gb if gb is not None else 'unset'}")
+
+    def inject(self, level: int) -> float:
+        """B5: one macOS memory-pressure event of this level (1 normal, 2 warn, 4 critical), through the source's own
+        handler (the engine's injector reads the file on the source's queue every 100 ms).  The keep stays.  Returns
+        the time of the write."""
+        self._write(self._keep_line() + f"event {level}\n")
+        t = now()
+        say(f"  sim file: event {level} injected")
+        return t
 
 
 class HealthLog:
@@ -2524,18 +2539,285 @@ def stage_elastic4(run: Run) -> None:
     run.stage_result(st, data)
 
 
+RX_PEVENT = re.compile(r"strata batch: elastic: macOS memory-pressure event (\d+): level (\d); the tick ([0-9.]+) ms after it "
+                       r"\(site (\w)\)")
+B5_ENV = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_ELASTIC": "1", "STRATA_METAL_CC_MMAP": "1"}   # B2-B5 all in
+
+
+def pevents(lines: list[str]) -> list[dict]:
+    return [{"n": int(m.group(1)), "level": int(m.group(2)), "tick_ms": float(m.group(3)), "site": m.group(4)}
+            for m in (RX_PEVENT.search(x) for x in lines) if m]
+
+
+RX_RETIRED_IDLE = re.compile(r"strata batch: slot (\d+) retired \((\w+), site (\w); idle ([0-9.]+) s, rank (\d)")
+
+
+def retires(lines: list[str]) -> list[dict]:
+    return [{"slot": int(m.group(1)), "why": m.group(2), "site": m.group(3), "idle_s": float(m.group(4)), "rank": int(m.group(5))}
+            for m in (RX_RETIRED_IDLE.search(x) for x in lines) if m]
+
+
+def stage_elastic5(run: Run) -> None:
+    """B5 on the real weights: macOS's memory-pressure events injected through the source's handler (the sim file's
+    "event" lines, read on the source's private queue; never memory_pressure -S), with B2-B5 all in (--batch 8,
+    STRATA_METAL_SLOTS_ELASTIC=1 STRATA_METAL_CC_YIELD=1 STRATA_METAL_CC_MMAP=1, FIFO).  An injected WARN with the engine
+    idle (site b: the idle wait woken), and again with 3 long answers running (site a): the idle slots retire, one a
+    tick, the running answers go on; an injected NORMAL: the level back, slots added again at the next admissions.
+    Every answer equals the same request alone on --batch 0 (temperature 0)."""
+    st = "elastic5"
+    p = run.prompts
+    per = seq_bytes(run.max_context) / GB
+    A = [(f"e5a{i}", p.user(300 + 100 * i, 800 + i, OPENERS[i]), 192) for i in range(8)]
+    L = [(f"e5l{i}", p.user(500, 820 + i, OPENERS[8 + i], EL_LONG_ASK), 1024) for i in range(3)]
+    B = [(f"e5b{i}", p.user(300 + 100 * i, 840 + i, OPENERS[12 + i]), 192) for i in range(5)]
+    refs = run.ensure_refs(st, A + L + B)
+    sim = SimFile(run.out / "elastic5-sim.txt")
+    env = {**B5_ENV, "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_SIM": str(sim.path)}
+    data: dict = {"per_slot_gb": round(per, 3)}
+    got: dict = {}
+    with Server(run, "elastic5-on", 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"}, extra_args=EL_CACHE) as srv:
+        hl = HealthLog(srv)
+        try:
+            srv.throwaway()
+            t_up = now()
+            hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+            watched = [x for x in srv.elog.since(0) if "memory-pressure events watched" in x]
+            s0 = hl.last()
+            run.check(st, "start: the memory-pressure source registered (elastic only), 8 of 8 present, level normal",
+                      len(watched) == 1 and s0.get("present") == 8 and s0.get("pressure") == "normal",
+                      {"line": watched, "slots": s0})
+            # (1) WARN with the engine idle: the idle wait is woken (site b), every idle slot retires, one a tick
+            while now() - t_up < 6.5:   # the slots past RETIRE_MIN_IDLE_S
+                time.sleep(0.1)
+            r0, em = hl.last().get("retired", 0), srv.elog.mark()
+            t_w = sim.inject(2)
+            hl.settle("retired", r0, 3.0, 30)
+            sl = hl.last()
+            lines = srv.elog.since(em)
+            ev, ret = pevents(lines), retires(lines)
+            rise = hl.rises("retired", t_w)
+            data["idle_warn"] = {"events": ev, "retired": ret, "retire_after_s": [round(x - t_w, 2) for x in rise],
+                                 "slots": sl}
+            run.check(st, "an injected WARN, the engine idle: the tick runs at once (site b, the idle wait woken), "
+                      "every idle slot retires one a tick, none added; /health warn, addable 0",
+                      len(ev) == 1 and ev[0]["level"] == 2 and ev[0]["site"] == "b" and ev[0]["tick_ms"] < 50 and
+                      len(ret) == 8 and all(x["why"] == "pressure" for x in ret) and rise and rise[0] - t_w < 0.6 and
+                      sl.get("present") == 0 and sl.get("addable") == 0 and sl.get("pressure") == "warn",
+                      data["idle_warn"])
+            em = srv.elog.mark()
+            t_n = sim.inject(1)
+            back = hl.wait(lambda s: s.get("pressure") == "normal" and (s.get("addable") or 0) >= 1, 5)
+            t_b = now()
+            ev = pevents(srv.elog.since(em))
+            data["idle_normal"] = {"events": ev, "back_after_s": round(t_b - t_n, 2), "slots": hl.last()}
+            run.check(st, "an injected NORMAL: the level back to normal and slots addable again within 1 s",
+                      back and t_b - t_n < 1.0 and len(ev) == 1 and ev[0]["level"] == 1 and ev[0]["site"] == "b",
+                      data["idle_normal"])
+            # (2) the slots come back as requests are admitted
+            a0, em = hl.last().get("added", 0), srv.elog.mark()
+            res, *_ = run_clients(srv, A, 0.1)
+            got.update(res)
+            t_a = now()
+            sl = hl.last()
+            adds = [x for x in srv.elog.since(em) if re.search(r"strata batch: slot \d+ added at its", x)]
+            data["back"] = {"added": sl.get("added", 0) - a0, "add_lines": len(adds), "slots": sl}
+            run.check(st, "8 requests after the NORMAL: slots added at their admissions (one add line each)",
+                      sl.get("added", 0) - a0 >= 6 and len(adds) == sl.get("added", 0) - a0 and
+                      all(res[k].get("status") == 200 for k in res), data["back"])
+            # (3) WARN with 3 long answers running (site a): the idle slots retire, the running ones go on
+            ls = [Req(srv.url, m, n, lab).start() for lab, m, n in L]
+            for r in ls:
+                r.wait_tokens(20, 120)
+            while now() - t_a < 6.5:
+                time.sleep(0.1)
+            sl = hl.last()
+            r0, pres0, em = sl.get("retired", 0), sl.get("present", 0), srv.elog.mark()
+            f0 = srv.footprint()
+            t_w = sim.inject(2)
+            hl.settle("retired", r0, 3.0, 30)
+            f1 = srv.footprint()
+            sl = hl.last()
+            lines = srv.elog.since(em)
+            ev, ret = pevents(lines), retires(lines)
+            running = [r.label for r in ls if not r.done.is_set()]
+            rise = hl.rises("retired", t_w)
+            data["busy_warn"] = {"events": ev, "retired": ret, "retire_after_s": [round(x - t_w, 2) for x in rise],
+                                 "present_before": pres0, "slots": sl, "running_after": running,
+                                 "footprint_gb": [round(f0 or 0, 2), round(f1 or 0, 2)]}
+            k = len(ret)
+            run.check(st, "an injected WARN with 3 answers running: the tick at once (a window boundary), the idle slots "
+                      "retire one a tick, the 3 go on; /health warn, addable 0",
+                      len(ev) == 1 and ev[0]["level"] == 2 and ev[0]["tick_ms"] < 200 and k >= 4 and
+                      all(x["why"] == "pressure" for x in ret) and running == [r.label for r in ls] and
+                      sl.get("present") == pres0 - k and sl.get("addable") == 0 and sl.get("pressure") == "warn",
+                      data["busy_warn"])
+            em = srv.elog.mark()
+            t_n = sim.inject(1)
+            back = hl.wait(lambda s: s.get("pressure") == "normal" and (s.get("addable") or 0) >= k, 5)
+            t_b = now()
+            ev = pevents(srv.elog.since(em))
+            a0 = hl.last().get("added", 0)
+            bs = []
+            for lab, m, n in B:
+                bs.append(Req(srv.url, m, n, lab).start())
+                time.sleep(0.2)
+            for r in ls + bs:
+                got[r.label] = r.wait()
+            sl = hl.last()
+            adds = [x for x in srv.elog.since(em) if re.search(r"strata batch: slot \d+ added at its", x)]
+            gaps = {r.label: max_gap(r.r) for r in ls}
+            data["busy_normal"] = {"events": ev, "back_after_s": round(t_b - t_n, 2), "added": sl.get("added", 0) - a0,
+                                   "add_lines": len(adds), "slots": sl, "long_max_gap_s": gaps}
+            run.check(st, "an injected NORMAL with the 3 still running: the level back within 1 s, the 5 next requests "
+                      "admitted to slots added at their BGEN; the long answers' streams never stopped (gaps < 2 s)",
+                      back and t_b - t_n < 1.0 and len(ev) == 1 and ev[0]["level"] == 1 and
+                      sl.get("added", 0) - a0 >= 1 and len(adds) == sl.get("added", 0) - a0 and
+                      all(g < 2.0 for g in gaps.values()) and all(got[r.label].get("status") == 200 for r in ls + bs),
+                      data["busy_normal"])
+            data["swap_pps"] = sorted({x.get("swap_pps") for x in slots_trace(srv.slog.since(0), 0) if "swap_pps" in x})
+            data["events_total"] = max((x.get("events", 0) for x in slots_trace(srv.slog.since(0), 0)), default=0)
+        finally:
+            hl.stop()
+            data["health_rows"] = [[round(t - hl.rows[0][0], 2), s.get("present"), s.get("addable"), s.get("pressure"),
+                                    s.get("retired"), s.get("added")] for t, s, _ in hl.rows] if hl.rows else []
+    eq = {k: run.same(refs[k], v) for k, v in got.items()}
+    run.check(st, f"every answer ({len(eq)}) equals the same request alone on --batch 0 (temperature 0)",
+              len(eq) == len(A) + len(L) + len(B) and all(e["equal"] for e in eq.values()),
+              {k: v for k, v in eq.items() if not v["equal"]} or f"{len(eq)} of {len(eq)} equal")
+    data["answers"] = {k: brief(v) for k, v in got.items()}
+    run.stage_result(st, data)
+
+
+def stage_elastic13(run: Run) -> None:
+    """METAL_ELASTIC_B_SPEC.md 13.3 parts 5, 1, 2 and 6 on the real weights, with B2-B5 all in (STRATA_METAL_SLOTS_IDLE_S
+    10).  5: no pressure, 10 s idle - the empty slots retire, the ones holding a conversation stay.  1: few fit (the
+    sim file's keep leaves room for none more): 8 requests 0.25 s apart - present at most 3, addable 0, the rest wait in
+    arrival order.  2: the keep lowered while they wait - slots added at the next admissions, none without one.  6:
+    present 0 and addable 0 (the keep beyond the Mac), a long solo request running - a second waits, the first is not
+    stopped (no gap over 2 s), no slot added.  Every answer equals the same request alone on --batch 0."""
+    st = "elastic13"
+    p = run.prompts
+    per = seq_bytes(run.max_context) / GB
+    phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
+    k0 = max(7.0, 0.15 * phys)
+    C = [(f"e13c{i}", p.user(400 + 100 * i, 860 + i, OPENERS[i + 2]), 128) for i in range(3)]
+    P = [(f"e13p{i}", p.user(300 + 80 * i, 870 + i, OPENERS[i + 6]), 160) for i in range(8)]
+    S = [("e13s0", p.user(600, 880, OPENERS[16], EL_LONG_ASK), 768), ("e13s1", p.user(400, 881, OPENERS[17]), 128)]
+    refs = run.ensure_refs(st, C + P + S)
+    sim = SimFile(run.out / "elastic13-sim.txt")
+    env = {**B5_ENV, "STRATA_METAL_SLOTS_IDLE_S": "10", "STRATA_METAL_SLOTS_SIM": str(sim.path)}
+    data: dict = {"per_slot_gb": round(per, 3)}
+    got: dict = {}
+    with Server(run, "elastic13-on", 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"}, extra_args=EL_CACHE) as srv:
+        hl = HealthLog(srv)
+        try:
+            srv.throwaway()
+            hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+            # part 5: the idle retire
+            em = srv.elog.mark()
+            res, *_ = run_clients(srv, C, 0.05)
+            got.update(res)
+            t_c = now()
+            hl.settle("retired", hl.last().get("retired", 0), 3.0, 30)
+            lines = srv.elog.since(em)
+            ret = retires(lines)
+            rise = hl.rises("retired", t_c)
+            sl = hl.last()
+            k = sl.get("present", 0)
+            data["part5"] = {"retired": ret, "retire_after_s": [round(x - t_c, 2) for x in rise], "slots": sl}
+            run.check(st, "13.3 part 5: no pressure, 10 s idle - the empty slots retire (idle, rank 1 or 2, each idle >= "
+                      "10 s), the ones holding a conversation stay",
+                      len(ret) >= 4 and all(x["why"] == "idle" and x["rank"] <= 2 and x["idle_s"] >= 10.0 for x in ret) and
+                      1 <= k <= 3 and k + len(ret) == 8, data["part5"])
+            # part 1: few fit - the keep set so that no slot is addable and no deficit (room about -0.3 GB: a deficit
+            # needs a drop of 0.7 GB more, an add a rise of 2.3 GB)
+            room = el_converge(srv, sim, -0.3, k0)
+            time.sleep(1.2)
+            sl = hl.last()
+            data["part1_set"] = {"room_gb": room, "keep_gb": round(sim.keep or k0, 2), "slots": sl}
+            r0, a0, em = sl.get("retired", 0), sl.get("added", 0), srv.elog.mark()
+            t0 = now()
+            ps = []
+            for lab, m, n in P:
+                ps.append(Req(srv.url, m, n, lab).start())
+                time.sleep(0.25)
+            time.sleep(1.5)
+            sl1 = hl.last()
+            pres_max, add_max = hl.max_of("present", t0, now()), hl.max_of("addable", t0, now())
+            data["part1"] = {"present_max": pres_max, "addable_max": add_max, "slots": sl1,
+                             "added": sl1.get("added", 0) - a0, "retired": sl1.get("retired", 0) - r0}
+            run.check(st, "13.3 part 1: few fit - 8 requests 0.25 s apart: present at most 3, addable 0, nothing added "
+                      "or retired, the rest waiting", room is not None and pres_max <= 3 and add_max == 0 and
+                      sl1.get("added", 0) == a0 and sl1.get("retired", 0) == r0 and (sl1.get("waiting") or 0) >= 1,
+                      data["part1"])
+            # part 2: the room returns while they wait
+            t_l = now()
+            sim.set_keep(None)
+            for r in ps:
+                got[r.label] = r.wait()
+            t1 = now()
+            sl = hl.last()
+            adds = [x for x in srv.elog.since(em) if re.search(r"strata batch: slot \d+ added at its", x)]
+            firsts = [(r.label, round(r.r["t_start"] + (r.r.get("t_first") or 1e9), 2)) for r in ps]
+            order = [lab for lab, _ in sorted(firsts, key=lambda x: x[1])]
+            rise = hl.rises("added", t_l, t1)
+            data["part2"] = {"added": sl.get("added", 0) - a0, "add_lines": adds, "added_after_s": [round(x - t_l, 2) for x in rise],
+                             "first_token_at": firsts, "statuses": [r.r.get("status") for r in ps], "slots": sl}
+            run.check(st, "13.3 part 2: the keep lowered while they wait - slots added at the next admissions (an add "
+                      "line, BGEN or BYIELD, for each), none before the keep came down; first tokens in arrival order",
+                      sl.get("added", 0) - a0 >= 1 and len(adds) == sl.get("added", 0) - a0 and
+                      sl.get("added", 0) - a0 <= 8 - k and order == [r.label for r in ps] and
+                      all(r.r.get("status") == 200 for r in ps), data["part2"])
+            # part 6: present 0 and addable 0; a long solo request; a second one waits, the first never stops
+            time.sleep(6.0)   # past RETIRE_MIN_IDLE_S
+            sim.set_keep(k0 + 400.0)
+            empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 40)
+            sl = hl.last()
+            a0 = sl.get("added", 0)
+            s0 = Req(srv.url, S[0][1], S[0][2], S[0][0]).start()
+            s0.wait_tokens(20, 60)
+            t_2 = now()
+            s1 = Req(srv.url, S[1][1], S[1][2], S[1][0]).start()
+            got[S[0][0]] = s0.wait()
+            got[S[1][0]] = s1.wait()
+            t_e = now()
+            r0, r1 = s0.r, s1.r
+            end0 = r0["t_start"] + r0["t_end"]
+            first1 = r1["t_start"] + (r1.get("t_first") or 1e9)
+            data["part6"] = {"empty": empty, "max_gap_s": max_gap(r0), "second_first_token_after_first_end_s": round(first1 - end0, 2),
+                             "second_sent_after_s": round(t_2 - r0["t_start"], 2), "present_max": hl.max_of("present", t_2, t_e),
+                             "added": hl.last().get("added", 0) - a0, "statuses": [r0.get("status"), r1.get("status")]}
+            run.check(st, "13.3 part 6: present 0 and addable 0 - a long solo request runs, a second waits for it; the "
+                      "first never stops (no gap over 2 s), no slot added",
+                      empty and max_gap(r0) < 2.0 and first1 >= end0 - 0.05 and data["part6"]["present_max"] == 0 and
+                      data["part6"]["added"] == 0 and r0.get("status") == 200 and r1.get("status") == 200, data["part6"])
+            sim.set_keep(None)
+        finally:
+            hl.stop()
+            data["health_rows"] = [[round(t - hl.rows[0][0], 2), s.get("present"), s.get("addable"), s.get("pressure"),
+                                    s.get("waiting"), s.get("retired"), s.get("added"), s.get("room_mib")]
+                                   for t, s, _ in hl.rows] if hl.rows else []
+    eq = {k: run.same(refs[k], v) for k, v in got.items()}
+    run.check(st, f"every answer ({len(eq)}) equals the same request alone on --batch 0 (temperature 0)",
+              len(eq) == len(C) + len(P) + len(S) and all(e["equal"] for e in eq.values()),
+              {k: v for k, v in eq.items() if not v["equal"]} or f"{len(eq)} of {len(eq)} equal")
+    data["answers"] = {k: brief(v) for k, v in got.items()}
+    run.stage_result(st, data)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
           "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic, "elastic0": stage_elastic0,
-          "elastic3": stage_elastic3, "elastic4": stage_elastic4}
+          "elastic3": stage_elastic3, "elastic4": stage_elastic4, "elastic5": stage_elastic5,
+          "elastic13": stage_elastic13}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
           "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360, "elastic0": 200,
-          "elastic3": 300, "elastic4": 420}
+          "elastic3": 300, "elastic4": 420, "elastic5": 300, "elastic13": 240}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 elastic4 soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 elastic4 elastic5 elastic13 soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
