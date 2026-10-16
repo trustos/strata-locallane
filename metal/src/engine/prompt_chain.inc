@@ -116,6 +116,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
+    const double th1 = now_ms();
     if (ple_on_) {
         std::vector<uint32_t> rows((size_t) nT * strata::kernels::PLE_N_HEADS);
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -128,6 +129,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         if (!ss.ple.table->gather_batch(rows.data(), (size_t) nT, b.pemb.as<float>(), err)) return false;
     }
     b.host_ms += now_ms() - th0;
+    const double th2 = now_ms();
     std::vector<mtl::Dispatch> ds;
     ds.reserve(2400);
     nb_ = false;
@@ -365,7 +367,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                 mtl::Arg::B(W_, T("output_hc_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
     }
-    const double g = cx_->run(ds);
+    // STRATA_METAL_KPROF_PROMPT=R (timing tooling): every chunk of R rows or more runs with one encoder a dispatch and
+    // a GPU timestamp at each end (run_timed: the same dispatches in the same order, so the same results), and the
+    // chunk's kernels are printed by class with their FLOPs and bytes
+    static const int kpr = std::getenv("STRATA_METAL_KPROF_PROMPT") ? std::atoi(std::getenv("STRATA_METAL_KPROF_PROMPT")) : 0;
+    const double g = kpr > 0 && nT >= kpr ? pc_kprof(ds, nT, pos0, th1 - th0, th2 - th1, now_ms() - th2) : cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
     // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
@@ -389,6 +395,101 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     last_T_ = 0;   // nothing to commit
     return true;
+}
+
+// STRATA_METAL_KPROF_PROMPT: the chunk's dispatches through run_timed, then one line a kernel class (the pipeline; a
+// dequantization by its tensor, a GEMM by its weight) with its GPU ms, share, FLOPs and bytes.  The expert GEMMs' rows
+// (the plan's padded rows) and experts are read after the run: the LAST layer's, taken for every layer.
+double Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0, double emb_ms, double ple_ms, double build_ms) {
+    PromptBufs& b = pb_;
+    std::vector<double> st, en;
+    const double t0 = now_ms();
+    const double g = cx_->run_timed(ds, st, en);
+    const double wall = now_ms() - t0;
+    ++b.kprof_n;
+    std::map<uint64_t, std::string> tname;
+    for (const auto& [k, v] : f_.tensors) {
+        std::string n = k;
+        if (n.rfind("blk.", 0) == 0) n = n.substr(n.find('.', 4) + 1);
+        tname[v.offset] = n;
+    }
+    const std::map<const mtl::Buffer*, std::string> wname = {
+        {&b.WD, "hc_down+inject"}, {&b.WU, "hc_up"}, {&b.Wqkv, "attn_qkv"}, {&b.Wz, "attn_gate"}, {&b.Wal, "ssm_alpha"},
+        {&b.Wbe, "ssm_beta"}, {&b.Wout, "out"}, {&b.Wq, "attn_q"}, {&b.Wk, "attn_k"}, {&b.Wv, "attn_v"},
+        {&b.Wiq, "indexer_q"}, {&b.Wik, "indexer_k"}, {&b.Wr, "router"}, {&b.Wsg, "shexp_gate_inp"},
+        {&b.Wshg, "shexp_gate"}, {&b.Wshu, "shexp_up"}, {&b.Wshd, "shexp_down"}, {&b.Wpk, "ple_key"}, {&b.Wpv, "ple_value"}};
+    // the last layer's plan: padded rows, tiles, experts touched
+    const uint32_t* meta = b.meta.as<uint32_t>();
+    const double tiles = meta[0], prow = meta[1];
+    std::vector<char> seen(NEXP, 0);
+    const int32_t* ids = b.ids.as<int32_t>();
+    int nexp = 0;
+    for (int i = 0; i < nT * TOPK; ++i)
+        if (ids[i] >= 0 && ids[i] < NEXP && !seen[(size_t) ids[i]]) { seen[(size_t) ids[i]] = 1; ++nexp; }
+    const gguf::Tensor &eg = T("blk.0.ffn_gate_exps.weight"), &ed = T("blk.0.ffn_down_exps.weight");
+    const double gu_bytes = 2.0 * (double) ref::row_bytes(eg.type, N) * NFF, d_bytes = (double) ref::row_bytes(ed.type, NFF) * N;
+    struct Row { double ms = 0, flop = 0, bytes = 0; int n = 0; };
+    std::map<std::string, Row> by;
+    double busy = 0, gaps = 0;
+    for (size_t i = 0; i < ds.size(); ++i) {
+        const mtl::Dispatch& d = ds[i];
+        std::string c = "?";
+        auto pk = pkey_of_.find(d.p);
+        if (pk != pkey_of_.end()) c = pk->second.substr(0, pk->second.find('#'));
+        if (c.rfind("pc:", 0) == 0) c = c.substr(3);
+        double flop = 0, bytes = 0;
+        auto gemm_args = [&](size_t ai) {
+            PcGemmArgs a{};
+            if (ai < d.args.size() && d.args[ai].bytes.size() >= sizeof a) std::memcpy(&a, d.args[ai].bytes.data(), sizeof a);
+            return a;
+        };
+        if (c.rfind("dq_f16_", 0) == 0) {
+            PcDqArgs a{};
+            std::memcpy(&a, d.args[2].bytes.data(), sizeof a);
+            if (d.args[0].buf == &W_ && tname.count(d.args[0].off)) c += " " + tname[d.args[0].off];
+            bytes = (double) a.row_bytes * a.n_out + 2.0 * a.n_in * a.n_out;
+        } else if (c.rfind("gemm_f16_", 0) == 0) {
+            const PcGemmArgs a = gemm_args(3);
+            auto w = wname.find(d.args[1].buf);
+            c += " " + (w != wname.end() ? w->second : std::string("?"));
+            flop = 2.0 * a.M * a.N * a.K;
+            bytes = 2.0 * a.M * a.K + 2.0 * a.N * a.K + 4.0 * a.M * a.N;
+        } else if (c.rfind("gemm_hc_up", 0) == 0) {
+            const PcGemmArgs a = gemm_args(5);
+            flop = 2.0 * a.M * a.N * a.K;
+            bytes = 2.0 * a.M * a.K + 2.0 * a.N * a.K + 6.0 * a.M * a.N / HC;
+        } else if (c.rfind("mm_gu", 0) == 0) {
+            flop = 2.0 * prow * N * 2.0 * NFF;
+            bytes = nexp * gu_bytes + 2.0 * prow * N + 2.0 * prow * NFF;
+        } else if (c.rfind("mm_down", 0) == 0) {
+            flop = 2.0 * prow * NFF * N;
+            bytes = nexp * d_bytes + 2.0 * prow * NFF + 4.0 * prow * N;
+        }
+        Row& r = by[c];
+        r.ms += en[i] - st[i];
+        r.flop += flop;
+        r.bytes += bytes;
+        ++r.n;
+        busy += en[i] - st[i];
+        if (i > 0) gaps += std::max(0.0, st[i] - en[i - 1]);
+    }
+    std::vector<std::pair<double, std::string>> rows;
+    for (const auto& [c, r] : by) rows.push_back({r.ms, c});
+    std::sort(rows.rbegin(), rows.rend());
+    std::fprintf(stderr, "strata metal kprof prompt: chunk %d: %d rows at cell %lld, %zu dispatches, GPU %.2f ms (kernels %.2f, gaps "
+                         "between encoders %.2f), wall %.1f ms; host rows before it: embedding %.1f ms, PLE rows %.1f ms, the "
+                         "dispatch list %.1f ms; last layer's plan: %d of %d experts, %.0f padded rows in %.0f tiles (%.1f rows an expert)\n",
+                 b.kprof_n, nT, (long long) pos0, ds.size(), 1000.0 * g, busy, gaps, wall, emb_ms, ple_ms, build_ms, nexp, NEXP, prow,
+                 tiles, nexp ? (double) nT * TOPK / nexp : 0.0);
+    for (const auto& [m, c] : rows) {
+        const Row& r = by[c];
+        char extra[128] = "";
+        if (r.flop > 0 || r.bytes > 0)
+            std::snprintf(extra, sizeof extra, "  %8.1f GFLOP %6.2f TFLOPS  %7.3f GB %6.1f GB/s", r.flop * 1e-9,
+                          m > 0 ? r.flop / (m * 1e-3) * 1e-12 : 0.0, r.bytes * 1e-9, m > 0 ? r.bytes / (m * 1e-3) * 1e-9 : 0.0);
+        std::fprintf(stderr, "strata metal kprof prompt: %9.3f ms %5.1f%%  x%-4d %-34s%s\n", m, 100.0 * m / busy, r.n, c.c_str(), extra);
+    }
+    return g;
 }
 
 // the prompt chain's chunk rows (Window::prompt; init_slots makes the prompt buffers at it, window_prompt_chunk reads it)

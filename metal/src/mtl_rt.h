@@ -109,6 +109,9 @@ public:
     // missing experts are put in place).  Returns the GPU time in seconds.
     double run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, void (*at_cut)(void*, int),
                          void* user);
+    // Timing tooling: run()'s serial semantics, one encoder per dispatch with a GPU timestamp at its start and end
+    // (ms from the first dispatch's start).  Returns the command buffer's GPU time in seconds.
+    double run_timed(const std::vector<Dispatch>& ds, std::vector<double>& start_ms, std::vector<double>& end_ms);
     // One command buffer per `run_cb` call, empty or not: measures commit+wait round trips.
     double run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds = nullptr);
 

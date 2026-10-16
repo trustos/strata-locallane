@@ -355,6 +355,77 @@ double Context::run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_
     return now_s() - t0;
 }
 
+// timing tooling (STRATA_METAL_KPROF_PROMPT): run's serial semantics with one compute encoder per dispatch and a GPU
+// timestamp at each encoder's start and end (Apple GPUs sample at stage boundaries only).  The same dispatches in the
+// same order, each encoder waiting on a fence the one before it updates (no overlap, as in run's serial encoder), so
+// the results are the run's; only the encoder boundaries are extra.
+double Context::run_timed(const std::vector<Dispatch>& ds, std::vector<double>& start_ms, std::vector<double>& end_ms) {
+    start_ms.assign(ds.size(), 0.0);
+    end_ms.assign(ds.size(), 0.0);
+    @autoreleasepool {
+        id<MTLCounterSet> ts = nil;
+        for (id<MTLCounterSet> cs in impl_->dev.counterSets)
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
+        if (ts == nil || ![impl_->dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            std::fprintf(stderr, "mtl: run_timed: no stage-boundary timestamps on this GPU\n");
+            return run(ds);
+        }
+        constexpr size_t PER = 2048;   // samples a buffer (two a dispatch)
+        std::vector<id<MTLCounterSampleBuffer>> sbs;
+        for (size_t i = 0; i < 2 * ds.size(); i += PER) {
+            MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
+            sd.counterSet = ts;
+            sd.storageMode = MTLStorageModeShared;
+            sd.sampleCount = PER;
+            NSError* e = nil;
+            id<MTLCounterSampleBuffer> sb = [impl_->dev newCounterSampleBufferWithDescriptor:sd error:&e];
+            if (sb == nil) {
+                std::fprintf(stderr, "mtl: run_timed: no sample buffer: %s\n", e ? [[e localizedDescription] UTF8String] : "?");
+                return run(ds);
+            }
+            sbs.push_back(sb);
+        }
+        MTLTimestamp c0 = 0, g0 = 0, c1 = 0, g1 = 0;
+        [impl_->dev sampleTimestamps:&c0 gpuTimestamp:&g0];
+        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLFence> fence = [impl_->dev newFence];   // each encoder waits for the one before it: run()'s serial order
+        for (size_t i = 0; i < ds.size(); ++i) {
+            MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+            pd.dispatchType = MTLDispatchTypeSerial;
+            const size_t s = 2 * i;
+            pd.sampleBufferAttachments[0].sampleBuffer = sbs[s / PER];
+            pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = s % PER;
+            pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = s % PER + 1;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDescriptor:pd];
+            if (i > 0) [enc waitForFence:fence];
+            encode(enc, ds[i]);
+            [enc updateFence:fence];
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        [impl_->dev sampleTimestamps:&c1 gpuTimestamp:&g1];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+            std::exit(5);
+        }
+        const double ns_per_tick = g1 > g0 ? (double) (c1 - c0) / (double) (g1 - g0) : 1.0;
+        uint64_t t_first = 0;
+        for (size_t b = 0; b < sbs.size(); ++b) {
+            const size_t n = std::min(PER, 2 * ds.size() - b * PER);
+            NSData* d = [sbs[b] resolveCounterRange:NSMakeRange(0, n)];
+            const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*) d.bytes;
+            for (size_t j = 0; j + 1 < n; j += 2) {
+                const size_t i = (b * PER + j) / 2;
+                if (i == 0) t_first = r[j].timestamp;
+                start_ms[i] = (double) (r[j].timestamp - t_first) * ns_per_tick * 1e-6;
+                end_ms[i] = (double) (r[j + 1].timestamp - t_first) * ns_per_tick * 1e-6;
+            }
+        }
+        return cb.GPUEndTime - cb.GPUStartTime;
+    }
+}
+
 void Context::warm(const std::vector<Dispatch>& ds, double seconds) {
     const double t0 = now_s();
     while (now_s() - t0 < seconds) run(ds);
