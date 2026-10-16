@@ -67,6 +67,13 @@ Stages:
               (cached_tokens = the length moved) and equal the same turn continued from its slot with no retire (B2's
               slot_source path: the same read point).  Then with STRATA_METAL_SLOTS_MOVE0=0 (B2): a second turn reads
               its prompt again.
+  elastic4    B4 (spec 5.3, 5.4, 6.2 step 2; STRATA_METAL_CC_MMAP=1): five conversations' first turns one at a time on
+              --batch 8 (each parks the one before; the cache's floor lowered to 256 MiB), then the sim file's keep
+              beyond the Mac: the cache withdraws, evicts down to its floor before any slot retires, and the footprint
+              drops by what it evicted (the memory leaves the process); every idle slot retires.  The keep lowered: the
+              budget grows back to the size asked after CC_GROW_S of room, CC_GROW_QUIET_S after the last cut.  The same
+              schedule without the switch is the control (no eviction, the budget stays withdrawn).  Every first turn,
+              and each second turn restored from the cache, equals the control's (the same read point).
   soak[:S]    S seconds (default 300) of mixed concurrency on --batch 8 (1..8 clients, prompts 50..8208 tokens, some
               cancelled, some next turns): no ERR lines, no failed request, no footprint growth.
 
@@ -2375,18 +2382,160 @@ def stage_elastic3(run: Run) -> None:
     run.stage_result(st, data)
 
 
+RX_EVICTED = re.compile(r"strata batch: elastic: the conversation cache evicted (\d+) conversations, (\d+) MiB \(([^;]*); "
+                        r"asked (\d+) MiB; held (\d+) -> (\d+) MiB, budget (\d+) -> (\d+) MiB, mapped (\d+) -> (\d+) MiB\): "
+                        r"footprint ([0-9.]+) -> ([0-9.]+) GB, available ([0-9.-]+) -> ([0-9.-]+) GB")
+RX_GROWN = re.compile(r"the conversation cache's budget grown back (\d+) -> (\d+) MiB")
+RX_WITHDRAWN = re.compile(r"the conversation cache's budget withdrawn (\d+) -> (\d+) MiB")
+EL4_CONVS = (11, 13, 15, 17, 19)   # Lima, November, Papa, Romeo, Tango: first content tokens differ
+EL4_TOKENS = 64
+
+
+def stage_elastic4(run: Run) -> None:
+    """B4 (docs/METAL_ELASTIC_B_SPEC.md 5.3, 5.4, 6.2 step 2) on the real weights.  Two servers with the same settings
+    and schedule, one with STRATA_METAL_CC_MMAP=1: --batch 8, STRATA_METAL_SLOTS_ELASTIC=1, the night candidate's cache
+    (4096 MiB, 16) with its floor at 256 MiB (STRATA_METAL_CC_FLOOR_MIB) so that five short conversations fill it past
+    the floor.  The five first turns go one at a time (each parks the one before it, about 250 MB each, mostly checkpoint
+    state).  The sim file's keep beyond the Mac: the cache's unfilled budget is withdrawn, then (MMAP) parked ones are
+    evicted down to the floor, oldest first, BEFORE any slot retires, and the footprint drops by what was evicted at
+    once; every idle slot retires.  The keep lowered to 0: (MMAP) the budget grows back to 4096 MiB after CC_GROW_S of
+    room and CC_GROW_QUIET_S after the last retire; without the switch it stays withdrawn.  Then three second turns one
+    at a time: the newest parked conversation (restored from mmap'd memory), the last live one (parked, then restored)
+    and the oldest (evicted with MMAP: it reads its prompt again; recorded, not judged - another read point, E1).
+    Every first turn and the two restored second turns equal the control's (temperature 0, the same read points)."""
+    st = "elastic4"
+    p = run.prompts
+    mt = EL4_TOKENS
+    phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
+    k0 = max(7.0, 0.15 * phys)
+    names = [f"c{i}" for i in range(len(EL4_CONVS))]
+    m0 = {n: cc_messages(p, c, 0, []) for n, c in zip(names, EL4_CONVS)}
+    m1: dict = {}
+    data: dict = {}
+
+    def one(name: str, mmap: bool) -> dict:
+        sim = SimFile(run.out / f"{name}-sim.txt")
+        env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
+               "STRATA_METAL_SLOTS_SIM": str(sim.path), "STRATA_METAL_CC_FLOOR_MIB": "256",
+               **({"STRATA_METAL_CC_MMAP": "1"} if mmap else {})}
+        d: dict = {}
+        with Server(run, name, 8, engine_env=env, server_env={"STRATA_PARALLEL_FIFO": "1"}, extra_args=EL_CACHE) as srv:
+            hl = HealthLog(srv)
+            cc = lambda: hl.rows[-1][2] if hl.rows else {}
+            try:
+                srv.throwaway()
+                hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
+                em = srv.elog.mark()
+                got0 = {}
+                for n in names:                 # one at a time: each on the solo path, each parks the one before
+                    got0[n] = Req(srv.url, m0[n], mt, n + "t0").start().wait(150)
+                srv.idle(20)
+                time.sleep(1.5)
+                d["turn1_got"] = got0
+                d["turn1"] = {k: brief(v) for k, v in got0.items()}
+                d["present0"] = hl.last().get("present")
+                d["cache0"] = dict(cc())
+                sim.set_keep(k0 + 400.0)        # far beyond the Mac
+                t_k = now()
+                empty = hl.wait(lambda s: s.get("present") == 0 and s.get("addable") == 0, 45)
+                time.sleep(1.5)
+                d["empty"] = {"after_s": round(now() - t_k, 1), "ok": empty, "slots": hl.last(), "cache": dict(cc())}
+                lines = srv.elog.since(em)
+                d["evicted"] = [{"conversations": int(m.group(1)), "mib": int(m.group(2)), "why": m.group(3),
+                                 "held": [int(m.group(5)), int(m.group(6))], "budget": [int(m.group(7)), int(m.group(8))],
+                                 "mapped": [int(m.group(9)), int(m.group(10))],
+                                 "footprint_gb": [float(m.group(11)), float(m.group(12))],
+                                 "available_gb": [float(m.group(13)), float(m.group(14))], "line": i}
+                                for i, m in enumerate(map(RX_EVICTED.search, lines)) if m]
+                d["withdrawn"] = [{"from": int(m.group(1)), "to": int(m.group(2)), "line": i}
+                                  for i, m in enumerate(map(RX_WITHDRAWN.search, lines)) if m]
+                d["retired"] = [{"slot": int(m.group(1)), "why": m.group(2), "site": m.group(3), "rank": int(m.group(4)),
+                                 "line": i} for i, m in enumerate(map(RX_RETIRED.search, lines)) if m]
+                em2 = srv.elog.mark()
+                sim.set_keep(0.0)               # the VM and every other program gone
+                t_low = now()
+                cfg = int(d["cache0"].get("configured_mib") or 4096)
+                grow_wait = 10 + 30 + 20
+                grown = hl.wait(lambda s: (cc().get("budget_mib") or 0) >= cfg, grow_wait if mmap else 50)
+                d["grow"] = {"after_s": round(now() - t_low, 1), "ok": grown, "cache": dict(cc()),
+                             "lines": [ln for ln in srv.elog.since(em2) if RX_GROWN.search(ln)]}
+                em3 = srv.elog.mark()
+                got1 = {}
+                for n in (names[-2], names[-1], names[0]):   # the newest parked, the last live, the oldest
+                    if n not in m1:
+                        m1[n] = cc_messages(p, EL4_CONVS[names.index(n)], 1,
+                                            m0[n] + [{"role": "assistant", "content": got0[n].get("text") or ""}])
+                    got1[n] = Req(srv.url, m1[n], mt, n + "t1").start().wait(150)
+                srv.idle(20)
+                d["turn2_got"] = got1
+                d["turn2"] = {k: brief(v) for k, v in got1.items()}
+                d["cc"] = cc_log(srv.elog.since(em))
+                d["cc_turn2"] = cc_log(srv.elog.since(em3))
+                d["slots_end"] = hl.last()
+                d["cache_end"] = dict(cc())
+                sim.set_keep(None)
+            finally:
+                hl.stop()
+        return d
+
+    on = one("elastic4-on", True)
+    off = one("elastic4-off", False)
+    g1_on, g1_off = on.pop("turn1_got"), off.pop("turn1_got")
+    g2_on, g2_off = on.pop("turn2_got"), off.pop("turn2_got")
+    data["on"], data["off"] = on, off
+    same1 = {n: run.same(g1_off[n], g1_on[n]) for n in names}
+    run.check(st, "every first turn equals the control's (STRATA_METAL_CC_MMAP unset)", all(v["equal"] for v in same1.values()),
+              same1)
+    ev = on["evicted"]
+    first_retire = min((r["line"] for r in on["retired"] if r["why"] == "pressure"), default=10 ** 9)
+    freed = sum(e["mib"] for e in ev)
+    drop_gb = sum(e["footprint_gb"][0] - e["footprint_gb"][1] for e in ev)
+    run.check(st, "the keep beyond the Mac (MMAP): withdrawn, then parked conversations evicted down to the floor before "
+              "the first retire, oldest first; the footprint drops by >= 90% of what was evicted, at once",
+              bool(on["withdrawn"]) and bool(ev) and ev[0]["line"] < first_retire and
+              sum(e["conversations"] for e in ev) >= 3 and ev[-1]["held"][1] <= 256 and
+              drop_gb * 1e9 >= 0.9 * freed * 2 ** 20,
+              {"withdrawn": on["withdrawn"], "evicted": ev, "freed_mib": freed, "footprint_drop_gb": round(drop_gb, 3),
+               "first_retire_line": first_retire, "cache0": on["cache0"], "cache_empty": on["empty"]["cache"]})
+    run.check(st, "every idle slot retired (MMAP and the control)",
+              on["empty"]["ok"] and off["empty"]["ok"] and len(on["retired"]) == on["present0"] and
+              len(off["retired"]) == off["present0"],
+              {"on": on["retired"], "off": off["retired"]})
+    run.check(st, "the control (no MMAP): nothing evicted, the budget withdrawn and not grown back",
+              not off["evicted"] and bool(off["withdrawn"]) and not off["grow"]["ok"] and not off["grow"]["lines"],
+              {"withdrawn": off["withdrawn"], "grow": off["grow"]})
+    run.check(st, "the keep lowered (MMAP): the budget grows back to the size asked, after CC_GROW_S of room and "
+              "CC_GROW_QUIET_S after the last retire",
+              on["grow"]["ok"] and len(on["grow"]["lines"]) >= 1, on["grow"])
+    restored = (names[-2], names[-1])
+    same2 = {n: run.same(g2_off[n], g2_on[n]) for n in restored}
+    cached = {n: [g2_on[n].get("cached_tokens"), g2_off[n].get("cached_tokens")] for n in names[-2:] + names[:1]}
+    run.check(st, "the newest parked and the last live conversation: their second turns restored from the cache at the "
+              "control's read point, and equal to the control's",
+              all(cached[n][0] == cached[n][1] and (cached[n][0] or 0) > 1000 for n in restored) and
+              all(v["equal"] for v in same2.values()),
+              {"same": same2, "cached": cached, "restores_on": on["cc_turn2"]["restored"], "restores_off": off["cc_turn2"]["restored"]})
+    data["evicted_turn2"] = {"cached": cached[names[0]], "same_as_control": run.same(g2_off[names[0]], g2_on[names[0]]),
+                             "note": "evicted with MMAP: it reads its prompt again (another read point, E1): recorded only"}
+    run.check(st, "no conversation cache failure line", not on["cc"]["bad"] and not off["cc"]["bad"],
+              {"on": on["cc"]["bad"], "off": off["cc"]["bad"]})
+    data["park_ms"] = {"on": [x["ms"] for x in on["cc"]["parked"]], "off": [x["ms"] for x in off["cc"]["parked"]]}
+    data["restore_ms"] = {"on": [x["ms"] for x in on["cc"]["restored"]], "off": [x["ms"] for x in off["cc"]["restored"]]}
+    run.stage_result(st, data)
+
+
 STAGES = {"parity": stage_parity, "paths": stage_paths, "pictures": stage_pictures, "throughput": stage_throughput,
           "soloagain": stage_soloagain, "agent": stage_agent, "solospeed": stage_solospeed, "tputshort": stage_tputshort,
           "drafts": stage_drafts, "convcache": stage_convcache, "elastic": stage_elastic, "elastic0": stage_elastic0,
-          "elastic3": stage_elastic3}
+          "elastic3": stage_elastic3, "elastic4": stage_elastic4}
 NEED_S = {"parity": 600, "paths": 420, "pictures": 480, "throughput": 600, "soloagain": 300, "agent": 1200,
           "solospeed": 240, "tputshort": 90, "drafts": 120, "convcache": 600, "elastic": 360, "elastic0": 200,
-          "elastic3": 300}
+          "elastic3": 300, "elastic4": 420}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 soak[:SECONDS]")
+    ap.add_argument("stages", nargs="+", help="parity paths pictures throughput soloagain agent solospeed drafts convcache elastic elastic0 elastic3 elastic4 soak[:SECONDS]")
     ap.add_argument("--config", default=str(ROOT / "strata-q2_0.json"))
     ap.add_argument("--exe", default=str(ROOT / "build-metal/strata"))
     ap.add_argument("--out", required=True)
