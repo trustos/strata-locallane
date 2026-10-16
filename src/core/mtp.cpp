@@ -57,7 +57,7 @@
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t prompt_len, std::string& err);
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
@@ -1389,7 +1389,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                          bool sync) {
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    // prompt_len: STRATA_METAL_MTP_PREFILL_WINDOW=1 (R2a) skips the rows no draft can read; else unused
+    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, prompt_len_, err);
 #endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();

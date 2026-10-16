@@ -207,4 +207,13 @@ int64_t window_prompt_min_rows();
 /// else between the pieces (a BYIELD, a cancel, another read) just leaves them unused.  The tokens are copied.
 void window_prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
 
+/// R2a (docs/METAL_READ_SPEC.md; STRATA_METAL_MTP_PREFILL_WINDOW=1, else only stored): the checkpoints a read of a
+/// prompt of prompt_len tokens saves at its cuts (the root, message, turn and pin cells; <= 0 for none, up to 4), told
+/// before it reads.  The draft layer then keeps the 2,114 rows before each, besides the prompt's last 2,114, so a
+/// later request that resumes there drafts from computed cells.  Counts only for that prompt length.
+void window_mtp_keep(int64_t prompt_len, const int64_t* cuts, int n);
+/// R2a: the read's next periodic checkpoint (saved at the first chunk end >= next_check; INT64_MAX none), told before
+/// each chunk's draft rows (it moves after each periodic checkpoint).  Counts only for that prompt length.
+void window_mtp_next_check(int64_t prompt_len, int64_t next_check);
+
 }  // namespace strata::metal_engine

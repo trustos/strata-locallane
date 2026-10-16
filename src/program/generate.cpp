@@ -8627,6 +8627,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#if defined(STRATA_GPU_METAL)
+            // R2a (STRATA_METAL_MTP_PREFILL_WINDOW; else only stored): the periodic checkpoint below may land at this
+            // chunk's end, so the draft layer keeps the rows before it
+            strata::metal_engine::window_mtp_next_check(pp_total, pp_next_check);
+#endif
             if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
             if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr)
                 std::fprintf(stderr, "strata serve: DRAFT_PREFILL path=%s mode=%d cells=%lld\n",
@@ -11933,6 +11938,14 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+#if defined(STRATA_GPU_METAL)
+            {   // R2a (STRATA_METAL_MTP_PREFILL_WINDOW; else only stored): the checkpoints this read saves at its cuts and
+                // its first periodic one, so the draft layer keeps the rows a request resuming there drafts over
+                const int64_t keep[4] = {root_at, message_at, turn_at, pin_at};
+                strata::metal_engine::window_mtp_keep(n, keep, 4);
+                strata::metal_engine::window_mtp_next_check(n, pp_next_check);
+            }
+#endif
             int64_t at = read_from;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;

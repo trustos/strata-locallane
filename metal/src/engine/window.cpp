@@ -25,6 +25,7 @@
 #include "window_batch.h"
 #include "window_sample.h"
 #include "ple_ahead.h"
+#include "mtp_window.h"
 #include "host_sampler.h"
 #include "strata/kernels/sampler.hpp"
 
@@ -187,6 +188,22 @@ public:
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
     // R1 (STRATA_METAL_PLE_AHEAD, prompt_chain.inc): the driver's next prompt piece (window_prompt_ahead)
     void prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
+    // R2a (STRATA_METAL_MTP_PREFILL_WINDOW=1, mtp_window.h): the checkpoints a read of a prompt of prompt_len tokens
+    // saves at its cuts (window_mtp_keep), its next periodic checkpoint (window_mtp_next_check), and the prompt length
+    // of one mtp_prefill call (the free mtp_prefill)
+    void mtp_keep(int64_t prompt_len, const int64_t* cuts, int n) {
+        mk_.cuts_for = prompt_len;
+        for (int i = 0; i < 4; ++i) mk_.cuts[i] = i < n ? cuts[i] : -1;
+    }
+    void mtp_next_check(int64_t prompt_len, int64_t next_check) { mk_.check_for = prompt_len; mk_.next_check = next_check; }
+    bool mtp_prefill_len(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t prompt_len, std::string& err) {
+        mk_.prompt_len = prompt_len;   // for this call only (the window's own calls skip nothing)
+        const bool ok = mtp_prefill(next_tokens, n, cell0, err);
+        mk_.prompt_len = 0;
+        return ok;
+    }
+    int64_t mtp_rows_skipped() const { return mk_.skipped; }
+    int64_t mtp_rows_computed() const { return mk_.rows; }
     // ---- batch slots (window_batch.inc): sequences 1..n beside the window's own (sequence 0)
     int init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) seqs_.size(); }
@@ -496,6 +513,15 @@ private:
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)
     const mtl::Buffer* mpsrc_ = nullptr;   // the drafter's prompt rows (nullptr: R_)
+    // R2a (STRATA_METAL_MTP_PREFILL_WINDOW=1, mtp_window.h; docs/METAL_READ_SPEC.md R2a): mtp_prefill skips the row
+    // groups no draft can read.  The driver's hints (window_mtp_keep, window_mtp_next_check) count only for the prompt
+    // they name; prompt_len is set by the free mtp_prefill for its call only.  Unused when it is off.
+    struct {
+        int64_t prompt_len = 0;
+        int64_t cuts_for = -1, cuts[4] = {-1, -1, -1, -1};
+        int64_t check_for = -1, next_check = INT64_MAX;
+        int64_t rows = 0, skipped = 0;   // the drafter's prompt rows computed and skipped (in all)
+    } mk_;
     bool coop_k4();
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
@@ -2061,6 +2087,19 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     }
 }
 
+// R2a: STRATA_METAL_MTP_PREFILL_WINDOW, read once
+static bool mtp_window_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_MTP_PREFILL_WINDOW");
+        const int m = mtp_window_mode_of(v);
+        if (m < 0) std::fprintf(stderr, "strata metal: STRATA_METAL_MTP_PREFILL_WINDOW=%s is not 0 or 1: off\n", v);
+        if (m > 0) std::fprintf(stderr, "strata metal: STRATA_METAL_MTP_PREFILL_WINDOW=1: the draft layer computes only "
+                                        "the prompt rows a draft can read (R2a)\n");
+        return m > 0;
+    }();
+    return on;
+}
+
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
@@ -2076,13 +2115,26 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     membp_ = &mpemb_;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
+    // R2a: the groups (the same groups of MAXT rows) whose cells no draft can read are skipped whole
+    const bool win = mtp_window_on();
+    MtpKeep keep;
+    if (win) {
+        keep.prompt_len = mk_.prompt_len;
+        if (mk_.cuts_for == mk_.prompt_len) { keep.cuts = mk_.cuts; keep.n_cuts = 4; }
+        if (mk_.check_for == mk_.prompt_len) keep.next_check = mk_.next_check;
+    }
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
+        if (win && !mtp_rows_needed(cell0 + c, cell0 + c + k, cell0 + n, keep)) {
+            mk_.skipped += k;
+            continue;
+        }
+        mk_.rows += k;
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);
     }
     membp_ = nullptr;
-    cx_->run_graph(ds);
+    if (!win || !ds.empty()) cx_->run_graph(ds);
     return true;
 }
 
@@ -2808,9 +2860,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     }
     return true;
 }
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t prompt_len, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
-    return g_window->mtp_prefill(next_tokens, n, cell0, err);
+    return g_window->mtp_prefill_len(next_tokens, n, cell0, prompt_len, err);   // R2a: the prompt's length
 }
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err) {

@@ -587,6 +587,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = 0;
     const auto pa0 = pa_;
+    const int64_t mk_rows0 = mk_.rows, mk_skip0 = mk_.skipped;
     struct NextOff {   // R1: Window::prompt's next chunk is only valid inside this call
         Window* w;
         ~NextOff() { w->pa_next_ = nullptr; w->pa_next_n_ = 0; }
@@ -613,6 +614,11 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         std::fprintf(stderr, "strata metal: prompt %lld tokens in %.1f ms (GPU %.1f ms, host rows %.1f ms, drafter rows %.1f ms) "
                              "-> %.1f tok/s\n", (long long) n, now_ms() - t0, pb_.gpu_ms, pb_.host_ms, pb_.mtp_ms,
                      1000.0 * (double) n / (now_ms() - t0));
+    if (mtp_window_on() && (std::getenv("STRATA_METAL_TRACE") || std::getenv("STRATA_METAL_PROFILE")))
+        std::fprintf(stderr, "strata metal: drafter rows (R2a): %lld tokens at cell %lld: %lld rows computed, %lld skipped "
+                             "(in all: %lld computed, %lld skipped)\n", (long long) n, (long long) pos0,
+                     (long long) (mk_.rows - mk_rows0), (long long) (mk_.skipped - mk_skip0), (long long) mk_.rows,
+                     (long long) mk_.skipped);
     if (ple_ahead_mode() > 0 && (ple_ahead_mode() == 2 || std::getenv("STRATA_METAL_TRACE") || std::getenv("STRATA_METAL_PROFILE")))
         std::fprintf(stderr, "strata metal: PLE ahead%s: %lld tokens: %lld pieces started ahead, %lld used, %lld dropped; "
                              "checked %lld, %lld bytes differ; helper %.1f ms, join waited %.1f ms (in all: %lld used, %lld "

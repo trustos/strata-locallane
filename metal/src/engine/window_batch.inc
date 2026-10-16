@@ -1662,3 +1662,11 @@ int64_t window_prompt_min_rows() { return window_up() ? g_the_window->prompt_pie
 void window_prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0) {
     if (window_up()) g_the_window->prompt_ahead(tokens, n, pos0);
 }
+
+void window_mtp_keep(int64_t prompt_len, const int64_t* cuts, int n) {
+    if (window_up()) g_the_window->mtp_keep(prompt_len, cuts, n);
+}
+
+void window_mtp_next_check(int64_t prompt_len, int64_t next_check) {
+    if (window_up()) g_the_window->mtp_next_check(prompt_len, next_check);
+}
