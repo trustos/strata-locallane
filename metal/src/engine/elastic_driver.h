@@ -24,6 +24,8 @@ struct ElasticSettings {
     double cc_floor_mib = 2048;      // STRATA_METAL_CC_FLOOR_MIB: A2's floor
     double cc_grow_s = 10;           // STRATA_METAL_CC_GROW_S: B4, the cache grows back after this long of room (5.4)
     double cc_grow_quiet_s = 30;     // STRATA_METAL_CC_GROW_QUIET_S: ... and this long after a withdraw, eviction or retire
+    double swapout_pps = 1000;       // STRATA_METAL_SLOTS_SWAPOUT_PPS: B5, swap-outs above this (pages/s) on two intervals
+                                     // running count as WARN (0: off; ElasticSwapRate)
     static double num(const char* name, double dflt) {
         const char* e = std::getenv(name);
         return e && *e ? std::atof(e) : dflt;
@@ -38,6 +40,7 @@ struct ElasticSettings {
         s.cc_floor_mib = std::max(0.0, num("STRATA_METAL_CC_FLOOR_MIB", s.cc_floor_mib));
         s.cc_grow_s = std::max(0.0, num("STRATA_METAL_CC_GROW_S", s.cc_grow_s));
         s.cc_grow_quiet_s = std::max(0.0, num("STRATA_METAL_CC_GROW_QUIET_S", s.cc_grow_quiet_s));
+        s.swapout_pps = std::max(0.0, num("STRATA_METAL_SLOTS_SWAPOUT_PPS", s.swapout_pps));
         return s;
     }
 };
@@ -56,6 +59,29 @@ struct ElasticGrow {
         if (t_s - since < grow_s || t_s - last_cut < quiet_s) return 0;
         since = -1;
         return target;
+    }
+};
+
+/// B5 (6.2 step 0): macOS's swap-outs as pressure.  The background rate measured on this Mac was 0 pages/s: the
+/// cumulative count stood at 73,759,187 from 15:28 to 21:20 on 2026-10-16 (every elastic run's SLOTS lines, the UTM VM
+/// up, the test queue's engines at 8 slots), and every 1 s sample of a 30-minute probe read 0 (METAL_ELASTIC_B_SPEC.md
+/// 19.1).  So a rate above `pps` over an interval of at least 1 s, on two intervals running, counts as WARN (the
+/// gate opens, nothing is added) until an interval at or below it.  A reading sooner than 1 s after the interval's
+/// start keeps the verdict; a counter that went down counts as 0; pps 0 is off.  feed: true while the rule holds.
+struct ElasticSwapRate {
+    double t_prev = -1;   // the interval's start (s); < 0: no reading yet
+    uint64_t n_prev = 0;  // the count there
+    int above = 0;        // intervals above pps running
+    double rate = 0;      // the last interval's pages/s
+    bool feed(double t_s, uint64_t swapouts, double pps) {
+        if (pps <= 0) { above = 0; return false; }
+        if (t_prev < 0) { t_prev = t_s; n_prev = swapouts; return false; }
+        if (t_s - t_prev < 1.0) return above >= 2;
+        rate = swapouts >= n_prev ? (double) (swapouts - n_prev) / (t_s - t_prev) : 0.0;
+        t_prev = t_s;
+        n_prev = swapouts;
+        above = rate > pps ? above + 1 : 0;
+        return above >= 2;
     }
 };
 

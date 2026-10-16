@@ -754,6 +754,28 @@ int main() {
         const ElasticSettings st = ElasticSettings::from_env();
         check(st.cc_grow_s == 10 && st.cc_grow_quiet_s == 30, "(l7) the defaults: STRATA_METAL_CC_GROW_S 10, quiet 30 s", 0);
     }
+    // (m) B5 (6.2 step 0): swap-outs as pressure.  The rate over an interval of at least 1 s above pps on two intervals
+    // running counts as WARN, until an interval at or below it; a reading sooner than 1 s after the last keeps the
+    // verdict; pps 0 is off; a counter that went down counts as 0
+    {
+        ElasticSwapRate r;
+        bool ok = !r.feed(0, 1000, 1000) && !r.feed(1, 1000 + 500, 1000);
+        check(ok && !r.feed(2, 1500 + 5000, 1000), "(m1) one interval above 1000 pages/s: not yet", 0);
+        check(r.feed(3, 6500 + 2000, 1000) && r.rate == 2000, "(m2) two running: WARN (the rate 2000 pages/s)", 0);
+        check(r.feed(3.5, 8500 + 10, 1000), "(m3) a reading 0.5 s later: the verdict kept", 0);
+        check(!r.feed(4.5, 8510 + 900, 1000), "(m4) the next interval below 1000 pages/s (607): cleared", 0);
+        check(!r.feed(5.5, 9410 + 3000, 1000) && r.feed(6.5, 12410 + 3000, 1000), "(m5) two more above: WARN again", 0);
+        ElasticSwapRate z;
+        check(!z.feed(0, 0, 0) && !z.feed(1, 1000000, 0) && !z.feed(2, 2000000, 0), "(m6) pps 0: off", 0);
+        ElasticSwapRate d;
+        ok = !d.feed(0, 5000, 100) && !d.feed(1, 10, 100) && !d.feed(2, 20, 100);
+        check(ok && d.rate == 10, "(m7) the counter went down: that interval counts 0", 0);
+        ElasticSwapRate g;   // a long gap between readings (the idle wait's tick is 1 s; a solo decode's TICK_MS)
+        ok = !g.feed(0, 0, 1000) && !g.feed(10, 5000, 1000) && !g.feed(20, 10000, 1000);
+        check(ok && g.rate == 500, "(m8) 5000 pages over 10 s: 500 pages/s, below", 0);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.swapout_pps == 1000, "(m9) the default: STRATA_METAL_SLOTS_SWAPOUT_PPS 1000", st.swapout_pps);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
