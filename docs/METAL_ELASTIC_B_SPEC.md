@@ -1,9 +1,33 @@
 # Elastic slots, step B: slots added and retired while the engine runs (detailed design)
 
 Branch `mb-elastic-b`, from `mb-elastic` at `4059b91` (A2 `STRATA_METAL_CC_YIELD=1` and D1 `STRATA_PARALLEL_FIFO=1`, on
-`mb-read`: R1 and R2a). This is a design only: no code and no engine run. Every line number was read at `4059b91`. The
-parent design is `docs/METAL_ELASTIC_SPEC.md` (§1 the code today, §2 option B); this file replaces its option B with
-the detail needed to build it.
+`mb-read`: R1 and R2a). Every line number was read at `4059b91`. The parent design is `docs/METAL_ELASTIC_SPEC.md` (§1
+the code today, §2 option B); this file replaces its option B with the detail needed to build it. B1 is built; its
+results are at the end (§15).
+
+**Revised after review (2026-10-16).** A skeptic's review asked for these changes, all made below:
+- `set_budget` stops when only pinned entries are left, clamps the budget to at least the bytes held, never 0, and
+  `retain` is guarded against the wrap (§11, §6.2; blocking 1).
+- A fourth tick site, (d), at the solo decode's window boundary, so pressure is answered during a long solo decode
+  (§6.1, R7, §13.3 step 7; blocking 2).
+- Rank 2 through the live conversation needs `live_ok` and is not taken at sites (c) and (d) (§4.2).
+- `idle_since` is stamped at an add and at every `BDONE` and `BADM 0` (§4.2, §11).
+- Swapouts are logged only; a rate rule waits for a measured background rate (§6.2, §6.4).
+- B5 is tested by injecting the event, not with `memory_pressure -S` (§12).
+- An absent slot's session is "known but absent": `window_seq_of` aborts for it instead of falling through to
+  sequence 0 (§9 R12).
+- B1 keeps empty entries only inside the self-test, so a running engine has no dangling owner, and `seq_of`/`kv_of`
+  scan present slots only (§13.1).
+- `window_slots()` is the range; `window_slots_present()` is the count present (§13.1).
+- The sim file is part of B1 (§13.1).
+- B2's start with 0 or 1 present sizes `rb_` and the shells to the range (§7.1).
+- After a real allocation refusal, `addable` is 0 for a back-off (§3.1).
+- Site (b) releases `in_mu` before the tick (§6.1).
+- The race's guarantee is reworded (§8.2).
+- B2's retire-before-evict is a temporary inversion (§5.2).
+- The ledger does not count `host_reserve` again (§5.1).
+- §5.5 names one keep per row.
+- X5 fills with a NaN pattern (§13.2).
 
 The ask (2026-10-16): the number of agents the local engine serves at once follows what memory allows at each moment
 (for example the user's UTM VM takes about 17 GB). Any number up to the kernels' 8; the rest wait in order.
@@ -93,7 +117,8 @@ All of these are read only when `STRATA_METAL_SLOTS_ELASTIC=1`.
 | `STRATA_METAL_CC_GROW_S` | 10 | the cache's budget grows back only after this long of room |
 | `STRATA_METAL_CC_FLOOR_MIB` | 2048 | A2's floor; the cache never shrinks below it except at CRITICAL |
 | `STRATA_METAL_CC_MMAP` | unset | B4: the cache's segments come from `mmap` and an eviction gives memory back. Without it, step 2 of §6.2 is skipped |
-| `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick when its mtime changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc 1` (the next `try_alloc` returns empty). This is how a test changes the keep while the engine runs |
+| `STRATA_METAL_SLOTS_SIM` | unset | **test only**: a file read at each tick (and at each `slot_add`) when its mtime, size or inode changes. It holds lines `keep_gb <x>` (replaces `STRATA_METAL_KEEP_FREE_GB` in the run-time rule), `level <1\|2\|4>` (macOS's level) and `refuse_alloc <k>` (in the next `slot_add`, the k-th buffer's `try_alloc` returns empty, once; k = 1 is the first buffer, a larger k tests the buffers already made being freed). This is how a test changes the keep while the engine runs |
+| `STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S` | 10 | after Metal refused a slot's memory, `addable` is 0 for this long (§3.1) |
 
 A2 (`STRATA_METAL_CC_YIELD=1`) is recommended with B: it decides the start. B works without it; the start then uses
 today's rule.
@@ -110,6 +135,10 @@ today's rule.
   - **0, no room.** The rule said no, or Metal refused. Print `SLOTS …` with `addable=0`, then
     `ERR BGEN: no room for slot b (room X MiB, a slot needs Y MiB)`, in that order. The server's pump then has
     `addable=0` before the request thread reads the ERR.
+  - **After a real allocation refusal** (Metal said no while the ledger said there was room), `addable` stays 0 for
+    `STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S` (default 10 s; `ElasticIn::backoff`). Otherwise `BROOM` → `SLOTS addable=1`
+    → `BGEN` → "no room" could repeat at once, and each loop is a new admission, so none of them counts toward the
+    server's `BGEN_REFUSALS_MAX`.
   - **-1.** A programming error: `ERR BGEN: …`.
 - **`BYIELD ys` for an absent slot ys.** The same add, then the copy at `:11788`. On 0 the yield is not taken, as when
   the copy fails today (`:11813`). The read goes on.
@@ -169,13 +198,19 @@ A slot is never retired when it is:
 | rank | the idle slot | what retiring it loses |
 |---|---|---|
 | 1 | holds nothing: `!cached`, or `ids` empty | nothing |
-| 2 | its conversation is held elsewhere, either:<br>- in sequence 0's live conversation (`live` starts with `ids`);<br>- in a parked entry (`conversations.best(ids).tokens ≥ ids.size() - 1`);<br>- in another idle slot whose `ids` start with this one's | nothing |
+| 2 | its conversation is held elsewhere, either:<br>- in sequence 0's live conversation (`live` starts with `ids`), only when `live_ok` and only at sites (a) and (b): during a prompt read (site c) `live_ok` is false (`generate.cpp:11306`) and sequence 0 is being overwritten, and during a solo decode (site d) it is the running request's;<br>- in a parked entry (`conversations.best(ids).tokens ≥ ids.size() - 1`);<br>- in another idle slot whose `ids` start with this one's | nothing |
 | 3 | its conversation is held only here, and sequence 0 may take it (§4.4) | nothing: it becomes the live conversation. The previous live one is parked by the normal park, if the cache takes it |
 | 4 | its conversation is held only here, and sequence 0 may not take it now | the slot cache. Its next turn reads its prompt again: about 12 to 37 s for 20K to 60K tokens at 1,600 tok/s |
 
-Within a rank the slot idle longest goes first. The driver tracks idle time in a Metal-only side vector: each tick
-compares each slot's `active` with the last tick's and stamps `idle_since` when a slot went idle. No `BDONE` site
-changes (§11).
+Within a rank the slot idle longest goes first. The driver tracks idle time in a Metal-only side vector
+`idle_since`, stamped:
+- when the slot is added;
+- at every `BDONE` (the request in the slot ended);
+- at every `BADM 0` (a `BGEN` admission that ended at once).
+
+Comparing `active` between ticks is not enough: a slot that never went from active to idle, or a request that starts
+and ends between two ticks, would keep an old stamp, and `RETIRE_MIN_IDLE_S` would not protect it. Each stamp is one
+Metal-only line beside the `BDONE`/`BADM` print (§11).
 
 ### 4.3 When
 
@@ -243,6 +278,10 @@ A tick takes one `mem_reading()` (`window.cpp:1326`), changed in two ways:
 This is the same reading the start rule uses. The cache guard's own reading (`sample_host_memory`, which counts only
 the file cache above its floor) stays as it is for parks (parent spec §5, "two readings").
 
+`mem_reading` also folds `g_host_reserve` (A2's cache budget) into `am.host_reserve`. The run-time ledger ignores that
+field: the cache's unfilled part is U below, and the held part is already in the reading. Counting `host_reserve` as
+well would count U twice.
+
 What is already held is inside this reading: the slots present, the cache's bytes, the row cache and the arena. So,
 unlike at start, only what was promised and not yet taken is added on top:
 - **U**, the cache's unfilled budget: `max(0, B − Hc)`, with budget B and held bytes `Hc = conversations.bytes()`.
@@ -263,6 +302,9 @@ room      = free − max(0, Fl − Hc)  [+ max(0, Hc − Fl) with STRATA_METAL_C
 addable   = level ≥ WARN ? 0 : clamp(floor((room − ADD_HYST) / per), 0, absent)
 ```
 
+Us is counted twice when `base = L − W` binds the anonymous term, because L already counts every slot in full. That
+also errs toward fewer slots only.
+
 P is counted although the row cache may already hold part of it. That bias is conservative, at most 0.5 GB. The resident
 and anonymous caps are the start rule's own (`arena_budget.h:84-101`). A streamed engine's arena is filled once and held,
 so no `arena_min` is added at run time.
@@ -279,6 +321,12 @@ What has the strongest claim on memory, first to last:
 So:
 - an add may take the cache's whole unfilled budget, and with B4 parked bytes above the floor;
 - pressure takes from the cache first and from idle slots second.
+
+**A temporary inversion before B4.** Without `STRATA_METAL_CC_MMAP`, evicting a parked conversation frees nothing back
+to macOS (its segments are `std::vector`s; parent spec `METAL_ELASTIC_SPEC.md:37`). So B2 under pressure withdraws the
+unfilled budget and then retires idle slots, rank 4 included, while parked conversations above the floor stay. That
+puts idle slots' caches (3) below parked conversations (4) for as long as B4 is not built. B4 restores the order: evict
+down to the floor first (§6.2 step 2), retire second.
 
 ### 5.3 What an add does to the cache
 
@@ -309,13 +357,15 @@ add (§5.3) and under pressure (§6.2).
 
 ### 5.5 The numbers today
 
-These are A2's run under the stand-in (`STRATA_METAL_KEEP_FREE_GB=42.6`; 56.0 GB available after loading and before the slots, so about 48.05 GB once the 4 slots hold their 7.95 GB).
+Rows 1 and 2 are A2's run under the stand-in (`STRATA_METAL_KEEP_FREE_GB=42.6`; 56.0 GB available after loading and
+before the slots, so about 48.05 GB once the 4 slots hold their 7.95 GB). Row 3 is the real VM with the default keep
+(20.6 GB = 15% of 137.4 GB) and no stand-in: 7.1 GB available with 8 slots and the VM.
 
-| moment | free | U | slack | room | addable | what happens |
-|---|---|---|---|---|---|---|
-| after start: 4 of 8 made, cache 3.96 GB, held 0 | 3.95 | 3.96 | ≈ 0 | 3.95 − 2.15 = 1.80 | 0 | nothing (the 5th slot did not fit at start either) |
-| the VM stops (+22 GB available) | 25.95 | 3.96 | 22.0 | 23.8 | min(4, 11) = 4 | 4 slots added at the next 4 admissions, each 1.987 GB; the cache keeps its 3.96 GB; afterwards T = min(17.18, 0 + 25.95 − 7.95 − 0 − 1) = 17.0, so the cache grows to 17.0 GB after 10 s |
-| the VM starts beside 8 slots (5 running, 3 idle); cache 4.29 GB, held 3.0 | −15.0 | 1.29 | −16.3 | — | 0 | (1) withdraw: B' = 3.0, slack −15.0; (2) skipped without MMAP, else evict 0.85 down to the 2.15 floor; (3) retire the 3 idle slots over 3 ticks, slack −9.0; then "pressure with every remaining slot running: admissions stop". The 20.6 GB keep absorbs the 9 GB |
+| moment | keep | free | U | slack | room | addable | what happens |
+|---|---|---|---|---|---|---|---|
+| after start: 4 of 8 made, cache 3.96 GB, held 0 | 42.6 (stand-in) | 3.95 | 3.96 | ≈ 0 | 3.95 − 2.15 = 1.80 | 0 | nothing (the 5th slot did not fit at start either) |
+| the VM stops (+22 GB available) | 42.6 (stand-in) | 25.95 | 3.96 | 22.0 | 23.8 | min(4, 11) = 4 | 4 slots added at the next 4 admissions, each 1.987 GB; the cache keeps its 3.96 GB; afterwards T = min(17.18, 0 + 25.95 − 7.95 − 0 − 1) = 17.0, so the cache grows to 17.0 GB after 10 s |
+| the VM starts beside 8 slots (5 running, 3 idle); cache 4.29 GB, held 3.0; 7.1 available | 20.6 (default) | −15.0 | 1.29 | −16.3 | — | 0 | (1) withdraw: B' = 3.0, slack −15.0; (2) skipped without MMAP, else evict 0.85 down to the 2.15 floor; (3) retire the 3 idle slots over 3 ticks, slack −9.0; then "pressure with every remaining slot running: admissions stop". The 20.6 GB keep absorbs the 9 GB |
 
 The arithmetic is in `arena_budget_test` case (i) (§13).
 
@@ -326,21 +376,35 @@ The arithmetic is in `arena_budget_test` case (i) (§13).
 ### 6.1 The tick
 
 One function, `elastic_tick(site)`, on the main thread. It runs at most once per `TICK_MS`, or sooner on a level change
-from the dispatch source (B5). Its three sites:
+from the dispatch source (B5). Its four sites:
 - **(a) after every `batch_step()`** in the main loop (`:10476`), that is at a window boundary. The window is committed
   and the GPU is idle.
 - **(b) the idle wait.** `next_line` becomes `wait_for(1 s)` in a loop that runs the tick on each timeout. This is a
-  Metal-only branch inside the lambda (§11). B5 adds the dispatch handler's `in_cv.notify_all()`, which wakes it at once.
+  Metal-only branch inside the lambda (§11). The wait **releases `in_mu` before it calls `elastic_tick`** and takes it
+  again after: the tick scans `in_lines` under `in_mu` (the rank checks, the `BGEN`/`BYIELD` protection), so calling
+  it with the lock held would deadlock. B5 adds the dispatch handler's `in_cv.notify_all()`, which wakes it at once.
 - **(c) a prompt read's chunk boundary**, after the `in_lines` scan at `:11768-11782`. Here a retire is allowed for
   every slot but the read's (`admit_slot`, `ys`), and the sequence-0 move of §4.4 is not.
+- **(d) the solo decode's window boundary.** A request alone takes the solo `GEN` path (`server.py:1643-1653` sends
+  `GEN` when no slot is busy and nobody waits), and its whole decode, tens of seconds to minutes, runs inside the `GEN`
+  handler until `DONE`. It never returns to the main loop and never reaches sites (a) to (c). So the tick also runs at
+  the end of each round of that loop (`generate.cpp` ~:12943, after `p += a + 1`), after the round's commit. On Metal
+  the commit is synchronous (`Verifier::wait_commit` returns at once), so no command buffer is in flight there. Site (d)
+  is limited:
+  - rate-limited by `TICK_MS` like the others (a round is 10 to 40 ms; the tick's cost is one reading, about 10 µs);
+  - only step 1 (withdraw) and the retirement of present idle slots of ranks 1, 2 (not through the live
+    conversation) and 4;
+  - no `slot_add`, no sequence-0 move (rank 3), and sequence 0 is never touched: it is the running request's.
 
 It also runs at once, outside the rate limit, on `BROOM` (§8.1).
 
 ### 6.2 Response, in order (each step only if the one before did not clear it)
 
 0. **Read.** Take one reading (§5.1) and the level: the max of `kern.memorystatus_vm_pressure_level`, the dispatch
-   source's last level (B5) and the sim file's `level`. A rise in `host_statistics64` swapouts since the last tick
-   counts as WARN.
+   source's last level (B5) and the sim file's `level`. Swapouts are logged, not counted: this Mac showed 73.7M
+   cumulative swapouts over 9 days of uptime while its level read 1, so macOS swaps out in the background and a rise
+   alone says nothing. A rate rule (for example more than N pages/s on two ticks running) waits until B5 has measured
+   the background rate.
 1. **Withdraw** (free and reversible), if `slack < 0` on this one reading. Set
    `B' = max(Fl, Hc + max(0, free))`: the cache's unfilled budget is cut to what is free. Nothing is evicted and no
    memory moves.
@@ -354,7 +418,10 @@ It also runs at once, outside the rate limit, on `BROOM` (§8.1).
 
 **The gate for steps 2 and 3:**
 - `slack' < −RETIRE_HYST` on two readings at least 1 s apart, or the level ≥ WARN on one reading.
-- At CRITICAL, Fl = 0 for the plan: after the idle slots, the cache may go to 0.
+- At CRITICAL, Fl = 0 for the plan: after the idle slots, the cache may give up its floor too, down to its pinned
+  bytes. It never reaches a budget of 0: `set_budget` clamps the budget to at least the bytes it still holds and at
+  least 1 byte (§11), so `enabled()` stays true and every park path keeps working (a park that does not fit is
+  skipped).
 
 **Back to normal:** `slack ≥ 0` and the level NORMAL. The gate's two-reading counter resets.
 
@@ -371,8 +438,8 @@ It also runs at once, outside the rate limit, on `BROOM` (§8.1).
 The parent spec §1.4 surveyed them. B uses:
 - `mem_reading()`: microseconds, already used at start;
 - `sysctlbyname("kern.memorystatus_vm_pressure_level")`: 1 normal, 2 warn, 4 critical. Read 1 on 2026-10-16;
-- `host_statistics64` `swapouts` and `compressor_page_count`: logged in each `SLOTS` line's tail and on `/health`, and a
-  swapout rise counts as WARN;
+- `host_statistics64` `swapouts` and `compressor_page_count`: logged in each `SLOTS` line's tail and on `/health`, not
+  counted as pressure (§6.2 step 0);
 - **B5:** `dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, NORMAL|WARN|CRITICAL, q)` on a private serial
   queue. Its handler stores the level in a `std::atomic<int>` and calls `in_cv.notify_all()`. Nothing else: it never
   touches engine state. It is registered only with the switch on.
@@ -391,6 +458,12 @@ A smaller keep, now that the engine can give memory back, is a later measured ch
 - It returns the count present, which may be 0 or 1. The verifier keeps every `want` shell (Metal branch,
   `verify.cpp:2772`). The driver keeps `o.batch = want`, `bs` sized `want` and `bslot_ss[0]` with `want` shells
   (`:8030-8044`), so `--batch` stays on with 0 or 1 present.
+- **0 or 1 present at start.** Today `init_slots` returns early when `fit < 2` (`window_batch.inc:183-189`), and
+  `verify.cpp:2770-2775` clears `slots_` when `got < 2`. Then `rb_` is never sized, the owners and their `ple_prev` are
+  never set, and a later `slot_add` fails in `run_batch` with "the batch row bindings are not set". The elastic path
+  therefore does the table's set-up whatever count is present: `rb_` sized (36/12), `owners_[0..want)` kept with
+  `ple_prev = {-1,-1}`, `seqs_` sized `want`, and the verifier's elastic branch keeps every shell and `slot_sp_` for
+  each.
 - `INFO` (the Metal block at `:9706-9715`): `INFO slots_elastic=1 slots_present=<decimal mask>`; `batch_slots=` is the cap.
 - The cache keeps A2's start budget. The driver keeps `cc_floor` and `cc_max = --conversation-cache-mib asked` for the
   ledger.
@@ -449,8 +522,10 @@ solo request runs on and the waiter waits in order. This is what keeps a running
 a slot it cannot get.
 
 **The race.** `addable` can fall between the server's look and the engine's `BGEN`. Then a promoted request waits for a
-slot with its state live in sequence 0. If another request takes sequence 0 meanwhile, that state is parked, and it is
-restored at the promoted request's `BGEN`. The request is delayed, never cut, and its answer is the same.
+slot with its state live in sequence 0. If another request takes sequence 0 meanwhile, that state is parked when the
+cache takes it, and it is restored at the promoted request's `BGEN`. Under a withdrawn budget the park can be skipped
+(`make_room` refuses); the promoted request then reads its prompt again at its `BGEN`. Either way the request is
+delayed, never cut, and its answer is the same; only how much later it comes differs.
 
 ### 8.3 `/health` (and `/metrics`)
 
@@ -481,11 +556,12 @@ restored at the promoted request's `BGEN`. The request is delayed, never cut, an
 | R4 | pointers handed out | `WindowKv` (`kv_of`) is used inside one park, restore or snapshot call on the main thread, and nothing keeps it across calls. The driver holds no slot buffer pointer |
 | R5 | the driver's own slot state | A slot that is active, `partial` or `admit_slot` is never retired. Neither is one named by a `BGEN` or `BYIELD` waiting in `in_lines` (scanned under `in_mu` just before the retire), or one idle for less than 5 s |
 | R6 | engine and server | `SLOTS` is advisory, and the engine decides at `BGEN`: an absent slot is added, or refused with "no room". A retire never meets a `BGEN` already parsed, because both are on the main thread. A `BGEN` still queued protects its slot (R5). A stale `addable` costs at most one refusal and a wait |
-| R7 | the cache | `set_budget` and evictions run on the main thread at ticks. A tick never runs inside `park_current`, a restore or a snapshot, because those run to completion on the same thread |
+| R7 | the cache | `set_budget` and evictions run on the main thread at ticks, and a tick runs only at sites (a) to (d) of §6.1: after `batch_step()`, in the idle wait with `in_mu` released, at a prompt read's chunk boundary, and at a solo decode's round end after its commit. None of them is inside `park_current`, a restore or a snapshot, because those run to completion on the same thread. Site (d) only withdraws and retires idle slots (ranks 1, 2, 4); it never touches sequence 0 or the cache's entries except through `set_budget` |
 | R8 | the dispatch handler (B5) | It writes an atomic and notifies a condition variable. That is all |
 | R9 | the verifier | `slot_sp_` is indexed by slot and stays valid through a retire. Admission sets it again (`set_slot_sampling`, `:13141`) |
 | R10 | pictures and #879 | The slots are text-only, unchanged. After `nan_flush` the cached slots are cleared (rank 1), and running ones are tainted as today |
-| R11 | sequence 0 during a read | The §4.4 move runs only at sites (a) and (b), never at (c) |
+| R11 | sequence 0 during a read or a solo decode | The §4.4 move runs only at sites (a) and (b), never at (c) or (d) |
+| R12 | a hook aimed at an absent slot's session | `window_seq_of` returns -1 for a session it does not know, and the shared hooks (`conversation_state.cpp:172/198` checkpoint save and restore, `session.cpp:158` `session_zero`) treat -1 as sequence 0. A checkpoint, reset or `session_zero` aimed at an absent slot's shell would then act on the live sequence. So `window_seq_of` tells the two apart: a session that owns an absent slot (known, not present) makes it print the slot and abort, rather than fall through to sequence 0. No Metal caller does this today; the abort makes a future one loud. `Window::seq_of` itself returns -1 for it (it scans present slots only), and `Window::owner_absent(ss)` says which case it is |
 
 ---
 
@@ -519,9 +595,27 @@ restored at the promoted request's `BGEN`. The request is delayed, never cut, an
 | `metal/src/engine/window_batch.h` | no (included under Metal only) | `window_slots_elastic`, `window_slot_present`, `window_slot_add`, `window_slot_retire`, `window_slot_room` | none needed |
 | `metal/src/engine/arena_budget.h` | no | `ElasticIn`, `ElasticPlan`, `elastic_plan()` (§5, pure arithmetic), `ElasticGate` (the two-reading counter, pure) | none needed |
 | `metal/tests/arena_budget_test.cpp` | no | case (i) | none needed |
-| `src/program/generate.cpp` | **yes** | §7: the start block (inside the existing guard at `:8023`); the INFO line (existing guard `:9706`); `BGEN`/`BYIELD` add; `BROOM`; the tick and its side state; `next_line`'s timed wait | each its own `#if defined(STRATA_GPU_METAL)` block; the unifdef diff must be empty |
-| `src/core/verify.cpp` | **yes** | keep every shell when elastic (inside the existing Metal branch, `:2760-2779`) | the existing guard |
-| `include/strata/core/conversation_cache.hpp` | **yes** | `set_budget(bytes)` (lowers or raises `budget_`, evicts the oldest unpinned entries while `bytes() > budget_`, drops `reuse_` first, never sets 0; returns bytes freed), `budget()`, `configured()` | `#if defined(STRATA_GPU_METAL)` around the members |
+| `src/program/generate.cpp` | **yes** | §7: the start block (inside the existing guard at `:8023`); the INFO line (existing guard `:9706`); `BGEN`/`BYIELD` add; `BROOM`; the tick and its side state; the tick at site (d) in the solo decode loop; the `idle_since` stamps beside each `BDONE` and `BADM 0`; `next_line`'s timed wait | each its own `#if defined(STRATA_GPU_METAL)` block; the unifdef diff must be empty |
+| `src/core/verify.cpp` | **yes** | keep every shell when elastic, also with 0 or 1 present (inside the existing Metal branch, `:2760-2779`) | the existing guard |
+| `include/strata/core/conversation_cache.hpp` | **yes** | `SetBudget set_budget(size_t target)`, `budget()`, `configured()`, and the `retain` guard below | `#if defined(STRATA_GPU_METAL)` around the members and the guard |
+
+**The `set_budget` contract** (it must terminate and must never leave `budget_ < bytes_`):
+1. If `bytes() > target`, drop `reuse_` first.
+2. While `bytes() > target`, call `evict_oldest()`; **stop as soon as it returns false** (only pinned entries are left).
+   A loop on `bytes() > budget_` alone would never end once only pinned entries remain, and would hang the main thread
+   at a tick.
+3. Set `budget_ = max(target, bytes(), 1)`. The floor is the pinned bytes, and the budget is never 0, so `enabled()`
+   stays true.
+4. Return `{freed, budget_}`: the bytes freed and the budget in effect, which may be above the target.
+
+And `retain()` gets the guard `bytes_ <= budget_ &&` before `candidate.bytes() <= budget_ - bytes_`
+(`conversation_cache.hpp:225`). Without it the `size_t` subtraction wraps when `bytes_ > budget_`, and retained K/V
+would be accepted with no limit at all: the opposite of a memory cut. With the clamp in step 3 this cannot happen
+through `set_budget`; the guard is there anyway, as `make_room` (`:266-275`) and `can_fit` already have theirs.
+
+`conversation_cache_test` gets the case: a pinned entry larger than the target, then `set_budget(0)`; it terminates,
+`budget() >= bytes()`, `budget() >= 1`, `enabled()` is true, and a following `retain()` of a large candidate is
+refused.
 | `include/strata/core/conversation_buffer.hpp` | **yes** | B4: `Segment` as `std::vector<uint8_t, MmapAlloc>` when `STRATA_METAL_CC_MMAP=1` (runtime choice inside a Metal-only allocator: `mmap(MAP_ANON)` / `munmap` for ≥ 1 MiB, `operator new` below) | `#if defined(STRATA_GPU_METAL)` |
 | `src/core/conversation_cache_test.cpp` | **yes** | `set_budget` cases | `#if defined(STRATA_GPU_METAL)` |
 | `serve/server.py`, `serve/test_parallel_elastic.py` (new) | Python (both backends) | §8 | keyed on `INFO slots_elastic=1`, which only a Metal engine with the switch prints |
@@ -537,10 +631,10 @@ test.
 | step | what | gate (tests) | engine time |
 |---|---|---|---|
 | **B1** (today) | `live`/`try_alloc`; the table with empty entries; `present`; `slot_add`/`slot_retire`; `elastic_plan` + `ElasticGate`; self-test X; hooks. Without driver changes the driver never sees an absent slot (§13.1) | `arena_budget_test` (i); self-test with the switch (X) and without (unchanged); no shared file touched | under 1 min of engine time per start (self-test 23 s + load), 2 starts in one pause |
-| **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 3 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the sim file); the server (§8); `ConversationCache::set_budget` (withdraw only) | fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.2) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
+| **B2** | the driver (§7: start with 0 to 8 present, add at `BGEN`/`BYIELD`, the tick at its 4 sites, idle retire ranks 1-2, pressure: withdraw + retire ranks 1, 2, 4, `SLOTS`/`BROOM`, the `idle_since` stamps); the server (§8); `ConversationCache::set_budget` (withdraw only, with §11's contract and the `retain` guard) | `conversation_cache_test` (the pinned case of §11); fake-engine tests (`serve/test_parallel_elastic.py`, no GPU); `batch_e2e.py elastic` (§13.3) with the sim file; unifdef for `generate.cpp`, `verify.cpp`, `conversation_cache.hpp` | one pause of at most 10 min |
 | **B3** | rank 3: the conversation moved into sequence 0 before retiring (§4.4) | `batch_e2e.py elastic` part 4: the moved conversation's next turn continues from the live one (`cached_tokens` = its length) and equals its replay | in B2's stage |
 | **B4** | `STRATA_METAL_CC_MMAP`: mmap'd segments; eviction in §5.3 and §6.2 step 2; the cache grows back (§5.4) | `conversation_cache_test` with a lowered and raised budget; a CPU-only probe: the footprint drops by the evicted bytes within 1 s (the CC review's test, with mmap) | none |
-| **B5** | the dispatch memory-pressure source and the swapout signal | unit: the handler sets the atomic (fire it with `memory_pressure -S -l warn`, a shell tool, no engine); the sim `level` path is already in B2 | none |
+| **B5** | the dispatch memory-pressure source; a swapout rate rule, if the measured background rate allows one | unit: the handler sets the atomic and notifies, by injecting the event (the handler called directly with each level). Not `memory_pressure -S -l warn`: it simulates pressure system-wide, so every process reacts (the UTM VM and the live engine among them), and it likely needs root. The sim `level` path is already in B2 | none |
 | **B6** | only if B1's X3 shows a first-window stall: the slot is made and touched on a helper thread, then published at a window boundary | self-test X3 again: the first window after an add within 10% of the one before | under 1 min |
 
 After B: C1 (slots sized to their conversation) reuses the `Us` term and the add/retire paths. D2 reads `/health`
@@ -559,11 +653,21 @@ slot, and only the self-test adds and retires.
 
 - `mtl::Context::live()`, `try_alloc(bytes, zero)` (`mtl_rt.h/.mm`).
 - In `Window`:
-  - `owners_` and `seqs_` sized `want` with the switch, the slots made at the front;
+  - `owners_` and `seqs_` sized `want` with the switch **inside the self-test only**, the slots made at the front.
+    Outside it, B1's table is the slots made, as today: the driver frees the shells beyond `got`
+    (`generate.cpp:8040` `bslot_ss[0].resize`), so `owners_` entries for slots not present would dangle, and in B1
+    nothing outside the self-test can add a slot. B2 keeps every shell (§7.1) and then sizes the table `want` always;
   - `present(q)`, which replaces `q > n_slots()` in the 8 checks of §1;
-  - `seq_of`, `kv_of` and the hooks skip empty entries;
-  - `slot_add`, `slot_retire`, `slot_room` (the §5.1 reading plus `elastic_plan`).
-- `selftest()` uses `n` = the present prefix (= `n_slots()` without the switch).
+  - `seq_of` and `kv_of` scan present slots only (never an absent entry's owner), and `owner_absent(ss)` (R12);
+  - `slot_add`, `slot_retire`, `slot_room` (the §5.1 reading plus `elastic_plan`), refused without the switch;
+  - the sim file (`STRATA_METAL_SLOTS_SIM`: `keep_gb`, `level`, `refuse_alloc`), read by `slot_room` and `slot_add`
+    when its mtime, size or inode changes, because X6 and X7 need it.
+- The hooks (`window_batch.h`): `window_slots_elastic`, `window_slot_present(q)`, `window_slots_present()`,
+  `window_slot_add`, `window_slot_retire`, `window_slot_room`. **`window_slots()` stays the range** (`n_slots()`, the
+  table's size); `window_slots_present()` is the count present. In B1 the driver calls none of the new hooks.
+  `window_seq_of` aborts for an absent slot's session (R12).
+- `selftest()` uses `n` = the present prefix (= `n_slots()` without the switch). Check L's `window_slots() == n`
+  becomes `window_slots() == n_slots() && window_slots_present() == n`; the two are the same without the switch.
 - `arena_budget.h`: `elastic_plan` and `ElasticGate`.
 
 ### 13.2 Tests
@@ -575,7 +679,7 @@ keep 20.6, P 0.5, M 1.0):
 |---|---|---|
 | i1 | §5.5 row 1 (4 present, cache 3.96 GB, held 0, available 48.05 with the stand-in keep 42.6) | slack within ±0.05 GB of 0; room 1.80; addable 0; no withdraw, no retire |
 | i2 | row 2 (+22 GB) | addable 4; each add's B' as §5.3 (the cache keeps 3.96 while free − per ≥ U); T after the 4 adds = 17.0 GB |
-| i3 | row 3 (VM beside 8, 3 idle, B 4.29, held 3.0) | withdraw to 3.0; with the gate on: retire 3, one per plan; then "nothing left" with slack −9.0; addable 0 |
+| i3 | row 3 (VM beside 8, 3 idle, B 4.29, held 3.0, available 7.1, the default keep 20.6) | withdraw to 3.0; with the gate on: retire 3, one per plan; then "nothing left" with slack −9.0; addable 0 |
 | i4 | slack −0.5 | withdraw only, gate closed |
 | i5 | slack −1.5 on one reading, then −1.5 0.5 s later, then −1.5 1.1 s later | gate opens only on the third (two readings ≥ 1 s apart) |
 | i6 | after a retire at deficit D | room < per + 1 GB, so addable 0 (no flap) |
@@ -590,14 +694,14 @@ keep 20.6, P 0.5, M 1.0):
 
 | check | what | pass |
 |---|---|---|
-| X1 | retire slot n, an idle twin | `live()` drops by exactly `seq_bytes_at(max_cells_)`; `present(n)` false; `seq_of(owner n)` −1; `run_batch` with row n, `seq_copy` to n, `seq_reset(n)` and `seq_checkpoint_save(n)` refuse ("no sequence") and change no state hash; `kv_of` finds nothing for it; footprint and available read before and 1 s after (logged: does the memory leave at once?) |
+| X1 | retire slot n, an idle twin | `live()` drops by exactly `seq_bytes_at(max_cells_)`; `present(n)` false; `seq_of(owner n)` −1 and `owner_absent(owner n)` true (R12: `window_seq_of` would abort, so it is not called); `run_batch` with row n, `seq_copy` to n, `seq_reset(n)` and `seq_checkpoint_save(n)` refuse ("no sequence") and change no state hash; `kv_of` finds nothing for it; footprint and available read before and 1 s after (logged: does the memory leave at once?) |
 | X2 | no running row cut: batch windows over slots 1..k run, and between two of them slot n−1 (idle) is retired | every row's token and logits equal its reference at every step (the identity rule) |
 | X3 | add slot n back (`try_alloc`, no K/V clear) | 1; `live()` back up by `per`; the state hash equals a freshly zeroed sequence's. Logged: the add's ms (today 82 with the `memset`), the footprint right after, and at the first window that binds slot n that window's ms against the one before (B6's decision) |
 | X4 | admission into the re-added slot: `seq_copy(twin i → n)`, then decode n beside slots 1..k | equal to prompt i's reference at every step |
-| X5 | as X4, but the new slot's K/V and pooled rows filled with 0xA5 after the add | equal to the reference (no clear is needed) |
+| X5 | as X4, but the new slot's K/V, scales and pooled rows filled with 0xFF bytes after the add: a NaN as fp16 (0xFFFF) and as f32 (0xFFFFFFFF), so any read of a cell or pooled row the admission and the decode did not write shows in the logits (0xA5A5 would be a finite half and prove nothing) | equal to the reference (no clear is needed) |
 | X6 | the ledger on the device: `slot_room` with a pretended keep (available − 1 GB, the sim file's `keep_gb`) | `elastic_plan` asks for retires; retire the idle ones it picks; with the keep put back: addable ≥ the number retired; add them back; everything equals the pure function's output for the same reading |
 | X7 | `try_alloc` refused (sim `refuse_alloc 1`) | `slot_add` returns 0; nothing changes: the slot stays absent, `live()` is unchanged, the other hashes are unchanged |
-| X8 | programming errors | `slot_add` of a present slot, `slot_retire` of an absent slot, of 0, or while `bpending_`: -1, nothing changes |
+| X8 | programming errors | `slot_add` of a present slot, of 0 or past the range, or while `bpending_`; `slot_retire` of an absent slot, of 0, or while `bpending_`: -1, nothing changes |
 
 **The default unchanged:**
 - the self-test without the switch: PASS, 51 checks, as before;
@@ -634,6 +738,11 @@ STRATA_METAL_SLOTS_SIM=<file> STRATA_METAL_SLOTS_IDLE_S=10`, with the parity pro
 5. **Idle retire.** No pressure, 10 s idle: empty slots retire, slots holding a unique conversation stay.
 6. **The solo rule.** Present 0 and addable 0 while a solo request runs. A second request waits; the solo one is not
    stopped (its token stream has no gap of more than 2 s).
+7. **Pressure during a solo decode (site d).** 3 idle slots present, one long solo request (`max_tokens` 2048) running.
+   Raise the sim file's `keep_gb` while it decodes.
+   - a retire is logged (and a `SLOTS` line printed) before its `DONE`;
+   - its answer equals its golden, and its token stream has no gap of more than 2 s;
+   - no slot is added and sequence 0 is not touched until `DONE`.
 
 Then stop the server with SIGINT and wait. One pause of at most 10 minutes.
 
