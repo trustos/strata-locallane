@@ -160,7 +160,7 @@ below WARN. The add then cuts the cache's unfilled promise by what the slot take
    - The K/V and pooled rows are not cleared. They are written before they are read (`window_batch.h:101`;
      `qsa_score` reads pooled rows only up to `(pos+1)/4+1`). Admission overwrites cells [0, n) and the GDN state with
      `seq_copy` from sequence 0.
-   - Self-test X5 proves it: it fills the new slot's K/V with 0xA5 before admission.
+   - Self-test X5 proves it: it fills the new slot's K/V, scales and pooled rows with 0xFF (a NaN as fp16 and as f32) before admission.
 3. Set `owner = owners_[q-1]`, the shell kept from `init_slots`, and the owner's `ple_prev = {-1,-1}` and
    `ple_token = -1`.
 4. Publish: `seqs_[q-1] = std::move(s)`, then log
@@ -417,13 +417,15 @@ It also runs at once, outside the rate limit, on `BROOM` (§8.1).
    absorbs the rest. Nothing is cut.
 
 **The gate for steps 2 and 3:**
-- `slack' < −RETIRE_HYST` on two readings at least 1 s apart, or the level ≥ WARN on one reading.
+- `slack' < −RETIRE_HYST` on two readings at least 1 s apart, with no reading between them without a deficit (any
+  reading without one resets the count: `ElasticGate`), or the level ≥ WARN on one reading.
 - At CRITICAL, Fl = 0 for the plan: after the idle slots, the cache may give up its floor too, down to its pinned
   bytes. It never reaches a budget of 0: `set_budget` clamps the budget to at least the bytes it still holds and at
   least 1 byte (§11), so `enabled()` stays true and every park path keeps working (a park that does not fit is
   skipped).
 
-**Back to normal:** `slack ≥ 0` and the level NORMAL. The gate's two-reading counter resets.
+**Back to normal:** `slack ≥ 0` and the level NORMAL. The gate's two-reading counter was already reset by the first
+reading without a deficit.
 
 ### 6.3 Why it does not flap
 
@@ -699,7 +701,7 @@ keep 20.6, P 0.5, M 1.0):
 | X3 | add slot n back (`try_alloc`, no K/V clear) | 1; `live()` back up by `per`; the state hash equals a freshly zeroed sequence's. Logged: the add's ms (today 82 with the `memset`), the footprint right after, and at the first window that binds slot n that window's ms against the one before (B6's decision) |
 | X4 | admission into the re-added slot: `seq_copy(twin i → n)`, then decode n beside slots 1..k | equal to prompt i's reference at every step |
 | X5 | as X4, but the new slot's K/V, scales and pooled rows filled with 0xFF bytes after the add: a NaN as fp16 (0xFFFF) and as f32 (0xFFFFFFFF), so any read of a cell or pooled row the admission and the decode did not write shows in the logits (0xA5A5 would be a finite half and prove nothing) | equal to the reference (no clear is needed) |
-| X6 | the ledger on the device: `slot_room` with a pretended keep (available − 1 GB, the sim file's `keep_gb`) | `elastic_plan` asks for retires; retire the idle ones it picks; with the keep put back: addable ≥ the number retired; add them back; everything equals the pure function's output for the same reading |
+| X6 | the ledger on the device: `slot_room` with a pretended keep that puts the RAM term 1 GB + 1.5 slots under 0 (the sim file's `keep_gb` = keep + free_ram + 1 GB + 1.5 × per; "available − 1 GB" would leave −0.5 GB, inside the hysteresis), Us counted for a slot made again with its K/V untouched | `elastic_plan` asks for retires; retire the idle ones it picks; with the keep put back: addable ≥ the number retired; add them back; everything equals the pure function's output for the same reading |
 | X7 | `try_alloc` refused (sim `refuse_alloc 1`) | `slot_add` returns 0; nothing changes: the slot stays absent, `live()` is unchanged, the other hashes are unchanged |
 | X8 | programming errors | `slot_add` of a present slot, of 0 or past the range, or while `bpending_`; `slot_retire` of an absent slot, of 0, or while `bpending_`: -1, nothing changes |
 
@@ -765,3 +767,79 @@ Then stop the server with SIGINT and wait. One pause of at most 10 minutes.
   with it.
 - **Estimates, not measurements:** the park time (§4.4), the state-clear time (§3.3), every figure in §5.5 (the rule's
   arithmetic on A2's readings), and the 23 s self-test (from earlier runs).
+
+---
+
+## 15. Results: B1 (2026-10-16)
+
+Built on `mb-elastic-b` in its own build directory (`Strata-wt/elastic-b/build-metal`), in four code commits:
+`4d09f22` (`mtl::Context::live`, `try_alloc`), `58a54d2` (`elastic_plan`, `elastic_add`, `ElasticGate`, test case
+(i)), `cb97b56` (the table with absent slots, `slot_add` / `slot_retire` / `slot_room`, the sim file, the hooks,
+self-test X), `826a9d9` and `e40cdef` (the test's fixes below, and `mtl::Context::purge`). Everything is in
+`metal/`; no shared file is touched.
+
+### 15.1 Unit: `arena_budget_test` case (i)
+
+All 12 checks pass (and every earlier case): i1 slack 0, room 1.81 GB, addable 0; i2 addable 4, each add keeps the
+cache's 3.96 GB, T = 17.01 GB after them; i3 free −15.01 GB, withdraw to 3.0, the gate open on the second reading,
+3 retires one per plan, then nothing left at slack −9.05; i4 withdraw to 3.46 alone; i5 the gate and its reset;
+i6 no flap for deficits 1.01 to 20 GB; i7 WARN; i8 CRITICAL with B4: evict 0.853, then the floor 2.147 GB (1.647
+with 0.5 pinned); i9 MMAP off retires at once, on evicts first; i10 Us = 2.734 GB; i11 a sweep of about 0.5M
+readings; the refusal back-off.
+
+### 15.2 Real weights: the self-test, switch on and off
+
+Three pauses (`tests/engine-pause.sh --max-s 600`), each with both starts on the live config (`--batch 8`,
+`--max-context 65536`: 1.055 GB a slot), 134 + 126 + 124 s in all, 14:17-14:26. Logs:
+`agent-sdk-mvp/logs/strata/rounds/elastic-b-{cb97b56,826a9d9,e40cdef}/`.
+
+| build | switch on | switch off |
+|---|---|---|
+| `cb97b56` | FAIL, 62 checks, 2 failed (X6) | PASS, 51 checks |
+| `826a9d9` | FAIL, 62 checks, 1 failed (X6) | PASS, 51 checks |
+| `e40cdef` | **PASS, 62 checks** (51 + 11 in X) | **PASS, 51 checks** |
+
+The two failures were the test's, not the code's:
+- macOS's `available` rose by about 28 GB within a second during section X in every run (44.6 → 72.5, 47.6 → 77.0,
+  46.8 → 74.8 GB), so the gate's second reading, 1 s after the first, had no deficit left. The pretended keep is now
+  pinned to a reading taken just before each of the two readings.
+- X7's refusal back-off (10 s) was still on when X6 read `addable`. The test ends it after X7.
+
+What section X measured (`e40cdef`; the other runs alike):
+- **X1, a retire with a plain free:** the footprint went 21.88 → 21.88 GB at once → 21.74 GB 3 s later: 0.14 of
+  the slot's 1.055 GB came back. `available` did not show it at once either. §14's risk is real: Metal keeps a freed
+  slot's pages.
+- **X2, the pages purged first** (`setPurgeableState: Empty`, then the free): the footprint went 21.88 → 20.82 GB at
+  once, and `available` rose 1.06 GB at once. Decision for B2: `slot_retire` purges first, always. Without it the
+  RAM term does not see a retire, and the next tick would retire another slot.
+- **X3, an add:** 5.5 to 6.5 ms (the start's `alloc` with its clears takes 339 to 371 ms for 8 slots, about 44 ms
+  each). The footprint rose 0.12 GB at the add (the state cleared) and 0.93 GB at the first window that binds the
+  slot: the GPU makes the whole buffer resident. That window took 38.3 ms (S = 5) against 25.8 ms for the next one,
+  a 12.5 ms stall, in all three runs. Decision for B6: over the 10 ms bar, so the pages are touched on a helper
+  thread before the slot is published.
+- **X2, X4, X5, identity:** rows decoding while a slot is retired between two windows, a re-added slot admitted by
+  `seq_copy` (2107 cells, past the 2051-cell selection threshold), and one whose K/V, scales and pooled rows were
+  0xFF (NaN) before admission: every token and logits row equals the solo reference. No K/V clear is needed.
+- **X6, the ledger on the device:** `slot_room` equals `elastic_plan` on its reading. The pretended keep gave free
+  −2.58 GB on the RAM term and 2 retires. After them, with plain frees, the RAM term moved only by the Us of the
+  untouched slot (−2.58 → −1.65 GB): the same lag as X1. With the keep back: addable 2, and both were added back.
+- **X7:** Metal refusing at buffer 1 and at buffer 100: `slot_add` 0, the slot absent, `live()` unchanged (the 99
+  buffers made were freed); the ledger's back-off holds addable at 0.
+- **X8:** every programming error returns −1 and changes nothing.
+- Step 9's window times are unchanged by the switch: S = 8 36.82 ms on, 37.23 ms off; solo T = 1 11.53 and 11.57 ms.
+
+### 15.3 The default and the other backends
+
+- The switch unset: the self-test PASSes with 51 checks, as before, in all three pauses.
+- `git diff --stat 4059b91 -- src include` is empty: B1 touches no shared file. The shared files changed since
+  `67ce601` (`src/core/mtp.cpp` and `src/program/generate.cpp`, from A2 and D1) give 0 lines under
+  `diff <(git show 67ce601:F | unifdef -USTRATA_GPU_METAL) <(unifdef -USTRATA_GPU_METAL F)`: CUDA and HIP are
+  byte-identical.
+- `ctest` in the build directory: 4 of 4 pass.
+
+### 15.4 What is left of B
+
+B2 (the driver and the server: adds at admission, retires at the four tick sites, every shell kept, `SLOTS` lines,
+`/health`, and `slot_retire` purging first), B3 (parking a conversation into sequence 0), B4 (the cache's
+segments from `mmap`), B5 (macOS's pressure events), B6 (the page touch before a slot is published), and the
+end-to-end test of §13.3.
