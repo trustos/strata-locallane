@@ -121,3 +121,13 @@ target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
 
 add_executable(strata ${S}/program/generate.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+
+# Host-only tests of the PLE table (no GPU; a synthetic table in a temp file): the reader's selftest (src/ngram), and
+# R1's rows read ahead (src/engine/ple_ahead.h, docs/METAL_READ_SPEC.md R1)
+add_executable(ple_reader_test ${S}/ngram/ple_reader_test.cpp)
+target_link_libraries(ple_reader_test PRIVATE strata_metal_host)
+add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+add_executable(ple_ahead_test tests/host/ple_ahead_test.cpp)
+target_include_directories(ple_ahead_test PRIVATE src/engine)
+target_link_libraries(ple_ahead_test PRIVATE strata_metal_host)
+add_test(NAME ple_ahead_test COMMAND ple_ahead_test)

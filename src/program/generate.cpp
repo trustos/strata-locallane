@@ -11741,6 +11741,11 @@ int main(int argc, char** argv) {
                     // EN2: no last piece shorter than the window's prompt path takes (it would run as decode windows:
                     // other kernels than the same rows read in one call without --batch)
                     if (r < b0 && b0 - r < strata::metal_engine::window_prompt_min_rows()) r = b0;
+                    if (r < b0) {   // R1 (STRATA_METAL_PLE_AHEAD; else a no-op): the next piece, by the same rule
+                        int64_t r2 = std::min(b0, r + piece);
+                        if (r2 < b0 && b0 - r2 < strata::metal_engine::window_prompt_min_rows()) r2 = b0;
+                        strata::metal_engine::window_prompt_ahead(ids.data() + r, r2 - r, r);
+                    }
 #else
                     const int64_t r = std::min(b0, q + piece);
 #endif

@@ -24,6 +24,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "window_batch.h"
 #include "window_sample.h"
+#include "ple_ahead.h"
 #include "host_sampler.h"
 #include "strata/kernels/sampler.hpp"
 
@@ -184,6 +185,8 @@ public:
     // the prompt through mac-kern's prompt kernels (prompt_chain.inc)
     bool prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
+    // R1 (STRATA_METAL_PLE_AHEAD, prompt_chain.inc): the driver's next prompt piece (window_prompt_ahead)
+    void prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
     // ---- batch slots (window_batch.inc): sequences 1..n beside the window's own (sequence 0)
     int init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) seqs_.size(); }
@@ -480,6 +483,15 @@ private:
     }
     Act XEn_, XHn_;
     PromptBufs pb_;
+    // R1 (STRATA_METAL_PLE_AHEAD=1|check, prompt_chain.inc; docs/METAL_READ_SPEC.md R1): the next prompt piece's PLE
+    // rows read on a helper thread while the GPU runs this piece.  Nothing here is allocated or used when it is off.
+    PleAhead ple_ahead_;
+    mtl::Buffer ple_ahead_buf_;          // the rows read ahead (C x n_embd floats); swapped with pb_.pemb when used
+    const int64_t* pa_next_ = nullptr;   // Window::prompt's own next chunk, for the chunk running now
+    int pa_next_n_ = 0;
+    std::vector<int64_t> pa_hint_;       // the driver's next piece (window_prompt_ahead): its first chunk's tokens
+    int64_t pa_hint_pos_ = -1;           //   and its first cell
+    struct { int64_t started = 0, used = 0, dropped = 0, checked = 0, bad = 0; double helper_ms = 0, join_ms = 0; } pa_;
     mtl::Buffer mpemb_;                    // the drafter's prompt embedding rows (mtp_prefill, one command buffer)
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)

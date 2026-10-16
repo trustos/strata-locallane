@@ -200,4 +200,11 @@ int64_t window_prompt_chunk();
 /// (default 64).  0 whenever window_prompt_chunk() is 0.  The driver never splits off a last piece shorter than this.
 int64_t window_prompt_min_rows();
 
+/// R1 (docs/METAL_READ_SPEC.md; STRATA_METAL_PLE_AHEAD=1|check, else this does nothing): the driver's next prompt
+/// piece, tokens[0, n) from cell pos0, told before the piece that ends at pos0 runs, so that piece's chunk can read the
+/// next piece's PLE rows on a helper thread while the GPU runs it.  A hint only: the next piece uses the rows read ahead
+/// only when its own row ids (its tokens and the two before them) are exactly the ones they were read for; anything
+/// else between the pieces (a BYIELD, a cancel, another read) just leaves them unused.  The tokens are copied.
+void window_prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0);
+
 }  // namespace strata::metal_engine

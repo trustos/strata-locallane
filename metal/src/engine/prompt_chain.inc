@@ -21,6 +21,25 @@ struct PcMmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint
 int pc_unit_of(int t) {
     return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 || t == 18 || t == 16 || t == 17 || t == 22 ? 16 : 32;
 }
+// R1 (docs/METAL_READ_SPEC.md): STRATA_METAL_PLE_AHEAD=1 reads the next piece's PLE rows on a helper thread while the
+// GPU runs this piece; =check also reads them the normal way, compares the two byte for byte and fails the read on any
+// difference (the normal rows are the ones used).  Unset or 0: off, nothing allocated, today's path.
+int ple_ahead_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_METAL_PLE_AHEAD");
+        int x = ple_ahead_mode_of(v);
+        if (x < 0) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_PLE_AHEAD=%s is not 0, 1 or check: off\n", v);
+            x = 0;
+        }
+        if (x > 0)
+            std::fprintf(stderr, "strata metal: STRATA_METAL_PLE_AHEAD=%s: a prompt piece's PLE rows are read while the GPU "
+                                 "runs the piece before it%s\n", v,
+                         x == 2 ? " (check: also read the normal way and compared byte for byte)" : "");
+        return x;
+    }();
+    return m;
+}
 }  // namespace
 
 bool Window::coop_k4() {
@@ -89,6 +108,11 @@ bool Window::pc_setup(int C) {
     b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * 10240); b.pval = F32(MT * N); b.keyn = F32(MT * 10240);
     b.qn = F32(MT * 10240); b.gated = F32(MT * 10240); b.normW = F32(MT * 10240);
     b.Wpk = F16((size_t) 10240 * N); b.Wpv = F16((size_t) N * N);
+    if (ple_ahead_mode() > 0 && ple_on_) {   // R1: the rows read ahead (made here so init_slots' memory rule counts them)
+        ple_ahead_.drop();
+        if (ple_ahead_buf_.ptr) cx_->free(ple_ahead_buf_);
+        ple_ahead_buf_ = F32(MT * N);
+    }
     // the expert GEMM tiles (prompt_chain's defaults): v3 gate/up 16,32,32,4 and down 16,64,32,2 with the M5 layout,
     // else v2
     b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 32; b.gu3[3] = 4;
@@ -126,7 +150,38 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             prev[0] = prev[1];
             prev[1] = tk;
         }
-        if (!ss.ple.table->gather_batch(rows.data(), (size_t) nT, b.pemb.as<float>(), err)) return false;
+        bool have = false;
+        if (ple_ahead_.ready()) {   // R1: rows read ahead while the last piece ran, used only for exactly these row ids
+            if (ple_ahead_.matches(rows.data(), nT)) {
+                if (ple_ahead_mode() == 2) {   // check: the normal read too, byte for byte
+                    if (!ss.ple.table->gather_batch(rows.data(), (size_t) nT, b.pemb.as<float>(), err)) return false;
+                    const size_t nb = (size_t) nT * N * sizeof(float);
+                    const uint8_t *x = b.pemb.as<uint8_t>(), *y = ple_ahead_buf_.as<uint8_t>();
+                    int64_t bad = 0, first = -1;
+                    if (std::memcmp(x, y, nb) != 0)
+                        for (size_t i = 0; i < nb; ++i)
+                            if (x[i] != y[i]) { if (first < 0) first = (int64_t) i; ++bad; }
+                    ++pa_.checked;
+                    pa_.bad += bad;
+                    if (bad > 0) {
+                        std::fprintf(stderr, "strata metal: PLE AHEAD CHECK FAILED: %lld of %zu bytes differ in the rows of %d "
+                                             "tokens at cell %lld (first at byte %lld: token %lld)\n", (long long) bad, nb, nT,
+                                     (long long) pos0, (long long) first, (long long) (first / (int64_t) (N * sizeof(float))));
+                        err = "metal prompt: STRATA_METAL_PLE_AHEAD=check: the rows read ahead differ from the rows read now";
+                        ple_ahead_.drop();
+                        return false;
+                    }
+                } else {
+                    std::swap(b.pemb, ple_ahead_buf_);   // the dispatches below bind b.pemb by address
+                }
+                ++pa_.used;
+                have = true;
+            } else {
+                ++pa_.dropped;
+            }
+            ple_ahead_.drop();
+        }
+        if (!have && !ss.ple.table->gather_batch(rows.data(), (size_t) nT, b.pemb.as<float>(), err)) return false;
     }
     b.host_ms += now_ms() - th0;
     const double th2 = now_ms();
@@ -371,7 +426,33 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     // a GPU timestamp at each end (run_timed: the same dispatches in the same order, so the same results), and the
     // chunk's kernels are printed by class with their FLOPs and bytes
     static const int kpr = std::getenv("STRATA_METAL_KPROF_PROMPT") ? std::atoi(std::getenv("STRATA_METAL_KPROF_PROMPT")) : 0;
+    // R1: the next piece's PLE rows on the helper thread while the GPU runs this piece (joined before anything else
+    // touches the table: the decode windows between pieces and the next piece gather their own rows)
+    bool ahead = false;
+    if (ple_on_ && ple_ahead_mode() > 0) {
+        const int64_t* nx = nullptr;
+        int nn = 0;
+        if (pa_next_n_ > 0) {   // Window::prompt's own next chunk
+            nx = pa_next_;
+            nn = pa_next_n_;
+        } else if (pa_hint_pos_ == pos0 + nT && !pa_hint_.empty()) {   // the driver's next piece (taken once)
+            nx = pa_hint_.data();
+            nn = (int) pa_hint_.size();
+            pa_hint_pos_ = -1;
+        }
+        if (nx != nullptr && (size_t) nn * N * sizeof(float) <= ple_ahead_buf_.bytes) {
+            int32_t pv[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            ple_prev_after(tokens, nT, pv);   // what this piece's commit leaves in ss.ple_prev
+            ple_ahead_.start(ss.ple.table, ss.ple.consts, nx, nn, pv, ple_ahead_buf_.as<float>());
+            ++pa_.started;
+            ahead = true;
+        }
+    }
     const double g = kpr > 0 && nT >= kpr ? pc_kprof(ds, nT, pos0, th1 - th0, th2 - th1, now_ms() - th2) : cx_->run(ds);
+    if (ahead) {
+        pa_.join_ms += ple_ahead_.join();
+        pa_.helper_ms += ple_ahead_.gather_ms();
+    }
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
     // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
@@ -505,9 +586,19 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = 0;
+    const auto pa0 = pa_;
+    struct NextOff {   // R1: Window::prompt's next chunk is only valid inside this call
+        Window* w;
+        ~NextOff() { w->pa_next_ = nullptr; w->pa_next_n_ = 0; }
+    } next_off{this};
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }
+        if (ple_ahead_mode() > 0) {   // R1: the next chunk of this call, read ahead while the GPU runs this one
+            const int64_t nc = c + C < n ? std::min<int64_t>(C, n - c - C) : 0;
+            pa_next_ = nc > 0 ? tokens + c + C : nullptr;
+            pa_next_n_ = (int) nc;
+        }
         if (!pc_chunk(tokens + c, nT, pos0 + c, err)) return false;
         if (on_chunk) {
             const double tm0 = now_ms();
@@ -522,5 +613,21 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         std::fprintf(stderr, "strata metal: prompt %lld tokens in %.1f ms (GPU %.1f ms, host rows %.1f ms, drafter rows %.1f ms) "
                              "-> %.1f tok/s\n", (long long) n, now_ms() - t0, pb_.gpu_ms, pb_.host_ms, pb_.mtp_ms,
                      1000.0 * (double) n / (now_ms() - t0));
+    if (ple_ahead_mode() > 0 && (ple_ahead_mode() == 2 || std::getenv("STRATA_METAL_TRACE") || std::getenv("STRATA_METAL_PROFILE")))
+        std::fprintf(stderr, "strata metal: PLE ahead%s: %lld tokens: %lld pieces started ahead, %lld used, %lld dropped; "
+                             "checked %lld, %lld bytes differ; helper %.1f ms, join waited %.1f ms (in all: %lld used, %lld "
+                             "dropped, checked %lld, %lld bytes differ)\n", ple_ahead_mode() == 2 ? " check" : "",
+                     (long long) n, (long long) (pa_.started - pa0.started), (long long) (pa_.used - pa0.used),
+                     (long long) (pa_.dropped - pa0.dropped), (long long) (pa_.checked - pa0.checked),
+                     (long long) (pa_.bad - pa0.bad), pa_.helper_ms - pa0.helper_ms, pa_.join_ms - pa0.join_ms,
+                     (long long) pa_.used, (long long) pa_.dropped, (long long) pa_.checked, (long long) pa_.bad);
     return true;
+}
+
+// R1: the driver's next piece (window_prompt_ahead): its first chunk's tokens, read ahead by the chunk that ends at pos0
+void Window::prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0) {
+    if (ple_ahead_mode() <= 0 || !ple_on_ || stream_ || tokens == nullptr || n <= 0) return;
+    const int64_t k = std::min<int64_t>(n, prompt_chunk_cap());
+    pa_hint_.assign(tokens, tokens + k);
+    pa_hint_pos_ = pos0;
 }

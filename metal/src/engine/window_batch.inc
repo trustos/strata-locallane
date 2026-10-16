@@ -1658,3 +1658,7 @@ bool window_batch_pending(void* w) { return w != nullptr && ((Window*) w)->batch
 int64_t window_prompt_chunk() { return window_up() ? g_the_window->prompt_piece_rows() : 0; }
 
 int64_t window_prompt_min_rows() { return window_up() ? g_the_window->prompt_piece_min() : 0; }
+
+void window_prompt_ahead(const int64_t* tokens, int64_t n, int64_t pos0) {
+    if (window_up()) g_the_window->prompt_ahead(tokens, n, pos0);
+}

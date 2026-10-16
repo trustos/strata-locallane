@@ -442,3 +442,38 @@ acceptance check. Step 7 needs the canaries.
   about half of it (R5).
 - **Unchecked and not relied on:** `qsa_attn_mm` at 6-7 TFLOPS of useful work; `gr_norm_h` at about 465 GB/s;
   the reason `qsa_flash` is slow; the cause of the PLE row time.
+
+---
+
+## 8. R1 results (2026-10-16)
+
+- **Built (opt-in, `STRATA_METAL_PLE_AHEAD=1|check`; unset = today's engine).** `metal/src/engine/ple_ahead.h` runs
+  the helper thread. The window gets a second 21 MB row buffer, made in `pc_setup`, so the slot memory rule counts it.
+  In `pc_chunk`, the helper starts just before `cx_->run` and is joined right after it. The next piece first computes
+  its row ids the normal way. It takes the rows read ahead (a buffer swap) only when those ids equal the ids that were
+  gathered; otherwise it drops them. The next piece comes from `read_part`'s Metal block in `generate.cpp`
+  (`window_prompt_ahead`, 5 lines) or from `Window::prompt`'s own loop. There is no hint across read parts: the first
+  piece of each part is read the normal way (R1b, not built).
+- **CUDA/HIP:** `unifdef -USTRATA_GPU_METAL` of `generate.cpp` against 67ce601 shows no difference. Every other
+  change is under `metal/`.
+- **Unit tests:** `ple_reader_selftest` OK. `ple_ahead_test` (Direct, Direct+cache, Mmap; decode-window gathers
+  between pieces): 238 checks, 0 failed.
+- **Check mode:** two 20K reads alone (the internal loop): 18 pieces read ahead, 18 checked, 0 bytes differ. A 20K
+  read beside 7 decoding slots (8 of 8 fit, 10 parts, the `read_part` hint): 9 checked, 0 bytes differ.
+- **Parity** (`batch_e2e.py parity`, flag on for every server, references included): all PASS. `--batch` 2/4/8: 8 of 8
+  equal. Together: 2, 4 and 8 equal. The flag-on references equal the flag-off 67ce601 references
+  (`e2e-int-67ce601`): 22 of 22.
+- **A/B** (`read_prof.py`, `strata-q2_0.json`, so 8 of 8 slots fit; the daily config fit none at 40.8 GB free). Flag
+  off and on ran in ABBA order, 3 runs of each, in one pause of 402 s. Medians:
+
+  | | read tok/s off | on | host rows, pieces 2+ (ms) | longest slot stall (ms) | decode tok/s during |
+  |---|---|---|---|---|---|
+  | 20K alone (6 reads each) | 1,580 | 1,622 (+2.6%) | 78.5 -> 2.0 | - | - |
+  | 20K beside 7 decoders | 958 | 1,028 (+7.3%) | 103 -> 2.0 | 1,651 -> 1,528 | 48.2 -> 48.5 |
+
+- **Below the 5% goal for a read alone.** The hidden rows are 9 x ~78 ms of a 12.5-13.8 s read once the GPU is warm
+  (5.5%). The first piece (~120 ms) stays. The GPU time per piece ran 1-2% longer with the flag on (fewer idle gaps;
+  the cause was not measured). The first pair ran from a cold GPU (off first, at 999 ms a piece against
+  1,196-1,231 later). The two warm pairs give +4.3% (on first) and +3.9% (off first). Beside decoders, the pairs give
+  +12.8%, +3.1% and +4.8%, and the slots' longest stalls are not longer.
+- **Logs:** `agent-sdk-mvp/logs/strata/rounds/read-r1-{check,check-mixed,parity,ab}/`.
