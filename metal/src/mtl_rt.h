@@ -79,6 +79,9 @@ public:
     uint64_t recommended_working_set() const;
     uint64_t max_buffer_length() const;
     uint64_t allocated() const { return allocated_; }   // bytes of alloc() + wrap() buffers so far
+    // bytes of alloc() + try_alloc() + wrap() buffers not freed yet (free() lowers it; allocated() never goes down).
+    // Elastic slots (docs/METAL_ELASTIC_B_SPEC.md 5.1) read it as the live Metal bytes; nothing else does
+    uint64_t live() const { return live_; }
 
     // Compiles a library from MSL source files (paths), prepended by `prelude` (defines) and, if include_ggml,
     // ggml-common.h with GGML_COMMON_DECL_METAL/IMPL_METAL.  Returns a library id (index); aborts with the
@@ -88,6 +91,10 @@ public:
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed
+    // shared storage; zeroed only when `zero`; an empty Buffer (handle nullptr) when Metal has no memory for it, where
+    // alloc() exits the process.  Elastic slots (METAL_ELASTIC_B_SPEC.md 3.3): a slot made at run time, its K/V not
+    // cleared
+    Buffer try_alloc(size_t bytes, bool zero);
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     void free(Buffer& b);
 
@@ -128,6 +135,7 @@ private:
     struct Impl;
     Impl* impl_;
     uint64_t allocated_ = 0;
+    uint64_t live_ = 0;
 };
 
 double now_s();                                  // monotonic wall clock (seconds)
