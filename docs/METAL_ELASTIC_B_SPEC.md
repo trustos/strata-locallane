@@ -931,8 +931,13 @@ Setup:
 | B1 | 38.28 ms | 25.77 ms (12.5 ms stall) |
 | B2 | 27.91 ms | 25.59 ms |
 
-The B2 figure is within 10%. The pages were touched 289 ms after the add, before the slot's first use. In serving,
-the pages took 327 to 1281 ms, done before first use. Once in the self-test, a first use waited 15 ms.
+The B2 figure is within 10%. The pages were touched 289 ms after the add, before the slot's first use. In serving
+the result was mixed:
+- `1f65bfe`: 4 of 5 adds were touched in 327 to 498 ms, done before the slot's first use.
+- `7822de6`, with the cache on: each touch took 13 ms, probably because the pages were already resident. 3 of the 4
+  first uses came right after the add and waited 12 to 13 ms on the main thread, about B1's stall.
+
+A touch that reads instead of writes could skip the joins before a copy. That is left open.
 
 ### 16.3 The default and the other backends
 
@@ -948,5 +953,6 @@ the pages took 327 to 1281 ms, done before first use. Once in the self-test, a f
   conversation, and its next turn reads the prompt again.
 - **B4** (`STRATA_METAL_CC_MMAP`: evictions that give memory back, and the cache growing back, §5.4).
 - **B5** (macOS's pressure events). The RAM term's swings (16.2) may also need smoothing there.
+- **B6's touch.** It waits 13 ms when the first use comes right after the add (16.2).
 - Parts of §13.3 not yet run on the real weights: 1 (few slots fit at the start), 4 (B3), 5 (the idle retire), and 6
   (the solo rule; the fake engine covers it).
