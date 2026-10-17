@@ -73,8 +73,14 @@ kernel void gemv_mxr(device const uchar* W [[buffer(0)]], device const half* xh 
         for (uint16_t i = 0; i < acc.get_capacity(); ++i)
             if (acc.is_valid_element(i)) acc[i] += pg[i];
     }
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.n_out, MXR_NTOK));
-    acc.store(tY.slice(n0, 0));
+    // the tile is 16 token rows but only MXR_NTOK are real, and the last threadgroup can run past n_out, so the
+    // store is done element by element rather than with acc.store (which would write rows and columns outside Y)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ix = acc.get_multidimensional_index(i);   // (column, row), as for the operand tensors
+        const int n = ix[0], m = ix[1];
+        if (m < MXR_NTOK && n0 + n < int(a.n_out)) Y[ulong(m) * a.n_out + n0 + n] = acc[i];
+    }
 }
 
 #define MXR(SG) template [[host_name("gemv_mxr_" #SG)]] kernel decltype(gemv_mxr<SG>) gemv_mxr<SG>;
