@@ -141,3 +141,38 @@ token count; the last column is the cost of each token past the first, (8 tokens
   the weights decoded on chip at the memory's speed. Bench 1's matrix kernel decoded into threadgroup memory at
   48-185 GB/s; that decode is the problem to solve. Identity: one kernel for 1..8 rows, a token's sums independent
   of the window's size. The CH=8 register-tiling work stops here (its patch is kept).
+
+## Design 3: the multi-token arithmetic on the matrix units (2026-10-17 22:50, checked against the code and Bench 2)
+
+- **The shader-core path has little left.** `unit_combine` (`metal/kernels/units.metal:311`) does one multiply-add
+  per weight per token plus ~8 operations per 32-weight unit (scales, offsets); `X<F>::load` adds about a quarter of
+  a load per product. A leaner combine can win a fraction, not the 3-6x that 8 tokens cost over one.
+- **The matrix units have ~10x the arithmetic** (57-63 TFLOPS on the prompt path's dense GEMMs, METAL_READ_SPEC). At
+  8 tokens the arithmetic would take a fraction of the weights' read, so 8 tokens would cost about one token's read.
+- **What it could save (estimate).** One token's time with the weights streamed from memory (Bench 1, copies
+  rotated) against 8 tokens today:
+
+| shape | type | MB | 1 token, memory (Bench 1) | 8 tokens today (Bench 1) |
+|---|---|---|---|---|
+| gdn qkv 2560x10240 | Q3_K | 11.3 | 27.9 us | 106.8 us |
+| gdn qkv | IQ4_XS | 13.9 | 27.7 us | 89.3 us |
+| qsa q 2560x12288 | Q2_0 | 8.9 | 20.3 us | 167.3 us |
+| lm head 2560x248320 | Q5_K | 437 | 782 us | 3109 us |
+
+  In the window: the dense projections take ~26 ms at 8 rows against ~11 ms at 1 row. At ~1.3x one row's time
+  they would take ~14 ms, so the 8-row window would take ~29 ms instead of 40.8 ms, ~1.4x the writing speed at 8 rows
+  (estimate; the waves average 6.3 rows a window).
+- **The hard part is the decode.** The weights must be decoded on chip into the matrix operands. An fp16 copy in
+  device memory costs more than today's kernel at 8 tokens (4 bytes moved per weight against ~0.43 for Q3_K).
+  Bench 1's matrix kernel decoded into threadgroup memory at 48-185 GB/s. The new one has to decode near the
+  memory's speed (the lane GEMV reads at 400-570 GB/s for one token).
+- **Identity.** One kernel for 1..8 rows. A token's column is computed by the same instructions whatever the
+  window's size (one tile shape, padded), checked bit for bit: a window of N tokens against each token alone. One
+  token must be no slower than today's lane GEMV, because solo conversations run it too. Answers change against
+  today's engine (fp16 operands, as the prompt path already uses; a new golden set).
+- **Corrections to the agent's note** (written without reading the files): it put gdn qkv Q3_K at 90.1 MB and qsa q
+  Q2_0 at 35.4 MB, so it found no gain on gdn qkv. The bench's own bytes say 11.3 and 8.9 MB, and that finding
+  fell with the sizes.
+- **First build, a spike:** Q3_K only (52 of the model's dense matrices), on gdn qkv 2560x10240 and gdn gate
+  2560x6144. It needs a parity and identity test and a bench with the copies rotated, each run under a minute. Go on
+  to the other formats only if 8 tokens cost <= 1.5x the lane GEMV's one token, and one token is no slower.
