@@ -763,6 +763,14 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
     {
+        // the tiny BF16 outputs (the shared expert's gate, GDN alpha / beta, the indexer's k): one simdgroup a row
+        // loads a window's x in one long chain (14 us at 8 tokens, gemv_parity --one BF16 2560 48); an 8-way K split
+        // cuts it to 4.8 us, and to 2.1 from 3.0 at one token.  The same tile for any ntok, so a token's answer does not
+        // depend on the window.  STRATA_METAL_GEMV_KSPLIT=1: opt-in (off: today's tile).
+        static const bool ks_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_KSPLIT"); return e && std::atoi(e) == 1; }();
+        if (ks_env && ty == ref::BF16 && n_in == 2560 && n_out <= 128) { L = 32; Rr = 1; S = 8; K = 8; }
+    }
+    {
         // windows of several tokens: NR rows a lane share each x load (the window's cost is its x traffic).  The sums
         // run in the same order for any NR, so the answers do not change.  STRATA_METAL_GEMV_NR (1, 2): the tile.
         static const int nr_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_NR"); return e ? std::atoi(e) : 1; }();
