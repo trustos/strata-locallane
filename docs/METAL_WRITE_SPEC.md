@@ -221,3 +221,32 @@ token count; the last column is the cost of each token past the first, (8 tokens
   half4 stores, the next chunk's bytes loaded before the current matmul; (2) a register path: both operands
   cooperative tensors (16 tokens padded x 32 rows x K 32), the weights decoded straight into the cooperative
   tensor's elements (`coop_layout` prints the per-lane map), no threadgroup memory and no barriers.
+
+## Bench 5: the two faster-decode variants (gemv_mx2 7438522, gemv_mxr c73c92b, 2026-10-18 02:04, a 19 s pause)
+
+`gemv_mxr_parity --bench` at 0c763ae, which fixes its lane column: the agent's version gave the lane GEMV raw halves
+and the output buffer in the sums' slot; it now reads xprep's planes as `gemv_mx2_parity` does. Weight copies
+rotated; log `agent-sdk-mvp/logs/strata/rounds/gemv-mxr-bench-0c763ae.log`. Times in us, the best variant of each.
+
+| shape, Q3_K | lane 1 / 3 / 8 | gemv_mx 1 / 3 / 8 | gemv_mx2 1 / 3 / 8 | gemv_mxr 1 / 3 / 8 |
+|---|---|---|---|---|
+| 2560x10240 | 27.1 / 47.0 / 95.2 | 88.0 / 92.1 / 103.1 | 150.1 / 172.7 / 218.9 | 560.9 / 561.6 / 564.4 |
+| 2560x6144 | 17.8 / 30.4 / 61.2 | 63.0 / 65.5 / 72.4 | 92.7 / 135.2 / 172.3 | 546.5 / 547.4 / 549.1 |
+
+- **Correct:** gemv_mx2 ALL PASS (180 checks), gemv_mxr ALL PASS (60), both rerun here; rel L2 <= 2.1e-7 against
+  the fp16-operand reference; a token alone equals the same token in a window bit for bit.
+- **Both are slower than gemv_mx.** At one token on 2560x10240 the weights stream at 128 GB/s (gemv_mx), 75
+  (gemv_mx2) and 20 (gemv_mxr), against 416 for the lane GEMV.
+- **gemv_mx2:** K 512 a call takes 24 KB of threadgroup memory a group (16 rows x 512 halves, plus 8 tokens x 512),
+  so fewer groups fit on a core to hide the decode's memory latency. Its cost also grows with tokens (8 cost 1.46x
+  one); the cause is not measured.
+- **gemv_mxr:** flat in tokens and 20-31x the lane. With cooperative operands the API takes one simdgroup a group
+  and 32-wide steps (80 for n_in 2560), and each lane decodes a whole 32-weight unit for every row its elements
+  touch.
+- **Decision** (the rule set before the bench: one token near the lane's ~27 us, and 8 tokens <= 1.5x the lane's
+  one token): neither is near, so **the matrix-unit decode GEMV stops here.** It would need the weights decoded
+  and fed to the matrix units at memory speed with the lane GEMV's occupancy; each of the API's two paths breaks
+  one of those (threadgroup operands cost occupancy, cooperative operands allow one simdgroup a group).
+- **A latent bug, left as is since the line stops:** gemv_mx2's path without prefetch (TN 16, SG 1) checks
+  `(it >> 5) * 32 < n_in` instead of the unit's place in its row, so for an n_in that is not a multiple of 512 it
+  decodes past a row's end (harmless in the tests: x is zero there).
