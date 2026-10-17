@@ -13,7 +13,7 @@ using namespace mpp::tensor_ops;
 
 struct MxArgs { int n_in, n_out, row_bytes; };
 
-constant int MX_NTOK [[function_constant(0)]];
+constant int MX_NTOK [[function_constant(10)]];   // 0 and 9 are gemv.metal's, 4 is mma.metal's
 
 template <int TN, int SG>
 kernel void gemv_mx(device const uchar* W [[buffer(0)]], device const half* xh [[buffer(1)]],
@@ -38,7 +38,8 @@ kernel void gemv_mx(device const uchar* W [[buffer(0)]], device const half* xh [
             const int r = it >> 2;                       // the TN rows this threadgroup covers
             thread float w[32];
             int p0, p1;
-            DW<T_Q3_K>::run(W + ulong(n0 + r) * a.row_bytes, (k0 >> 5) + (it & 3), k0, w, p0, p1, nullptr);
+            // the last threadgroup of an n_out that is not a multiple of TN reads a clamped row; its outputs are not stored
+            DW<T_Q3_K>::run(W + ulong(min(n0 + r, a.n_out - 1)) * a.row_bytes, (k0 >> 5) + (it & 3), k0, w, p0, p1, tab);
             threadgroup half* d = wb + r * TK;
             for (int j = 0; j < 16; ++j) { d[p0 + j] = half(w[j]); d[p1 + j] = half(w[16 + j]); }
         }
