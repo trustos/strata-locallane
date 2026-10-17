@@ -1,6 +1,7 @@
 # METAL_WRITE_SPEC: writing (decode) speed with 8 slots
 
-Step 1, a study from logs and code only (2026-10-17; no GPU run). Goal: the 14-agent wave's writing, ~70% of its
+Step 1, a study from logs and code only (2026-10-17; no GPU run). **Checked against the raw logs the same evening
+(section "Validation"): levers 1-3 below are small; the large lever is the per-row cost of the dense projections.** Goal: the 14-agent wave's writing, ~70% of its
 ~1,000 s (Anthropic: 228 s). Rule for every lever: a slot's answer equals the same conversation continued alone from
 the same point.
 
@@ -52,3 +53,27 @@ take a window from the writers, not the scheduler.
 4. **lm_head and hyperconnect at the roofline** (dense; ~4.5 ms together, 164-210 GB/s): a kernel bench each.
 
 Every bench is a GPU run: through tests/engine-pause.sh with the user's OK (on Pro a pause sends agents to Anthropic).
+
+## Validation (2026-10-17 evening, from the raw logs)
+
+- **A window's cost by rows.** kprof-b8-eac9240 (batch window lines, median GPU ms): 1 row 13.86, 2 rows 15.63, 4 rows
+  23.87, 8 rows 40.80 (positions ~1.3K); at ~32K: 14.24, 15.42, 24.89, 43.09. Today's waves (the engine's own
+  summaries): 1 row 11.7-12.8 ms, 2 rows 17.2-17.4, 5.99-6.39 rows 36.7-40.1. So a row past the second costs
+  4.2-4.9 ms and the fixed part is ~7 ms.
+- **Lever 1 is ~4%, not 21%.** 6.3 -> 8 rows at ~4.9 ms a row: ~38.4 -> ~46.7 ms, 164 -> 171 tok/s. (The 192 tok/s
+  above is a short-context window; the waves' windows are longer.)
+- **The experts are near the chip's limit.** The log says 51 distinct experts in the last layer at 8 rows (not 76);
+  the 2026-10-15 benches (mb-rows 3d7b379) measured the expert reads at 526 of 572 GB/s. Lever 2 has at most ~0.7 ms a
+  window (~2%). Lever 3 (fewer dispatches) measured ~3% then (41.8 -> 40.6 ms). "Attention + QSA ~10.4 ms" is mostly
+  weight projections; attention over the context (qsa_attn + merge + prep) is ~1.0 ms at 8 rows.
+- **Where a row's 4.2-4.9 ms goes** (the 8-row kprof against the 1-row window): the dense projections take ~11 ms at
+  1 row and ~26 ms at 8 (about 2 ms a row): gemv.metal decodes a weight unit once but each lane loads every token's x
+  for it (NR = 1-2 rows a lane), so x traffic is ~8 x 4 bytes per weight against ~0.5 byte of weight. Then the experts
+  (~1 ms a row after overlap) and the per-row state steps (gdn_step, qsa: 72 dispatches and ~0.6 ms a row).
+  mb-rows' fix (two decoded blocks a lane) lost on registers.
+- **Untried: the matrix-unit GEMV already in the tree** (metal/kernels/mma.metal: windows of 1..8 tokens, 8 x 128
+  weight tiles in threadgroup memory, x loaded once per 8 rows, each token bitwise a one-token call, so the identity
+  rule holds when the solo path uses it too). Not wired into the decode window; its bench was never run:
+  `build-metal/mma_parity --bench` (1 / 3 / 8 tokens against the per-lane GEMV, the packs' shapes, made-up weights;
+  a GPU run, so in a pause). If the dense part stayed at its 1-row cost: 8 rows ~40.8 -> ~26.5 ms, ~300 tok/s
+  (+50%); the load model's row G (per-row 4.9 -> 2.5 ms) put the wave 30-40% shorter.
