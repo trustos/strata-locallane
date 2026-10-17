@@ -25,6 +25,17 @@ struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
 float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
+// the lane GEMV reads its x from xprep's planes (Q3_K: the pre-scaled plane 3, the sums in plane 4), not raw halves
+mtl::Dispatch xprep_dispatch(const mtl::Pipeline& p, const mtl::Buffer& x, const mtl::Buffer& xp, uint32_t n,
+                             uint32_t nt) {
+    mtl::Dispatch d;
+    d.p = &p;
+    d.args = {mtl::Arg::B(x), mtl::Arg::B(xp), mtl::Arg::V(n), mtl::Arg::V(nt)};
+    d.tg[0] = 256;
+    d.grid[0] = (n / 16 * nt + 255) / 256;
+    return d;
+}
+
 std::string lane_name(int type, int n_in, int n_out) {
     const int L = n_in >= 6144 ? 32 : (n_out <= 640 || type == ref::Q2_0 || type == ref::BF16) ? 32 : 16;
     const int S = n_in >= 6144 ? 8 : 4, K = n_in >= 6144 ? 2 : 1;
@@ -152,15 +163,22 @@ int main(int argc, char** argv) {
         const Shape& s = shapes[si];
         const size_t rb = ref::row_bytes(TY, s.n_in), mb = rb * s.n_out;
         const int copies = (int)std::max<size_t>(4, std::min<size_t>(64, (1ull << 30) / mb));
-        mtl::Buffer W = cx.alloc(mb * copies), xh = cx.alloc(2 * (size_t)s.n_in * MAXT),
-                    Y = cx.alloc(4 * (size_t)s.n_out * MAXT);
+        mtl::Buffer W = cx.alloc(mb * copies), x = cx.alloc(4 * (size_t)s.n_in * MAXT),
+                    xh = cx.alloc(2 * (size_t)s.n_in * MAXT), Y = cx.alloc(4 * (size_t)s.n_out * MAXT),
+                    xp = cx.alloc(4 * (4 * (size_t)s.n_in * MAXT + s.n_in / 16 * MAXT));
         {
             std::vector<uint8_t> tmp(mb);
             ref::random_blocks(TY, tmp.data(), s.n_out, s.n_in, 3, 0.02f);
             for (int c = 0; c < copies; ++c) std::memcpy(W.as<uint8_t>() + (size_t)c * mb, tmp.data(), mb);
         }
         ref::Rng r(5);
-        for (size_t i = 0; i < (size_t)s.n_in * MAXT; ++i) xh.as<half>()[i] = half(r.sym());
+        for (size_t i = 0; i < (size_t)s.n_in * MAXT; ++i) {
+            x.as<float>()[i] = r.sym();
+            xh.as<half>()[i] = half(x.as<float>()[i]);
+        }
+        mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
+        cx.run({xprep_dispatch(pprep, x, xp, s.n_in, MAXT)});
+        const size_t plane = (size_t)4 * s.n_in * MAXT;
         auto time = [&](std::vector<mtl::Dispatch>& ds) {
             cx.warm(ds, 0.1);
             std::vector<double> t;
@@ -186,7 +204,8 @@ int main(int argc, char** argv) {
             for (int k = 0; k < std::max(copies, 16); ++k) {
                 mtl::Dispatch d;
                 d.p = &pl;
-                d.args = {mtl::Arg::B(W, (size_t)(k % copies) * mb), mtl::Arg::B(xh), mtl::Arg::B(Y), mtl::Arg::V(ga)};
+                d.args = {mtl::Arg::B(W, (size_t)(k % copies) * mb), mtl::Arg::B(xp, plane * 3),
+                          mtl::Arg::B(xp, plane * 4), mtl::Arg::B(Y), mtl::Arg::V(ga)};
                 d.grid[0] = (s.n_out + rpr - 1) / rpr;
                 d.tg[0] = S * 32;
                 dl.push_back(d);
@@ -229,7 +248,7 @@ int main(int argc, char** argv) {
                         tl * 1e6, best1 * 1e6, bk1.c_str(), best2 * 1e6, bk2.c_str(), best3 * 1e6, bk3.c_str(),
                         best3 / tl);
         }
-        cx.free(W); cx.free(xh); cx.free(Y);
+        cx.free(W); cx.free(x); cx.free(xh); cx.free(Y); cx.free(xp);
     }
     return 0;
 }
