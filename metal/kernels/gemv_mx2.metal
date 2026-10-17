@@ -89,11 +89,13 @@ kernel void gemv_mx2(device const uchar* W [[buffer(0)]], device const half* xh 
             for (int i = 0; i < NU; ++i) store4(wb + (myu[i] >> 4) * TK + ((myu[i] & 15) << 5), wq + i * 32);
             loadx(k0);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            matmul();
+            // the next chunk's raw bytes are pulled into registers before the matmul is issued, so their latency
+            // is covered by the matrix work
             if (c + 1 < nchunks) {
                 const int k1 = (c + 1) * TK;
                 for (int i = 0; i < NU; ++i) decode(myu[i], k1, wq + i * 32);
             }
+            matmul();
         }
     } else {
         for (int c = 0; c < nchunks; ++c) {
