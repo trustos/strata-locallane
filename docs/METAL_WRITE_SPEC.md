@@ -176,3 +176,26 @@ token count; the last column is the cost of each token past the first, (8 tokens
 - **First build, a spike:** Q3_K only (52 of the model's dense matrices), on gdn qkv 2560x10240 and gdn gate
   2560x6144. It needs a parity and identity test and a bench with the copies rotated, each run under a minute. Go on
   to the other formats only if 8 tokens cost <= 1.5x the lane GEMV's one token, and one token is no slower.
+
+## Bench 3: the matrix units through the old and the new API (2026-10-18 00:25, a 16 s pause)
+
+`mm_bench` with `MMB_ONLY` = `sg_mm`, `mpp_mm_half_64_64_4`, `_16_`; log
+`agent-sdk-mvp/logs/strata/rounds/mm-bench-sg-vs-mpp-20261018.log`. TFLOPS (multiply-add = 2):
+
+| kernel | square 4096^3 | dense qkv 2048 tok | expert gu 16 tok x 1280 x 2560 |
+|---|---|---|---|
+| simdgroup_matrix float (`sg_mm_float`) | 0.94 | 0.93 | - |
+| simdgroup_matrix half (`sg_mm_half`) | 14.2 | 14.0 | - |
+| MPP matmul2d half, 64x64 tiles (as `dense_mm.metal`) | 61.7 | 59.7 | - |
+| MPP matmul2d half, 16x64 / 16x16 tiles | 40.7 / 27.7 | 38.9 / 31.4 | 4.5 / 5.6 (23.3 / 18.8 us) |
+
+- **Only the new API reaches the matrix units' rate:** matmul2d in half runs 4.4x simdgroup_matrix in half and 66x
+  simdgroup_matrix in float.
+- **Bench 1's matrix kernel uses `simdgroup_float8x8`** (`mma.metal:182`), the slowest path here: that, more than
+  its decode, is why it lost.
+- **At 16 tokens matmul2d is bound by its weight read, not the arithmetic:** 6.55 MB of fp16 weights in 18.8 us
+  (~350 GB/s); the arithmetic alone would take ~2 us at 60 TFLOPS. Q3_K decoded on chip reads 0.43 bytes a weight
+  instead of 2.
+- **The next kernel:** matmul2d with half operands and fp32 sums, a tile of 8 tokens x 64 weight rows (the API
+  takes 8 when the other side is a multiple of 16), K in Q3_K's 256-weight blocks. The threadgroup's lanes decode
+  Q3_K into threadgroup memory as half, then matmul2d reads it from there (pattern: `dense_mm.metal:44-56`).
