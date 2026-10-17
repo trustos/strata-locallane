@@ -199,3 +199,25 @@ token count; the last column is the cost of each token past the first, (8 tokens
 - **The next kernel:** matmul2d with half operands and fp32 sums, a tile of 8 tokens x 64 weight rows (the API
   takes 8 when the other side is a multiple of 16), K in Q3_K's 256-weight blocks. The threadgroup's lanes decode
   Q3_K into threadgroup memory as half, then matmul2d reads it from there (pattern: `dense_mm.metal:44-56`).
+
+## Bench 4: the matrix-unit GEMV, Q3_K (gemv_mx a82dae3, 2026-10-18 00:45, a 17 s pause)
+
+`gemv_mx_parity` (473d490) and `--bench 0 1`, weight copies rotated; logs
+`agent-sdk-mvp/logs/strata/rounds/gemv-mx-{parity,bench}-473d490.log`. Times in us, the best TN/SG variant.
+
+| shape, Q3_K | lane 1 / 3 / 8 | matrix 1 / 3 / 8 | matrix / lane at 1, 8 |
+|---|---|---|---|
+| 2560x10240 | 27.4 / 47.1 / 110.8 | 89.3 / 103.1 / 104.7 | 3.26, 0.95 |
+| 2560x6144 | 17.8 / 30.5 / 61.1 | 63.3 / 66.6 / 73.5 | 3.56, 1.20 |
+
+- **Correct:** ALL PASS (540 checks, rerun here), a token alone equal bit for bit to the same token in a window.
+- **The matrix arithmetic is as cheap as expected:** 8 tokens cost 1.17x one token (2560x10240).
+- **The decode and feed are the problem:** 11.3 MB in 89 us is 126 GB/s, a quarter of the memory's speed, against
+  ~410 GB/s for the lane GEMV at one token. It must come near that, for one token too: solo conversations run it.
+- **Likely costs (to test, not measured):** 20 matmul2d calls per tile (K is static 128 a call, which a
+  cooperative destination requires), each between two barriers, with no overlap of the next chunk's loads; and
+  the reference-arithmetic decoder (`DW`) instead of the lane GEMV's `Dec`.
+- **Next round, two variants:** (1) fewer, longer calls: K 512 a call, the lane's `Dec` plus the scale and offset,
+  half4 stores, the next chunk's bytes loaded before the current matmul; (2) a register path: both operands
+  cooperative tensors (16 tokens padded x 32 rows x K 32), the weights decoded straight into the cooperative
+  tensor's elements (`coop_layout` prints the per-lane map), no threadgroup memory and no barriers.
