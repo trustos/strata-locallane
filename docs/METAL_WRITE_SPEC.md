@@ -102,8 +102,42 @@ call; log `agent-sdk-mvp/logs/strata/rounds/mma-bench-20261017.log`):
   (420-560 GB/s) and 8 tokens cost 3-4x one (8.3x on Q2_0). Arithmetic: each lane loads every token's x for each
   weight it decodes (NR = 1-2 rows a lane), ~32 bytes of x per ~0.5 byte of weight at 8 tokens; at ~150 GB/s of
   weights that is ~9 TB/s of L1 loads, about the GPU's L1 limit. The kernel is bound by x loads, not memory.
+  (Bench 2 refutes the last sentence: halving the x loads per weight leaves the extra token's cost where it was.)
 - **What could fix it:** register tiling: decode a weight unit in small chunks (8 weights) for 4 rows a lane, load
   each token's x chunk once for those 4 rows: x traffic / 4, registers ~8 x (4 + 8) floats. Prior art: llama.cpp's
   Metal `mul_mv_ext` kernels for 2-8 columns. Target: 8 tokens at <= 1.5x one token's time on these shapes. Identity:
   a token's sums in the same order whatever the window's size (as gemv.metal keeps today), so a slot equals the
   same conversation alone; answers change against today's engine (a new golden set).
+
+## Bench 2: the register-tiled GEMV against the lane GEMV (2026-10-17, two pauses of 40 s and 54 s)
+
+`gemv_rt` 4908506, timed by `gemv_rt_parity --bench 0 1 2 3` and `--bench 4 5 6 7` (b3934e1); logs
+`agent-sdk-mvp/logs/strata/rounds/gemv-rt-bench-b3934e1-{a,b}.log`. Times in us, the best rt tile per shape and
+token count; the last column is the cost of each token past the first, (8 tokens - 1 token) / 7.
+
+| shape | type | lane 1 | rt 1 | lane 8 | rt 8 | rt / lane at 8 | extra token, lane / rt |
+|---|---|---|---|---|---|---|---|
+| gdn qkv 2560x10240 | IQ4_XS | 25.7 | 20.3 | 80.3 | 65.9 | 0.82 | 7.8 / 6.5 |
+| gdn qkv | Q3_K | 25.2 | 47.4 | 94.2 | 125.4 | 1.33 | 9.9 / 11.2 |
+| gdn qkv | Q4_K | 20.9 | 21.6 | 90.7 | 121.0 | 1.33 | 10.0 / 14.2 |
+| gdn qkv | Q6_K | 24.0 | 24.3 | 91.9 | 119.6 | 1.30 | 9.7 / 13.6 |
+| gdn out 6144x2560 | Q5_K | 16.0 | 17.0 | 82.3 | 87.2 | 1.06 | 9.5 / 10.0 |
+| qsa q 2560x12288 | Q2_0 | 19.6 | 15.1 | 124.9 | 115.1 | 0.92 | 15.0 / 14.3 |
+| router 2560x512 | BF16 | 3.7 | 3.2 | 11.4 | 10.0 | 0.88 | 1.1 / 1.0 |
+| lm head 2560x248320 | Q5_K | 764 | 769 | 2406 | 2417 | 1.00 | 234.5 / 235.6 |
+
+- **Correct, not faster.** Bitwise equal to gemv's one-row tile (3,104 checks), but 8 tokens still cost 3.2-7.6x
+  one token. On Q3_K, the format of 52 of the model's dense matrices, it is 1.3x slower at 8 tokens and 1.9x at one.
+- **The bench reads one copy of the weights.** Its `copies` buffers are filled but every dispatch reads the first,
+  so every shape but the head sits in the chip's cache (one-token reads up to 884 GB/s, past the memory's speed).
+  The head (437 MB) streams from memory as in the engine; there the extra token costs the same in both kernels.
+- **The extra token's cost is the arithmetic.** Two rows a lane halve the x loads per weight and the extra token's
+  cost does not move. Each format runs its extra tokens at a similar rate: 1.7-3.4 trillion weight x token products
+  a second, 3-7 TFLOPS counting a multiply-add as two. The matrix units run the prompt path's dense GEMMs at
+  57-63 TFLOPS (METAL_READ_SPEC), about 10x that.
+- **Times move between runs.** The lane GEMV's 8-token head took 3,109 us in Bench 1 and 2,406 us here (same kernel,
+  same shape). Compare kernels only within one run.
+- **Next:** the multi-token arithmetic on the matrix units (MPP matmul2d, as `dense_mm.metal` does for prompts), with
+  the weights decoded on chip at the memory's speed. Bench 1's matrix kernel decoded into threadgroup memory at
+  48-185 GB/s; that decode is the problem to solve. Identity: one kernel for 1..8 rows, a token's sums independent
+  of the window's size. The CH=8 register-tiling work stops here (its patch is kept).
