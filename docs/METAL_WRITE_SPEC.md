@@ -77,3 +77,33 @@ Every bench is a GPU run: through tests/engine-pause.sh with the user's OK (on P
   `build-metal/mma_parity --bench` (1 / 3 / 8 tokens against the per-lane GEMV, the packs' shapes, made-up weights;
   a GPU run, so in a pause). If the dense part stayed at its 1-row cost: 8 rows ~40.8 -> ~26.5 ms, ~300 tok/s
   (+50%); the load model's row G (per-row 4.9 -> 2.5 ms) put the wave 30-40% shorter.
+
+## Bench 1: the matrix-unit GEMV against the per-lane GEMV (2026-10-17 20:58, a 23 s pause)
+
+`mma_parity` (read2-live build): ALL PASS, 91 checks; every format's window bitwise its one-token call.
+`mma_parity --bench` (made-up weights in the packs' shapes, ~1 GB rotated so reads come from memory; microseconds a
+call; log `agent-sdk-mvp/logs/strata/rounds/mma-bench-20261017.log`):
+
+| shape | type | lane 1 tok | lane 3 | lane 8 | 8 vs 1 | mma 8 | lane GB/s 1 -> 8 |
+|---|---|---|---|---|---|---|---|
+| gdn qkv 2560x10240 | IQ4_XS | 27.7 | 41.7 | 89.3 | 3.2x | 190.2 | 502 -> 156 |
+| gdn qkv | Q3_K | 27.9 | 54.2 | 106.8 | 3.8x | 196.8 | 404 -> 106 |
+| gdn qkv | Q4_K | 30.6 | 54.3 | 121.9 | 4.0x | 141.0 | 482 -> 121 |
+| gdn qkv | Q6_K | 39.9 | 58.3 | 124.3 | 3.1x | 156.2 | 539 -> 173 |
+| gdn out 6144x2560 | Q5_K | 23.1 | 39.2 | 90.0 | 3.9x | 162.1 | 469 -> 120 |
+| qsa q 2560x12288 | Q2_0 | 20.3 | 63.3 | 167.3 | 8.3x | 148.1 | 437 -> 53 |
+| router 2560x512 | BF16 | 6.2 | 6.4 | 12.8 | 2.0x | 54.7 | 421 -> 206 |
+| lm head 2560x248320 | Q5_K | 782 | 1191 | 3109 | 4.0x | 3070 | 559 -> 141 |
+
+- **The matrix-unit GEMV as built is not the lever:** at 8 tokens 1.2-4x slower than the lane GEMV on most shapes,
+  even only on Q2_0 qsa q (-11%) and the head (-1%). Its time hardly grows with tokens, but its base (decoding
+  8 x 128 tiles into threadgroup memory) runs at 48-185 GB/s.
+- **The per-row cost is confirmed at the kernel:** the lane GEMV reads at the memory limit for one token
+  (420-560 GB/s) and 8 tokens cost 3-4x one (8.3x on Q2_0). Arithmetic: each lane loads every token's x for each
+  weight it decodes (NR = 1-2 rows a lane), ~32 bytes of x per ~0.5 byte of weight at 8 tokens; at ~150 GB/s of
+  weights that is ~9 TB/s of L1 loads, about the GPU's L1 limit. The kernel is bound by x loads, not memory.
+- **What could fix it:** register tiling: decode a weight unit in small chunks (8 weights) for 4 rows a lane, load
+  each token's x chunk once for those 4 rows: x traffic / 4, registers ~8 x (4 + 8) floats. Prior art: llama.cpp's
+  Metal `mul_mv_ext` kernels for 2-8 columns. Target: 8 tokens at <= 1.5x one token's time on these shapes. Identity:
+  a token's sums in the same order whatever the window's size (as gemv.metal keeps today), so a slot equals the
+  same conversation alone; answers change against today's engine (a new golden set).
