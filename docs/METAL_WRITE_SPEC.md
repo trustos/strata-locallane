@@ -250,3 +250,74 @@ rotated; log `agent-sdk-mvp/logs/strata/rounds/gemv-mxr-bench-0c763ae.log`. Time
 - **A latent bug, left as is since the line stops:** gemv_mx2's path without prefetch (TN 16, SG 1) checks
   `(it >> 5) * 32 < n_in` instead of the unit's place in its row, so for an n_in that is not a multiple of 512 it
   decodes past a row's end (harmless in the tests: x is zero there).
+
+## Bench 6: where an 8-row step's time goes, and two smaller wins (2026-10-18, pauses under a minute)
+
+With the matrix units out, the next question is which kernels make an extra row cost. The step profile, from the
+kernel profiles (one row: `agent-sdk-mvp/logs/strata/parity/20261015-163119-integ-r2-kp1/engine.log`; 8 rows:
+`agent-sdk-mvp/logs/strata/rounds/kprof-b8-eac9240/tput-b8/engine.log`), in ms a step:
+
+| group | 1 row | 8 rows | 8 / 1 | per extra row |
+|---|---|---|---|---|
+| dense quantized GEMVs | 3.660 | 14.682 | 4.01 | 1.57 |
+| experts | 1.722 | 8.619 | 5.01 | 0.99 |
+| HC read (Q8_0 down / up + norm) | 2.266 | 6.435 | 2.84 | 0.60 |
+| gdn_step | 0.614 | 4.004 | 6.52 | 0.48 |
+| small BF16 GEMVs | 0.786 | 3.712 | 4.72 | 0.42 |
+| lm head | 0.765 | 2.662 | 3.48 | 0.27 |
+| attention | 0.405 | 1.012 | 2.50 | 0.09 |
+| misc | 0.478 | 0.825 | 1.73 | 0.05 |
+| **total** | **10.696** | **41.951** | 3.92 | **4.47** |
+
+**The HC read** (`gr2_parity --bench` at 8cd4b95, log `agent-sdk-mvp/logs/strata/rounds/gr2-bench-8tok-20261018.log`;
+us a read, 96 reads a step, 7.01 MB of Q8_0 or 13.19 MB of BF16 a read):
+
+| read | 1 token | 3 tokens | 8 tokens |
+|---|---|---|---|
+| today: 3 dispatches, Q8_0 (gr.metal) | 23.28 | 30.47 | 66.54 |
+| 3 dispatches, BF16 | 35.57 | 35.61 | 72.26 |
+| gr2.metal's 2 dispatches, Q8_0, best tile | 24.00 | 36.04 | 79.75 |
+| gr2.metal's 2 dispatches, BF16, best tile | 37.08 | 48.33 | 88.65 |
+
+- 66.54 us x 96 = 6.39 ms, the profile's 6.44: the bench measures the step's kernel.
+- The existing 2-dispatch path is slower at 3 and 8 tokens, so it is no gain.
+- At 8 tokens the Q8_0 read streams at 105 GB/s against 300 at one token. The likely cause (not measured):
+  gr_down runs one threadgroup a row (324 rows), and each one reads all 8 tokens' normed x (320 KB), about
+  104 MB of cache traffic a read for 7 MB of weights.
+- **A split-K read** (each threadgroup takes a slice of K for a few rows and all tokens, then a fixed-order sum)
+  is estimated at ~32 us at 8 tokens and ~15 at one. That saves ~3.3 ms of the 42 at 8 rows (8%) and ~0.8 of
+  the 10.7 at one row (7.5%). An estimate, to be checked by a kernel and its bench.
+
+**The small BF16 GEMVs** (`gemv_parity --one BF16 2560 N --ntok T --all`, log
+`agent-sdk-mvp/logs/strata/rounds/gemv-bf16-small-20261018.log`; us at 1 / 8 tokens):
+
+| shape (calls a step) | today's tile 32,1,4,1 | tile 32,1,8,8 | best |
+|---|---|---|---|
+| 2560x1, the shared expert's gate (48) | 2.72 / 13.73 | 1.54 / 3.80 | 32,1,8,8 |
+| 2560x48, GDN alpha and beta (72) | 3.02 / 14.15 | 2.09 / 4.83 | 32,1,8,8 |
+| 2560x512, the router (48) | 6.15 / 12.85 | 6.27 / 13.45 | 32,1,4,1 / 32,2,4,2 (12.33 at 8) |
+
+- Today's tile gives a tiny output one simdgroup a row, which walks the whole window's x in one chain; the 8-way K
+  split cuts that chain. Summed over the calls: ~1.2 ms of the 42 at 8 rows (3%), ~0.12 ms at one row. The
+  indexer's k (2560x128, 12 calls) takes the same tile and was not benched.
+- **In the engine as `STRATA_METAL_GEMV_KSPLIT=1`** (054fa96, opt-in; off is today's tile): BF16, n_in 2560,
+  n_out <= 128. The same tile for every window size, so a token's bits still do not depend on the window. With
+  the flag on, those outputs differ from today's in the low bits (another sum order): the canaries and a real-model
+  check come before any default change. Only BF16: for the 32-weight formats at n_in 2560 the tile fails
+  `cfg_ok` (80 units, 10 a K slice, under the 16 the tile needs).
+- The router is already near its best; no change.
+
+**What the levers add up to at 8 rows**, ms of the 42:
+
+| lever | ms | source |
+|---|---|---|
+| split-K HC read | ~3.3 | estimate above |
+| expert kernels from ~390 to ~500 GB/s | ~1.9 | estimate from the profile's bytes |
+| small BF16 tile (`STRATA_METAL_GEMV_KSPLIT`) | ~1.2 | measured per call, summed |
+| register-tiled GEMV on IQ4_XS / Q2_0 (bitwise drop-in) | ~0.8 | Bench 2 |
+| **total** | **~7** | ~15-20% of the step |
+
+- gdn_step already reads its state at ~450 GB/s; no lever found there.
+- **Against the bar** (several agents not far behind Haiku): a 14-agent wave took 4.3-5.1x the original's time
+  (wf_11d5d120-804). Taking 15-20% off the 8-row step does not close that by itself; the writing kernels are one
+  lever among reading speed, cache reuse and scheduling.
