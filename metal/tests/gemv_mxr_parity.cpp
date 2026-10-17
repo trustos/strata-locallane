@@ -205,7 +205,8 @@ int main(int argc, char** argv) {
                     const double tm = time(dm);
                     if (tm < best1) { best1 = tm; bk1 = nm; }
                 }
-            for (int TN : {16, 32, 64})
+            // TN = 32 does not fit: 32 rows x 512 halves is 32 KB of threadgroup memory before the x slice
+            for (int TN : {16})
                 for (int SG : {1, 2, 4}) {
                     const std::string nm = "gemv_mx2_" + std::to_string(TN) + "_" + std::to_string(SG);
                     mtl::Pipeline p = cx.pipeline(lib, nm, mtl::Constants().i(11, nt));
