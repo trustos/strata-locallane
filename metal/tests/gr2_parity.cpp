@@ -3,7 +3,7 @@
 // dequantized for its own check), plus how far the Q8_0 read lands from the BF16 one; and the speed.
 //
 //   gr2_parity            parity: 1, 3 and 8 tokens, with and without the folded write, BF16 and Q8_0
-//   gr2_parity --bench    GPU time of the 2 dispatches (48 weight sets rotated) per tile, vs the 3-dispatch read
+//   gr2_parity --bench    GPU time of the 2 dispatches (48 weight sets rotated) per tile, vs the 3-dispatch read (1, 3 and 8 tokens)
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < HC; ++c) Dprev.as<float>()[(t * NR + LR + c) * HC] = inj.as<float>()[t * HC + c];
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
     int fails = 0;
-    for (int nt : bench ? std::vector<int>{1, 3} : std::vector<int>{1, 3, 8}) {
+    for (int nt : bench ? std::vector<int>{1, 3, 8} : std::vector<int>{1, 3, 8}) {
         for (int qq = 0; qq < 2; ++qq) {
             const int q8 = std::getenv("GR_Q8FIRST") ? 1 - qq : qq;
             const int F = q8 ? 8 : 30;
@@ -210,35 +210,44 @@ int main(int argc, char** argv) {
         }
     }
     if (bench) {
-        mtl::Pipeline pn = cx.pipeline(lib, "gr_norm"), pd = cx.pipeline(lib, "gr_down_8_8", mtl::Constants().i(1, 1)),
-                      pu = cx.pipeline(lib, "gr_up", mtl::Constants().i(1, 1));
-        GrArgs a{N, HC, LR, 1, 1, 1e-6f};
-        std::vector<mtl::Dispatch> ds;
-        for (int k = 0; k < 96; ++k) {
-            const size_t o = (size_t)(k % SETS) * set;
-            mtl::Dispatch d1, d2, d3;
-            d1.p = &pn;
-            d1.args = {mtl::Arg::B(R3), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(W, o + bd + bi + bu + qd + qi + qu),
-                       mtl::Arg::B(xn), mtl::Arg::V(a)};
-            d1.grid[0] = HC;
-            d1.tg[0] = 256;
-            d2.p = &pd;
-            d2.args = {mtl::Arg::B(W, o), mtl::Arg::B(W, o + bd), mtl::Arg::B(xn), mtl::Arg::B(lo), mtl::Arg::B(injo),
-                       mtl::Arg::V(a)};
-            d2.grid[0] = LR + HC;
-            d2.tg[0] = 256;
-            d3.p = &pu;
-            d3.args = {mtl::Arg::B(W, o + bd + bi), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(xp), mtl::Arg::V(a)};
-            d3.grid[0] = N / 16;
-            d3.tg[0] = 256;
-            ds.push_back(d1);
-            ds.push_back(d2);
-            ds.push_back(d3);
-        }
-        cx.warm(ds, 0.1);
-        std::vector<double> t;
-        for (int i = 0; i < 7; ++i) t.push_back(cx.run(ds) / 96);
-        std::printf("bench ntok 1 BF16 3-dispatch read (gr.metal): %.2f us\n", median(t) * 1e6);
+        // the 3-dispatch read the engine runs today (gr.metal: gr_norm, gr_down, gr_up), BF16 and the Q8_0 copies
+        // (the Mac default), at the same token counts
+        mtl::Pipeline pn = cx.pipeline(lib, "gr_norm");
+        for (int nt : {1, 3, 8})
+            for (int q8 = 0; q8 < 2; ++q8) {
+                mtl::Pipeline pd = cx.pipeline(lib, q8 ? "gr_down_q8_8_8" : "gr_down_8_8", mtl::Constants().i(1, nt)),
+                              pu = cx.pipeline(lib, q8 ? "gr_up_q8" : "gr_up", mtl::Constants().i(1, nt));
+                GrArgs a{N, HC, LR, (uint32_t)MAXT, 1, 1e-6f};
+                std::vector<mtl::Dispatch> ds;
+                for (int k = 0; k < 96; ++k) {
+                    const size_t o = (size_t)(k % SETS) * set;
+                    const size_t od = q8 ? o + bd + bi + bu : o, oi = q8 ? o + bd + bi + bu + qd : o + bd,
+                                 ou = q8 ? o + bd + bi + bu + qd + qi : o + bd + bi;
+                    mtl::Dispatch d1, d2, d3;
+                    d1.p = &pn;
+                    d1.args = {mtl::Arg::B(R3), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(W, o + bd + bi + bu + qd + qi + qu),
+                               mtl::Arg::B(xn), mtl::Arg::V(a)};
+                    d1.grid[0] = HC;
+                    d1.grid[1] = nt;
+                    d1.tg[0] = 256;
+                    d2.p = &pd;
+                    d2.args = {mtl::Arg::B(W, od), mtl::Arg::B(W, oi), mtl::Arg::B(xn), mtl::Arg::B(lo), mtl::Arg::B(injo),
+                               mtl::Arg::V(a)};
+                    d2.grid[0] = LR + HC;
+                    d2.tg[0] = 256;
+                    d3.p = &pu;
+                    d3.args = {mtl::Arg::B(W, ou), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(xp), mtl::Arg::V(a)};
+                    d3.grid[0] = N / 16;
+                    d3.tg[0] = 256;
+                    ds.push_back(d1);
+                    ds.push_back(d2);
+                    ds.push_back(d3);
+                }
+                cx.warm(ds, 0.1);
+                std::vector<double> t;
+                for (int i = 0; i < 7; ++i) t.push_back(cx.run(ds) / 96);
+                std::printf("bench ntok %d %-4s 3-dispatch read (gr.metal): %7.2f us\n", nt, q8 ? "Q8_0" : "BF16", median(t) * 1e6);
+            }
         return 0;
     }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
