@@ -3,6 +3,7 @@
 //   gemv_rt_parity            parity: every format, n_in 2560 / 6144 (and 640 where the format allows),
 //                            NTOK 1..8, every tile: gemv_rt_<F>_<L>_<R>_<S>_<K>_<C> bitwise == gemv_<F>_<L>_<R>_<S>_<K>
 //   gemv_rt_parity --bench    speed on the packs' shapes, 1 / 3 / 8 tokens: today's lane tile vs the best rt tile
+//   gemv_rt_parity --bench I... only the shapes with these indices (0..7), so each run stays short
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -72,6 +73,7 @@ mtl::Dispatch gemv_dispatch(const mtl::Pipeline& p, const mtl::Buffer& W, const 
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a bench cut at its time cap keeps the lines it printed
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool dbg = argc > 1 && std::string(argv[1]) == "--dbg";
     mtl::Context cx;
@@ -160,7 +162,11 @@ int main(int argc, char** argv) {
                                        {"gdn out", ref::Q5_K, 6144, 2560},    {"qsa q", ref::Q2_0, 2560, 12288},
                                        {"router", ref::BF16, 2560, 512},      {"lm head", ref::Q5_K, 2560, 248320}};
     std::printf("%-9s %-7s %5s | %9s %9s | %s\n", "shape", "type", "ntok", "lane us", "rt us", "rt GB/s (best tile)");
-    for (const Shape& s : shapes) {
+    std::vector<bool> pick(shapes.size(), argc <= 2);
+    for (int a = 2; a < argc; ++a) pick.at(std::stoi(argv[a])) = true;
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        if (!pick[si]) continue;
+        const Shape& s = shapes[si];
         const size_t rb = ref::row_bytes(s.type, s.n_in), mb = rb * s.n_out;
         const int copies = (int)std::max<size_t>(4, std::min<size_t>(64, (1ull << 30) / mb));
         mtl::Buffer W = cx.alloc(mb * copies), x = cx.alloc(4 * s.n_in * MAXT),
