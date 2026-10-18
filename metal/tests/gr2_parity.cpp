@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -126,6 +128,16 @@ int main(int argc, char** argv) {
             d.tg[0] = SG * 32;
             return d;
         };
+        auto down_d_nr = [&](const mtl::Pipeline& p, int s, int SG, int KS, int RR, const GrArgs& a) {
+            mtl::Dispatch d;
+            d.p = &p;
+            d.args = {mtl::Arg::B(W, (size_t)s * set + bd + bi + bu), mtl::Arg::B(W, (size_t)s * set + bd + bi + bu + qd),
+                      mtl::Arg::B(xn), mtl::Arg::B(lo), mtl::Arg::B(injo), mtl::Arg::V(a)};
+            const int rows = (SG / KS) * RR;   // rows a threadgroup
+            d.grid[0] = (NR + rows - 1) / rows;
+            d.tg[0] = SG * 32;
+            return d;
+        };
         auto up_d = [&](const mtl::Pipeline& p, int s, const GrArgs& a) {
             mtl::Dispatch d;
             d.p = &p;
@@ -137,6 +149,8 @@ int main(int argc, char** argv) {
         };
         const GrArgs a{N, HC, LR, (uint32_t)MAXT, 1, 1e-6f};
         std::vector<float> l_today, i_today;   // today's tile (the first), 8 tokens
+        // the NR = 1 kernels' bits, per tile and token count, for the NR-row kernels' bitwise check
+        std::map<std::tuple<int, int, int>, std::vector<float>> b1lo, b1inj;
         for (auto [SG, KS] : tiles) {
             const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS);
             std::vector<float> l8, i8;
@@ -146,6 +160,8 @@ int main(int argc, char** argv) {
                 std::memset(lo.ptr, 0, 4 * (size_t)MAXT * LR);
                 std::memset(injo.ptr, 0, 4 * (size_t)MAXT * HC);
                 cx.run({norm_d(0, nt, a), down_d(pd, 0, SG, KS, a)});
+                b1lo[{SG, KS, nt}].assign(lo.as<float>(), lo.as<float>() + (size_t)nt * LR);
+                b1inj[{SG, KS, nt}].assign(injo.as<float>(), injo.as<float>() + (size_t)nt * HC);
                 Err el, ei;
                 for (int t = 0; t < nt; ++t) {
                     for (int k = 0; k < LR; ++k) el.add(lo.as<float>()[t * LR + k], lref[(size_t)t * LR + k]);
@@ -169,19 +185,47 @@ int main(int argc, char** argv) {
                             vs_today.c_str(), ok ? "PASS" : "FAIL");
             }
         }
+        // the NR-rows-a-simdgroup kernels: the double reference, and bitwise the same as the NR = 1 kernel
+        const std::vector<std::tuple<int, int, int>> ntiles = {{8, 8, 2}, {8, 8, 4}, {8, 4, 2}, {8, 4, 4},
+                                                               {8, 2, 2}, {8, 2, 4}};
+        for (auto [SG, KS, RR] : ntiles) {
+            const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS) + "_r" + std::to_string(RR);
+            for (int nt : {8, 3, 1}) {
+                mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
+                std::memcpy(R3.ptr, R0.ptr, 4 * (size_t)MAXT * NIN);   // norm folds R3 in place
+                std::memset(lo.ptr, 0, 4 * (size_t)MAXT * LR);
+                std::memset(injo.ptr, 0, 4 * (size_t)MAXT * HC);
+                cx.run({norm_d(0, nt, a), down_d_nr(pd, 0, SG, KS, RR, a)});
+                Err el, ei;
+                for (int t = 0; t < nt; ++t) {
+                    for (int k = 0; k < LR; ++k) el.add(lo.as<float>()[t * LR + k], lref[(size_t)t * LR + k]);
+                    for (int c = 0; c < HC; ++c) ei.add(injo.as<float>()[t * HC + c], iref[(size_t)t * HC + c]);
+                }
+                const bool same = std::memcmp(lo.ptr, b1lo[{SG, KS, nt}].data(), 4 * (size_t)nt * LR) == 0 &&
+                                  std::memcmp(injo.ptr, b1inj[{SG, KS, nt}].data(), 4 * (size_t)nt * HC) == 0;
+                const bool ok = el.l2() < 1e-5 && ei.l2() < 1e-5 && same;
+                fails += !ok;
+                std::printf("grdown parity %-22s ntok %d: lo %.2e, inject %.2e, %s the NR=1 kernel  %s\n", nm.c_str(), nt,
+                            el.l2(), ei.l2(), same ? "bitwise =" : "NOT bitwise =", ok ? "PASS" : "FAIL");
+            }
+        }
         if (grbench) {
+            std::vector<std::tuple<int, int, int>> btiles;
+            for (auto [SG, KS] : tiles) btiles.push_back({SG, KS, 1});
+            for (auto t : ntiles) btiles.push_back(t);
             for (int nt : {1, 3, 8}) {
                 mtl::Pipeline pu = cx.pipeline(lib, "gr_up_q8", mtl::Constants().i(1, nt));
-                for (auto [SG, KS] : tiles) {
-                    const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS);
+                for (auto [SG, KS, RR] : btiles) {
+                    const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS) +
+                                          (RR > 1 ? "_r" + std::to_string(RR) : "");
                     mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
                     std::vector<mtl::Dispatch> all, down;
                     for (int k = 0; k < 96; ++k) {
                         const int s = k % SETS;
                         all.push_back(norm_d(s, nt, a));
-                        all.push_back(down_d(pd, s, SG, KS, a));
+                        all.push_back(RR > 1 ? down_d_nr(pd, s, SG, KS, RR, a) : down_d(pd, s, SG, KS, a));
                         all.push_back(up_d(pu, s, a));
-                        down.push_back(down_d(pd, s, SG, KS, a));
+                        down.push_back(RR > 1 ? down_d_nr(pd, s, SG, KS, RR, a) : down_d(pd, s, SG, KS, a));
                     }
                     auto tm = [&](std::vector<mtl::Dispatch>& ds) {
                         cx.warm(ds, 0.1);
@@ -190,8 +234,8 @@ int main(int argc, char** argv) {
                         return median(t) * 1e6;
                     };
                     const double ta = tm(all), td = tm(down);
-                    std::printf("grdown bench ntok %d %-16s (%d rows a group, %3d groups): read %7.2f us, gr_down alone %6.2f us\n",
-                                nt, nm.c_str(), SG / KS, (NR + SG / KS - 1) / (SG / KS), ta, td);
+                    std::printf("grdown bench ntok %d %-22s (%d rows a group, %3d groups): read %7.2f us, gr_down alone %6.2f us\n",
+                                nt, nm.c_str(), (SG / KS) * RR, (NR + (SG / KS) * RR - 1) / ((SG / KS) * RR), ta, td);
                 }
             }
         }
