@@ -420,3 +420,42 @@ outputs; for gr_up the whole xp buffer). Written by a local agent, checked here.
 
 **The measured writing levers at 8 rows** (ms of the 42): `STRATA_METAL_GEMV_KSPLIT` 1.2 and `STRATA_METAL_GR_TILE=2`
 ~1.7 (1.1 + 0.64), both opt-in on mb-write, to be checked on the real model together.
+
+## Bench 10: the matrix units with 8-bit weights read straight from memory (2026-10-18 06:55, a 19 s pause)
+
+Benches 4-5 stopped because the shader cores had to decode Q3_K and feed the matrix units. The toolkit
+(`MPPTensorOpsMatMul2dImpl.h:4378` in the MacOSX27.0 SDK) also takes int8 operands from device memory, which needs
+no decode. Q3_K converts to int8 exactly: per 256-weight block, code = -(l-32)(q-4) in [-128, 124] and scale = -d
+(the plain product reaches +128). `mx8_bench` (kernels `mx8_bench.metal`) checks this. It finds 0 mismatches over
+1,024,000 random weights, against both the port of `Dec<T_Q3_K>` and `ref::dequant(Q3_K)`. All 50 kernels check
+at rel L2 <= 5.1e-7. Kernels:
+- `mx_full`: int8 weights, the whole K in one run, no scales (the upper bound).
+- `mx_q`: the exact form. Each 256 of K is its own run into a fresh cooperative destination, then scaled by the
+  block's scale and added (as gemv_mx2).
+- `mx_h16`: half weights.
+
+Activations are half or float; tiles are 8 or 16 tokens by 32-128 rows. The weight copies rotate (>= 256 MB a
+pass). Log: `agent-sdk-mvp/logs/strata/rounds/mx8-bench-20261018.log`. Times are at 8 tokens, the best variant of each:
+
+| shape | lane Q3_K (Bench 5) 1 / 8 tok | mx_q half x | mx_q float x | mx_full half x | mx_h16 |
+|---|---|---|---|---|---|
+| 2560x10240 | 27.1 / 95.2 | 70.9 (16_64_2) | 73.5 (8_32_1) | 68.2 (384 GB/s) | 130.0 (403 GB/s) |
+| 2560x6144 | 17.8 / 61.2 | 50.7 (16_32_1) | 55.4 (8_64_2) | 48.9 (322 GB/s) | 89.1 (353 GB/s) |
+
+- **Faster at 8 tokens, by less than memory speed would give.**
+  - The exact form is 1.34x / 1.21x the lane with half activations, and 1.29x / 1.10x with float.
+  - int8 streams at 345-384 GB/s, against the lane's ~410 at one token and gdn_step's ~475.
+  - A window costs the same at 1 token as at 8, so the path loses below about 5-6 tokens (the lane is 27.1 us at
+    one token).
+- **The scales cost little:** a run per 256 of K costs 3-4% over one run for the whole K.
+- **Tiles:** speed follows the number of simdgroups, each with an 8 x 32 tile. 320 of them reach the same rate
+  whatever the threadgroup grouping (8_32_1 = 8_64_2 = 8_128_4). 16 x 64 on one simdgroup is the slow case.
+- **What it is worth in a step:**
+  - The 8-row profile's Q3_K GEMVs are attn_qkv x18 (1.96 ms; the 10240-row shape), attn_gate x25 (1.70 ms; the
+    6144-row shape), attn_q x6 (0.75 ms) and the shared-expert ones (0.50 ms).
+  - At these ratios that is ~0.8 ms (float) to ~1.0 ms (half) of 42.
+  - Using it would cost int8 copies of those tensors (~1.2 GB). A token's low bits would also depend on its
+    window's size, because small windows keep the lane path.
+- **Not wired.** The larger version would cover the 4-bit formats too: IQ4_XS 3.76 ms and Q4_K 1.99 ms at 8 rows.
+  They are exact in int8 only with a scale (and for Q4_K an offset) per 32 weights, so its cost turns on the price
+  of a run per 32 of K.
