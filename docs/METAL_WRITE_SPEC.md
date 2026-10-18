@@ -321,3 +321,32 @@ us a read, 96 reads a step, 7.01 MB of Q8_0 or 13.19 MB of BF16 a read):
 - **Against the bar** (several agents not far behind Haiku): a 14-agent wave took 4.3-5.1x the original's time
   (wf_11d5d120-804). Taking 15-20% off the 8-row step does not close that by itself; the writing kernels are one
   lever among reading speed, cache reuse and scheduling.
+
+## Bench 7: gr_down's tiles at 1 / 3 / 8 tokens (2026-10-18 03:50, a 9 s pause)
+
+`gr2_parity --grdown bench` at b0aa51c (log `agent-sdk-mvp/logs/strata/rounds/grdown-bench-20261018.log`): every
+Q8_0 gr_down tile in gr.metal, timed in the 3-dispatch read (gr_norm, gr_down, gr_up; 96 reads, 48 weight sets
+rotated). `SG_KS` = SG simdgroups, a row's 320 units split KS ways, SG / KS rows a threadgroup. us a read
+(gr_down alone):
+
+| tile | rows a group | 1 token | 3 tokens | 8 tokens | bits |
+|---|---|---|---|---|---|
+| 8_8 (today) | 1 | 23.34 (8.83) | 30.56 (13.78) | 66.82 (42.16) | today's |
+| 8_4 | 2 | 23.25 (8.65) | 29.69 (12.87) | 55.71 (31.41) | new |
+| 8_2 | 4 | 24.11 (9.65) | 31.50 (14.54) | 53.42 (29.32) | new |
+| 8_1 | 8 | 27.02 (12.05) | 36.48 (19.55) | 62.13 (38.03) | new |
+| 4_1 | 4 | 24.66 (10.15) | 33.64 (16.89) | 55.93 (31.80) | new |
+| 16_8 | 2 | 23.58 (9.10) | 32.01 (15.06) | 66.31 (41.43) | today's |
+| 32_8 | 4 | 24.93 (10.35) | 35.60 (18.59) | 66.26 (41.47) | today's |
+
+- **Correct:** `--grdown` ALL PASS for all 10 tiles: lo and inject within 2.1e-7 of the double reference; each
+  token's bits the same at 1, 3 and 8 tokens; 16_8 and 32_8 give today's bits exactly (the same 8-way split).
+- **The gain is the split, not x sharing.** 16_8 and 32_8 share each x unit among 2 and 4 rows through the cache and
+  are no faster. 8_4 and 8_2 split a row into 80- and 160-unit runs, which the 32 lanes take evenly or nearly so
+  (today's 40-unit runs leave 24 lanes idle on their second pass).
+- **In the engine as `STRATA_METAL_GR_TILE=1`** (2f029f7, opt-in, off = today): the Q8_0 read takes 8_4, never
+  slower at 1 and 3 tokens. At 8 tokens 11.1 us a read x 96 = **~1.1 ms of the 42 ms step (2.5%)**; Bench 6's split-K
+  estimate (~3.3 ms) was too high. 8_2 would add 0.2 ms at 8 tokens but costs ~0.8 us a read at 1 and 3. The bits
+  differ from today's in the low places, so the canaries and a real-model check come before a default change.
+- gr_down at 8 tokens is still 31 us against 9 at one token (26.5M multiply-adds a call); gr_up is ~20 against 9.
+  A deeper rewrite might save another ~1 ms a step; not started.
