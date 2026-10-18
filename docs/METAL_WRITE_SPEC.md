@@ -602,3 +602,67 @@ Bench 12:
   |---|---|
   | IQ4_XS | 0.039 |
   | Q4_K / Q5_K | 0.078 |
+
+## The int8 path (`STRATA_METAL_MX8`): the design (2026-10-18 08:10)
+
+An opt-in path for the large dense projections of a decode window of 5-8 rows:
+- what it does: it runs them on the matrix units with int8 copies of the weights made at load;
+- what it covers: attn_qkv, attn_gate, attn_q, ssm_out, attn_output and output.weight, in Q3_K, Q2_0, IQ4_XS, Q4_K
+  or Q5_K;
+- the default: off, and the off path is byte-identical.
+
+Benches 10-13 measured it at ~4.87 ms of the 41.95 ms 8-row step. The engine facts below were mapped by a local
+agent and checked here against the code:
+- `Window::gemv` (`window.cpp:757`) runs every one of these, the lm head included (and the batch window's set,
+  `window_batch.inc:461-598`).
+- Its x is a prepared `Act` (`window.cpp:119`):
+  - plane 0 = the raw float x, MAXT rows of n_in;
+  - after the 4 planes, S16 = the sum of every 16 raw x of each row.
+- Its y goes to `y + y_off`, with rows `y_stride` floats apart.
+- Decode windows never exceed 8 rows (`MAXT`, `kBatchMaxRows`).
+
+**The int8 forms**, all exact. Each weight is code x scale (minus an offset), with the products in float equal to
+`ref::dequant`:
+
+| format | code (int8) | scale | offset |
+|---|---|---|---|
+| Q3_K | -(sc-32)(q-4) | -d per 256 (half) | - |
+| Q2_0 | c-1 | d per 64 (half) | - |
+| IQ4_XS | kvalue | d per 256 (half) x (ls-32) per 32 (int8) | - |
+| Q4_K, Q5_K | q | d per 256 (half) x sc per 32 (uint8) | dmin per 256 (half) x m per 32 (uint8) |
+
+The products d x sub-scale are 17 bits, exact in float, and the kernel forms them in float.
+
+**The pieces.**
+1. **`metal/src/mx8_convert.h`** (header-only, so the engine and the tests share it): it converts one tensor's rows
+   to the codes [n_out][n_in] and its scale arrays (row-major [n_out][n_in/block]). It is run at load on up to 16
+   threads, like the HC Q8_0 repack (`window.cpp:684-727`), into one buffer `MX8_` with 256-byte aligned arrays. A
+   map from the tensor's offset leads to its arrays. Tensors are converted only when the flag is on, and only from
+   W_. The load prints one line (tensors, GB, ms).
+2. **`metal/kernels/mx8.metal`**:
+   - `mx8_prep`: x plane 0 rows [0, ntok) -> a half tile [16][n_in]. Row r is hi = half(x), and row 8+r is
+     lo = half(x - hi). Rows past ntok are zero.
+   - `mx8_gemv<F>` (F = Q3_K, Q2_0, IQ4_XS, Q4_K/Q5_K): bench 12's mx_skq_16_32_4 with each format's scales (TK
+     256 / 64 / 32 / 32):
+     - The offset uses X(m, b) = S16[m][2b] + S16[m][2b+1], on the hi rows only.
+     - The final sum adds the 4 partials of rows m and m+8, in a fixed order, and writes y[m * y_stride + n] for
+       m < ntok.
+     - n_out must divide by 32 and n_in by the block (all of these tensors do).
+3. **The dispatch.** In `Window::gemv`, when `STRATA_METAL_MX8=1`, `ntok >= STRATA_METAL_MX8_MIN` (default 5),
+   no `wb`, and the tensor has a copy: one `mx8_prep` (into one shared half buffer; the dispatches run in order),
+   then `mx8_gemv`. Otherwise today's code, untouched.
+4. **`metal/tests/mx8_parity.cpp`** (made-up weights from `ref::random_blocks`):
+   - the conversion, bit-exact against `ref::dequant` for every format;
+   - the kernel against a double reference and against the lane (`gemv_<type>_...` with `xprep`), for every
+     format at the real shapes and ntok 5-8;
+   - a token's bits identical at ntok 5 and 8;
+   - `bench`: the lane against prep + mx8 at 8 tokens, run only in an engine pause.
+
+**What it changes:**
+- Low bits, like the other writing flags.
+- **It makes a token's answer depend on the window.** Today's tiles give a token the same bits at any row count
+  (`gr2_parity`'s 1/3/8 check). With the int8 path from 5 rows, a token computed while 5 or more agents run
+  differs in its low bits from the same token with 4 or fewer. Quality is unaffected (both are within float
+  rounding of exact), but bitwise batch-against-single parity (`strata_parity.py` at 8) no longer holds with the
+  flag on. The canaries judge the answers, not the bits.
+- Memory: ~3.3 GB of copies.
