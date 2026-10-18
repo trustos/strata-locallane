@@ -565,3 +565,40 @@ The Bench 11 kernels repeated within 1%. Times in us at 8 tokens:
     - the kernel in the engine's dense path, with the dispatch by rows;
     - a parity check against the lane;
     - a real-model check in a pause with real weights, which is the user's call.
+
+## Bench 13: float activations, and Q2_0's run per 64 (2026-10-18 07:53, a 4 s pause)
+
+Does the int8 kernel need the half hi/lo split, or can it take the engine's float activations as they are? New
+instantiations:
+- `mx_skqf_16_32_4_*`: mx_skq with float A;
+- `mx_skq_16_32_4_k64`: Q2_0's form.
+
+All 112 checks pass. The float ones are at 1.3-3.1e-7 against a reference that uses the full float values, so the
+matrix units keep float precision for float operands; a rounding to half would show ~1e-4. Log:
+`agent-sdk-mvp/logs/strata/rounds/mx8-bench4-20261018.log`. Times in us at 8 tokens; the repeats are within 1% of
+Bench 12:
+
+| shape | 16_32_4 half k256 / k64 / k32 / k32o | 16_32_4 float k256 / k32 / k32o |
+|---|---|---|
+| 10240x2560 | 62.9 / 63.3 / 64.9 / 67.1 | 72.2 / 77.2 / 82.5 |
+| 6144x2560 | 41.9 / 41.6 / 43.6 / 46.8 | 48.1 / 51.5 / 55.3 |
+| 2560x6144 | 42.3 / 44.0 / 46.6 / 50.5 | 64.0 / 71.8 / 76.8 |
+
+- **Float activations cost +15-23% on the input shapes and +51-54% on the output shape.** So the engine path
+  takes half activations split in two: rows 0-7 take hi = half(x) and rows 8-15 take lo = half(x - hi), and the
+  kernel adds rows m and m+8.
+  - The error of lo has an absolute floor of the half subnormal step, ~6e-8. That is float's own rounding at
+    |x| ~ 1, which is fine for a dot product over K terms. A per-row power-of-2 scale before the split would remove
+    the floor exactly, if the parity test asks for it.
+  - Q4_K's block sums go on the hi rows only.
+- **Q2_0 at a run per 64 sits between per 256 and per 32**, as the step estimate assumed (it timed Q2_0 at per 32,
+  an upper bound).
+- **Exact scales for the engine.** IQ4_XS's d*(ls-32), and Q4_K/Q5_K's d*sc and dmin*m, are 17-bit products.
+  They are exact in float but not in half (the benches used half scales, which is enough for timing). The engine
+  stores them in two parts, the format's own half d (and dmin) per 256 and the integer sub-scale per 32, and
+  multiplies in float. That is exact, and smaller than the benches' half per 32:
+
+  | format | bytes a weight |
+  |---|---|
+  | IQ4_XS | 0.039 |
+  | Q4_K / Q5_K | 0.078 |

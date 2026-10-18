@@ -144,6 +144,8 @@ const std::vector<Kern> KS = {
     {"mx_skq_16_16_2_k256", 2, 16, 16, 2, 6, 256, 0}, {"mx_skq_16_16_2_k32", 2, 16, 16, 2, 6, 32, 0},
     {"mx_skq_16_16_2_k32o", 2, 16, 16, 2, 6, 32, 1},  {"mx_skq_8_16_4_k256", 2, 8, 16, 4, 6, 256, 0},
     {"mx_skq_8_16_4_k32", 2, 8, 16, 4, 6, 32, 0},     {"mx_skq_8_16_4_k32o", 2, 8, 16, 4, 6, 32, 1},
+    {"mx_skq_16_32_4_k64", 2, 16, 32, 4, 6, 64, 0},   {"mx_skqf_16_32_4_k256", 4, 16, 32, 4, 6, 256, 0},
+    {"mx_skqf_16_32_4_k32", 4, 16, 32, 4, 6, 32, 0},  {"mx_skqf_16_32_4_k32o", 4, 16, 32, 4, 6, 32, 1},
 };
 
 // the conversion check: over random blocks, is float(s) * float(c) exactly float(d) * (l-32) * (q-4)?
@@ -261,7 +263,8 @@ void check_one(mtl::Context& cx, int lib, const Kern& k, int K) {
                 for (int b = 0; b < K / TK; ++b) {
                     double acc = 0;
                     for (int q = 0; q < TK; ++q)
-                        acc += double(ref::f16_to_f32(Ahv[size_t(m) * K + b * TK + q])) *
+                        acc += (k.ta == 4 ? double(Afv[size_t(m) * K + b * TK + q])
+                                          : double(ref::f16_to_f32(Ahv[size_t(m) * K + b * TK + q]))) *
                                double(B8v[size_t(n) * K + b * TK + q]);
                     refv += double(ref::f16_to_f32(Sv[size_t(n) * (K / TK) + b])) * acc;
                     if (k.off)
@@ -392,7 +395,7 @@ void timing(mtl::Context& cx, int lib, const std::string& only) {
                               mtl::Arg::B(O32s[i % c8]), mtl::Arg::B(X), mtl::Arg::B(C), mtl::Arg::V(a)};
                 else if (k.kind == 6)
                     d.args = {mtl::Arg::B(A), mtl::Arg::B(B8s[i % c8]),
-                              mtl::Arg::B((k.tk == 32 ? S32s : S256s)[i % c8]),
+                              mtl::Arg::B((k.tk == 32 ? S32s : k.tk == 64 ? S64s : S256s)[i % c8]),
                               mtl::Arg::B(O32s[i % c8]), mtl::Arg::B(X), mtl::Arg::B(C), mtl::Arg::V(a)};
                 else
                     d.args = {mtl::Arg::B(A), mtl::Arg::B(k.kind == 2 ? B16s[i % c16] : B8s[i % c8]), mtl::Arg::B(C),
@@ -409,7 +412,7 @@ void timing(mtl::Context& cx, int lib, const std::string& only) {
             const double bytes = double(k.kind == 2 ? hbytes
                                                     : k.kind == 5 ? cbytes + s32b + s32b
                                                     : k.kind == 4 ? cbytes + (k.tk == 32 ? s32b : k.tk == 64 ? s64b : s128b)
-                                                    : k.kind == 6 ? cbytes + (k.tk == 32 ? s32b : s256b) + (k.off ? s32b : 0)
+                                                    : k.kind == 6 ? cbytes + (k.tk == 32 ? s32b : k.tk == 64 ? s64b : s256b) + (k.off ? s32b : 0)
                                                     : k.kind == 1 ? cbytes + s256b : cbytes);
             std::printf("bench %-24s %dx%d 8 tok: %.2f us, %.2f GB/s\n", k.name.c_str(), N, K, m * 1e6, bytes / m / 1e9);
             std::fflush(stdout);

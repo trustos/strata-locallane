@@ -240,6 +240,8 @@ kernel void mx_skq(device TA* A [[buffer(0)]], device int8_t* B [[buffer(1)]], d
 #define MXO(M, N, S) template [[host_name("mx_qo_" #M "_" #N "_" #S)]] kernel decltype(mx_qo<half, M, N, S>) mx_qo<half, M, N, S>;
 #define MXQ2(M, N, K, T) template [[host_name("mx_skq_" #M "_" #N "_" #K "_k" #T)]] kernel decltype(mx_skq<half, M, N, K, T, 0>) mx_skq<half, M, N, K, T, 0>;
 #define MXQ2O(M, N, K, T) template [[host_name("mx_skq_" #M "_" #N "_" #K "_k" #T "o")]] kernel decltype(mx_skq<half, M, N, K, T, 1>) mx_skq<half, M, N, K, T, 1>;
+#define MXQ2F(M, N, K, T) template [[host_name("mx_skqf_" #M "_" #N "_" #K "_k" #T)]] kernel decltype(mx_skq<float, M, N, K, T, 0>) mx_skq<float, M, N, K, T, 0>;
+#define MXQ2FO(M, N, K, T) template [[host_name("mx_skqf_" #M "_" #N "_" #K "_k" #T "o")]] kernel decltype(mx_skq<float, M, N, K, T, 1>) mx_skq<float, M, N, K, T, 1>;
 
 MXF(half, 8, 32, 1) MXF(half, 8, 64, 1) MXF(half, 8, 64, 2) MXF(half, 8, 128, 2) MXF(half, 8, 128, 4)
 MXF(half, 16, 32, 1) MXF(half, 16, 64, 1) MXF(half, 16, 64, 2) MXF(half, 16, 128, 2) MXF(half, 16, 128, 4)
@@ -268,3 +270,5 @@ MXQ2(16, 16, 4, 256) MXQ2(16, 16, 4, 32) MXQ2O(16, 16, 4, 32)
 MXQ2(16, 32, 4, 256) MXQ2(16, 32, 4, 32) MXQ2O(16, 32, 4, 32)
 MXQ2(16, 16, 2, 256) MXQ2(16, 16, 2, 32) MXQ2O(16, 16, 2, 32)
 MXQ2(8, 16, 4, 256) MXQ2(8, 16, 4, 32) MXQ2O(8, 16, 4, 32)
+MXQ2(16, 32, 4, 64)
+MXQ2F(16, 32, 4, 256) MXQ2F(16, 32, 4, 32) MXQ2FO(16, 32, 4, 32)
