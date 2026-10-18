@@ -350,3 +350,36 @@ rotated). `SG_KS` = SG simdgroups, a row's 320 units split KS ways, SG / KS rows
   differ from today's in the low places, so the canaries and a real-model check come before a default change.
 - gr_down at 8 tokens is still 31 us against 9 at one token (26.5M multiply-adds a call); gr_up is ~20 against 9.
   A deeper rewrite might save another ~1 ms a step; not started.
+
+## Bench 8: the expert kernels at 1 and 8 tokens (2026-10-18 03:52 and 03:54, two pauses of 20 s)
+
+`expert_parity --bench` (8 distinct copies of a 512-expert layer, 5.66 GB, so every dispatch reads memory, not the
+chip's cache), `--sweep` now limited to one `--ntok`; logs `agent-sdk-mvp/logs/strata/rounds/expert-sweep-20261018{,b}.log`.
+Today's tiles (gate-up `moe_gu_42_32_1_4`, down `moe_down_142_8_1_4`), us a layer:
+
+| window | distinct experts a layer | gate-up | down |
+|---|---|---|---|
+| 1 token | 10.0 | 20.7 (446 GB/s) | 14.3 (322 GB/s) |
+| 8 tokens, random routing | 74.7 | 131.6 (523 GB/s) | 85.1 (405 GB/s) |
+| 8 tokens, `--share 0.5` | 47.7 | 114.9 (382 GB/s) | 66.6 (330 GB/s) |
+| the engine's profile, 8 rows (kprof-b8-eac9240) | 51 in its last layer | 121.4 (5.829 ms / 48) | 58.1 (2.790 / 48) |
+
+- **At 8 tokens the experts are bound by arithmetic, not memory.** Going from 74.7 to 47.7 distinct experts cuts the
+  bytes by 36% but the gate-up time by 13%: the work is the 80 (token, expert) pairs either way. 80 x 1,280 rows x
+  2,560 weights = 262M weight x token products a layer in ~115 us is 2.3 trillion a second, the same wall as the dense
+  GEMVs (Bench 2: 1.7-3.4). The engine's numbers sit next to the 47.7-expert run. Bench 6's "~390 -> ~500 GB/s,
+  ~1.9 ms" lever came from the bytes alone (51 experts) and does not exist.
+- **Tiles:** none of the tiles that keep today's sums (gate-up 32,R,S; down 8,R,S) beats today's by more than ~2% at
+  8 tokens, inside the noise (the same tile took 128 to 140 us within a minute). Tiles with another LPR (another sum
+  order) are slower everywhere.
+- **The prepared-h down** (`--dn-prep`, an xprep dispatch for h): 75.2 us (tile 8,2,4) against today's 84.6 at 8
+  tokens and 74.7 experts, slower at one token (18.4 against 14.3 us), plus a dispatch a layer: ~0.2 ms a step at
+  most. Not pursued.
+- At one token the experts are memory-bound (446 and 322 GB/s); the room there is ~0.2 ms of a 10.7 ms step.
+
+**The levers at 8 rows, corrected** (ms of the 42): `STRATA_METAL_GEMV_KSPLIT` 1.2 and `STRATA_METAL_GR_TILE` 1.1
+(both measured, both in the engine, opt-in); the register-tiled GEMV on IQ4_XS ~0.8 (Bench 2 read one cached copy,
+not checked against memory; the Q2_0 rt tiles have another LPR, so only IQ4_XS keeps today's bits); a deeper gr_down /
+gr_up ~1; the experts ~0. Together ~4 ms (~10%), not the 15-20% Bench 6 estimated. The dense and expert kernels (~23
+of the 42 ms) run at the ALU's rate for decode-and-multiply; only the matrix units go past it, and their decode was
+the problem (Benches 4 and 5).

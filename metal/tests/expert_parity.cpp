@@ -3,6 +3,7 @@
 //
 //   expert_parity [--gu Q2_0] [--dn Q2_0] [--ntok 1..8] [--gucfg L,R,S] [--dncfg L,R,S]     parity (synthetic)
 //   expert_parity --bench [--gu ..] [--dn ..] [--ntok N] [--layers 8] [--reps 96] [--sweep]  speed
+//                 (--sweep: every tile at 1, 2, 3, 4 and 8 tokens, or only at --ntok when it is given)
 //
 // Parity: random valid blocks for 64 experts, random activations x ~ U(-1,1), random distinct top-10 per token,
 // weights summing to 1.  Checked: the plan (groups by expert id, entries in (token, k) order), h = silu(gate) * up
@@ -192,13 +193,13 @@ int main(int argc, char** argv) {
     Cfg cgu{32, 2, 4}, cdn{8, 2, 4};
     bool bench = false, sweep = false;
     double share = 0.0;
-    bool cfg_gu_set = false, cfg_dn_set = false;
+    bool cfg_gu_set = false, cfg_dn_set = false, ntok_set = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&] { return i + 1 < argc ? argv[++i] : (std::fprintf(stderr, "%s needs a value\n", a.c_str()), std::exit(2), (char*)nullptr); };
         if (a == "--gu") gu = type_of(nx());
         else if (a == "--dn") dn = type_of(nx());
-        else if (a == "--ntok") ntok = std::atoi(nx());
+        else if (a == "--ntok") { ntok = std::atoi(nx()); ntok_set = true; }
         else if (a == "--gucfg") { cgu = parse_cfg(nx()); cfg_gu_set = true; }
         else if (a == "--dncfg") { cdn = parse_cfg(nx()); cfg_dn_set = true; }
         else if (a == "--bench") bench = true;
@@ -414,7 +415,7 @@ int main(int argc, char** argv) {
     const std::vector<Cfg> dns = {{8, 1, 4}, {8, 2, 4}, {8, 4, 4}, {8, 1, 8},  {8, 2, 8}, {4, 1, 4},
                                   {4, 2, 4}, {4, 4, 4}, {16, 1, 4}, {16, 2, 4}, {32, 1, 4}, {2, 2, 4}};
     std::vector<int> ntoks = {ntok};
-    if (sweep) ntoks = {1, 2, 3, 4, 8};
+    if (sweep && !ntok_set) ntoks = {1, 2, 3, 4, 8};
     for (int nt : ntoks) {
         const double groups = set_routing(nt);
         if (sweep) {
