@@ -4,6 +4,9 @@
 //
 //   gr2_parity            parity: 1, 3 and 8 tokens, with and without the folded write, BF16 and Q8_0
 //   gr2_parity --bench    GPU time of the 2 dispatches (48 weight sets rotated) per tile, vs the 3-dispatch read (1, 3 and 8 tokens)
+//   gr2_parity --grdown [bench]  gr.metal's gr_down tiles on the Q8_0 copies (the engine's read): lo and inject
+//                        against the double reference, and each token's bits the same at 1, 3 and 8 tokens;
+//                        with bench, the 3-dispatch read's GPU time per tile
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -32,7 +35,9 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     const int lib = cx.compile({"quant.metal", "units.metal", "gr.metal", "gr2.metal"});
     std::printf("device %s\n", cx.device_name().c_str());
-    const int SETS = bench ? 48 : 1;
+    const bool grdown = argc > 1 && std::string(argv[1]) == "--grdown";
+    const bool grbench = grdown && argc > 2 && std::string(argv[2]) == "bench";
+    const int SETS = bench || grbench ? 48 : 1;
     const size_t bd = (size_t)LR * NIN * 2, bi = (size_t)HC * NIN * 2, bu = (size_t)NIN * LR * 2;
     const size_t qd = (size_t)LR * NIN / 32 * 34, qi = (size_t)HC * NIN / 32 * 34, qu = (size_t)NIN * LR / 32 * 34;
     const size_t set = bd + bi + bu + qd + qi + qu + NIN * 4;
@@ -68,6 +73,131 @@ int main(int argc, char** argv) {
         for (int c = 0; c < HC; ++c) Dprev.as<float>()[(t * NR + LR + c) * HC] = inj.as<float>()[t * HC + c];
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
     int fails = 0;
+    if (grdown) {
+        // gr_down_q8_<SG>_<KS>: SG simdgroups, a row's units split KS ways, SG / KS rows a threadgroup (today: 8_8)
+        const std::vector<std::pair<int, int>> tiles = {{8, 8}, {8, 4}, {8, 2}, {8, 1}, {4, 1},
+                                                        {16, 8}, {16, 4}, {16, 2}, {32, 8}, {32, 4}};
+        mtl::Pipeline pn = cx.pipeline(lib, "gr_norm");
+        const uint8_t* b = W.as<uint8_t>();
+        std::vector<float> wd((size_t)LR * NIN), wi((size_t)HC * NIN);
+        ref::dequant(ref::Q8_0, b + bd + bi + bu, wd.data(), wd.size());
+        ref::dequant(ref::Q8_0, b + bd + bi + bu + qd, wi.data(), wi.size());
+        const float* wn = (const float*)(b + bd + bi + bu + qd + qi + qu);
+        std::vector<double> lref((size_t)MAXT * LR), iref((size_t)MAXT * HC);
+        for (int t = 0; t < MAXT; ++t) {
+            std::vector<double> x(NIN), r(N);
+            for (int c = 0; c < HC; ++c) {
+                const double g = 2.0 / (1.0 + std::exp(-(double)inj.as<float>()[t * HC + c] / HC));
+                double ss = 0;
+                for (int d = 0; d < N; ++d) {
+                    r[d] = R0.as<float>()[t * NIN + c * N + d] + bo.as<float>()[t * N + d] * g;
+                    ss += r[d] * r[d];
+                }
+                const double rsv = 1.0 / std::sqrt(ss / N + 1e-6);
+                for (int d = 0; d < N; ++d) x[c * N + d] = r[d] * wn[c * N + d] * rsv;
+            }
+            for (int k = 0; k < LR; ++k) {
+                double s = 0;
+                for (int i = 0; i < NIN; ++i) s += (double)wd[(size_t)k * NIN + i] * x[i];
+                lref[(size_t)t * LR + k] = s / HC / (1.0 + std::exp(-s / HC));
+            }
+            for (int c = 0; c < HC; ++c) {
+                double s = 0;
+                for (int i = 0; i < NIN; ++i) s += (double)wi[(size_t)c * NIN + i] * x[i];
+                iref[(size_t)t * HC + c] = s;
+            }
+        }
+        auto norm_d = [&](int s, int nt, const GrArgs& a) {
+            mtl::Dispatch d;
+            d.p = &pn;
+            d.args = {mtl::Arg::B(R3), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(W, (size_t)s * set + bd + bi + bu + qd + qi + qu),
+                      mtl::Arg::B(xn), mtl::Arg::V(a)};
+            d.grid[0] = HC;
+            d.grid[1] = nt;
+            d.tg[0] = 256;
+            return d;
+        };
+        auto down_d = [&](const mtl::Pipeline& p, int s, int SG, int KS, const GrArgs& a) {
+            mtl::Dispatch d;
+            d.p = &p;
+            d.args = {mtl::Arg::B(W, (size_t)s * set + bd + bi + bu), mtl::Arg::B(W, (size_t)s * set + bd + bi + bu + qd),
+                      mtl::Arg::B(xn), mtl::Arg::B(lo), mtl::Arg::B(injo), mtl::Arg::V(a)};
+            d.grid[0] = (NR + SG / KS - 1) / (SG / KS);
+            d.tg[0] = SG * 32;
+            return d;
+        };
+        auto up_d = [&](const mtl::Pipeline& p, int s, const GrArgs& a) {
+            mtl::Dispatch d;
+            d.p = &p;
+            d.args = {mtl::Arg::B(W, (size_t)s * set + bd + bi + bu + qd + qi), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(xp),
+                      mtl::Arg::V(a)};
+            d.grid[0] = N / 16;
+            d.tg[0] = 256;
+            return d;
+        };
+        const GrArgs a{N, HC, LR, (uint32_t)MAXT, 1, 1e-6f};
+        std::vector<float> l_today, i_today;   // today's tile (the first), 8 tokens
+        for (auto [SG, KS] : tiles) {
+            const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS);
+            std::vector<float> l8, i8;
+            for (int nt : {8, 3, 1}) {
+                mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
+                std::memcpy(R3.ptr, R0.ptr, 4 * (size_t)MAXT * NIN);
+                std::memset(lo.ptr, 0, 4 * (size_t)MAXT * LR);
+                std::memset(injo.ptr, 0, 4 * (size_t)MAXT * HC);
+                cx.run({norm_d(0, nt, a), down_d(pd, 0, SG, KS, a)});
+                Err el, ei;
+                for (int t = 0; t < nt; ++t) {
+                    for (int k = 0; k < LR; ++k) el.add(lo.as<float>()[t * LR + k], lref[(size_t)t * LR + k]);
+                    for (int c = 0; c < HC; ++c) ei.add(injo.as<float>()[t * HC + c], iref[(size_t)t * HC + c]);
+                }
+                bool same = true;
+                std::string vs_today;
+                if (nt == 8) {
+                    l8.assign(lo.as<float>(), lo.as<float>() + MAXT * LR);
+                    i8.assign(injo.as<float>(), injo.as<float>() + MAXT * HC);
+                    if (l_today.empty()) l_today = l8, i_today = i8;
+                    vs_today = l8 == l_today && i8 == i_today ? ", bitwise = today's tile" : ", not today's bits";
+                } else {
+                    same = std::memcmp(lo.ptr, l8.data(), 4 * (size_t)nt * LR) == 0 &&
+                           std::memcmp(injo.ptr, i8.data(), 4 * (size_t)nt * HC) == 0;
+                }
+                const bool ok = el.l2() < 1e-5 && ei.l2() < 1e-5 && same;
+                fails += !ok;
+                std::printf("grdown parity %-16s ntok %d: lo %.2e, inject %.2e, %s%s  %s\n", nm.c_str(), nt, el.l2(), ei.l2(),
+                            nt == 8 ? "(the 8-token run)" : same ? "bitwise = the same tokens in 8" : "NOT the same as in 8",
+                            vs_today.c_str(), ok ? "PASS" : "FAIL");
+            }
+        }
+        if (grbench) {
+            for (int nt : {1, 3, 8}) {
+                mtl::Pipeline pu = cx.pipeline(lib, "gr_up_q8", mtl::Constants().i(1, nt));
+                for (auto [SG, KS] : tiles) {
+                    const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS);
+                    mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
+                    std::vector<mtl::Dispatch> all, down;
+                    for (int k = 0; k < 96; ++k) {
+                        const int s = k % SETS;
+                        all.push_back(norm_d(s, nt, a));
+                        all.push_back(down_d(pd, s, SG, KS, a));
+                        all.push_back(up_d(pu, s, a));
+                        down.push_back(down_d(pd, s, SG, KS, a));
+                    }
+                    auto tm = [&](std::vector<mtl::Dispatch>& ds) {
+                        cx.warm(ds, 0.1);
+                        std::vector<double> t;
+                        for (int i = 0; i < 7; ++i) t.push_back(cx.run(ds) / 96);
+                        return median(t) * 1e6;
+                    };
+                    const double ta = tm(all), td = tm(down);
+                    std::printf("grdown bench ntok %d %-16s (%d rows a group, %3d groups): read %7.2f us, gr_down alone %6.2f us\n",
+                                nt, nm.c_str(), SG / KS, (NR + SG / KS - 1) / (SG / KS), ta, td);
+                }
+            }
+        }
+        std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
+        return fails ? 1 : 0;
+    }
     for (int nt : bench ? std::vector<int>{1, 3, 8} : std::vector<int>{1, 3, 8}) {
         for (int qq = 0; qq < 2; ++qq) {
             const int q8 = std::getenv("GR_Q8FIRST") ? 1 - qq : qq;
