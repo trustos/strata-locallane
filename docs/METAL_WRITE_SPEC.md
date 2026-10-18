@@ -322,7 +322,7 @@ us a read, 96 reads a step, 7.01 MB of Q8_0 or 13.19 MB of BF16 a read):
   (wf_11d5d120-804). Taking 15-20% off the 8-row step does not close that by itself; the writing kernels are one
   lever among reading speed, cache reuse and scheduling.
 
-## Bench 7: gr_down's tiles at 1 / 3 / 8 tokens (2026-10-18 03:50, a 9 s pause)
+## Bench 7: gr_down's tiles at 1 / 3 / 8 tokens (2026-10-18 03:36, a 9 s pause)
 
 `gr2_parity --grdown bench` at b0aa51c (log `agent-sdk-mvp/logs/strata/rounds/grdown-bench-20261018.log`): every
 Q8_0 gr_down tile in gr.metal, timed in the 3-dispatch read (gr_norm, gr_down, gr_up; 96 reads, 48 weight sets
