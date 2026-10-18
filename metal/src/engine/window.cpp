@@ -834,11 +834,17 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool q8 = is_q8(tdn) && is_q8(tup);
     const bool injf = q8 && !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
-    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+    // STRATA_METAL_GR_TILE=1 (opt-in; off: today's tile): the Q8_0 gr_down with a row's units split 4 ways instead of
+    // 8, 2 rows a threadgroup.  gr2_parity --grdown bench: at 8 tokens 42.2 -> 31.4 us (the read 66.8 -> 55.7), at 1
+    // and 3 tokens the same or faster.  The same tile for any ntok, so a token's bits do not depend on the window; they
+    // differ from today's in the low places (another sum order).
+    static const bool gr_tile = [] { const char* e = std::getenv("STRATA_METAL_GR_TILE"); return e && std::atoi(e) == 1; }();
+    const bool tile4 = gr_tile && q8 && !injf;
+    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? (tile4 ? "gr_down_q8_8_4" : "gr_down_q8_8_8") : "gr_down_8_8";
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
+    d2.grid[0] = tile4 ? (LR + HC + 1) / 2 : LR + HC;
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;
