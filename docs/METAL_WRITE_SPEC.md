@@ -491,3 +491,77 @@ lane columns, "in step" is the 8-row profile's time per dispatch of that format:
   - So a 16-row tile is the shape for every format. With half activations its rows 8-15 can carry the low halves
     of the 8 tokens' activations (x = hi + lo), which gives near-float inputs at no cost.
 - **Not measured yet:** the split and the per-32 runs together, which is the kernel the 4-bit formats need.
+
+## Bench 12: the split and the per-block scales together (2026-10-18 07:45, a 10 s pause)
+
+The kernel the 4-bit formats need. New in `mx8_bench`: `mx_skq<TA, TM, TN, KS, TK, OFF>`:
+- mx_sk's KS simdgroups, each running its share of the K chunks (TK 256 for Q3_K, 32 for IQ4_XS / Q4_K / Q5_K).
+- One matmul2d per chunk into a fresh destination, scaled per chunk (minus the offset times the activations'
+  block sum when OFF).
+- Each simdgroup stores its total to a threadgroup partial, and the partials are added in order.
+- The split is by integer division, so it can be uneven, and at K 768 with TK 256 one simdgroup gets no chunk.
+
+Written by a local agent, checked by me. All 104 checks pass at rel L2 <= 4.9e-7 (mx_skq <= 2.7e-7, also at
+K 6144). Logs:
+- `agent-sdk-mvp/logs/strata/rounds/mx8-check3-20261018.log` (identical to my own run);
+- `mx8-bench3-20261018.log`.
+
+The Bench 11 kernels repeated within 1%. Times in us at 8 tokens:
+
+| shape | lane, Bench 5 / in step | mx_sk 8_16_4 (no scales) | skq 16_32_4 k256 (Q3_K) | skq 16_32_4 k32 (IQ4_XS) | skq 16_32_4 k32o (Q4_K, Q5_K) | skq 16_16_4 k32 / k32o | skq 8_16_4 k32 / k32o |
+|---|---|---|---|---|---|---|---|
+| 10240x2560 | 95.2 / Q3_K 108.8 | 59.5 | 62.6 | 64.8 | 66.9 | 105.1 / 127.4 | 86.7 / 97.7 |
+| 6144x2560 | 61.2 / Q3_K 68.1 | 37.9 | 41.2 | 43.5 | 48.9 | 60.6 / 82.7 | 50.7 / 64.1 |
+| 2560x6144 | - / IQ4_XS 88.1, Q4_K 101.7 | 39.2 | 42.2 | 46.8 | 50.7 | 65.2 / 78.0 | 55.6 / 61.7 |
+
+- **With 32 weight rows a threadgroup the scales cost little** (vs mx_sk without scales):
+
+  | form | extra time |
+  |---|---|
+  | a scale per 256 | +5-9% |
+  | per 32 | +9-19% |
+  | per 32 with the offset | +12-29% |
+
+  - 16-column tiles (16_16_4) run 1.6-2.0x slower per 32, and 8-row tiles 1.2-1.5x slower.
+  - 16_32_4 is the shape for every format, and its 16 rows carry the low halves of the activations.
+- **Against the lane in the step** (int8 times the lane's measured in-step factor, 1.128):
+
+  | matrix | speedup |
+  |---|---|
+  | Q3_K 10240x2560 | 1.54x |
+  | Q3_K 6144x2560 | 1.47x |
+  | ssm_out IQ4_XS | 1.67x |
+  | ssm_out Q4_K | 1.78x |
+
+- **The step estimate.** Made with `metal/tests/mx8_step_est.py`, run over eac9240's 8-row profile and this log;
+  output in `agent-sdk-mvp/logs/strata/rounds/mx8-step-est-20261018.txt`. Method:
+  - It covers every large dense matrix with an exact int8 form: Q3_K, IQ4_XS, Q4_K, Q5_K and Q2_0. Q2_0 is per
+    64 but timed as per 32, an upper bound.
+  - Each uses the best 16-row kernel at its shape. attn_q (12288 rows) and the lm head (248320 rows) are scaled
+    from 10240. All shapes were read from the model file's header.
+
+  Result:
+  - These matrices take 14.95 ms of the 41.95 ms step now, and 10.08 ms with int8. That saves **4.87 ms: a
+    37.08 ms step, 1.13x at 8 agents.**
+  - The largest gains:
+
+    | matrix | saved |
+    |---|---|
+    | the lm head (Q5_K, 2.66 -> 1.83 ms) | 0.83 ms |
+    | attn_qkv Q3_K | 0.69 ms |
+    | ssm_out IQ4_XS | 0.60 ms |
+    | attn_gate Q3_K | 0.54 ms |
+    | ssm_out Q4_K | 0.49 ms |
+
+  - Q6_K (attn_output x4, ssm_out x2, 0.61 ms) needs a scale per 16 and is left as is.
+- **Costs and limits:**
+  - The int8 copies take 3.39 GB, kept beside the originals. The 1-row lane stays: a tile costs the same at 1
+    token as at 8, so the path wins only from ~5 rows, and the engine picks by the window's rows.
+  - The low halves use rows 8-15, so a window of more than 8 rows needs a second tile, or no low halves.
+  - These matrices read ~2x the bytes (8 bits against 3-5.5). The in-step factor is the lane's, assumed rather
+    than measured, and the machine already draws on its battery under load.
+  - Building it takes several steps:
+    - the conversion at load;
+    - the kernel in the engine's dense path, with the dispatch by rows;
+    - a parity check against the lane;
+    - a real-model check in a pause with real weights, which is the user's call.

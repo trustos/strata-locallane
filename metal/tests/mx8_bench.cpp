@@ -6,8 +6,9 @@
 // offset per 32), which is what mx_qk / mx_qo measure.
 //
 //   mx8_bench            the Q3_K -> int8 conversion check (against ref::dequant too), and one correctness check
-//                        per kernel (M = TM, N = 2*TN, K = 768) against a CPU double reference; mx_sk is also
-//                        checked at K = 6144, where its split must cover all of K
+//                        per kernel (M = TM, N = 2*TN, K = 768) against a CPU double reference; mx_sk and mx_skq
+//                        are also checked at K = 6144, where their split must cover all of K (at K = 768 with
+//                        TK = 256 an mx_skq simdgroup gets no chunk at all, which is checked too)
 //   mx8_bench bench      the timing: (N, K) = (10240, 2560), (6144, 2560), (2560, 6144), 8 real tokens (TM = 16
 //                        pads A with zeros), weight copies rotated so the timing is not served from cache, median
 //                        of 5 runs of 100 dispatches
@@ -96,8 +97,9 @@ void random_q3k(int rows, int cols, std::vector<int8_t>& codes, std::vector<uint
 }
 
 // kind 0 = mx_full, 1 = mx_q (TK 256), 2 = mx_h16, 3 = mx_sk (K split over KS simdgroups),
-// 4 = mx_qk (TK 32/64/128), 5 = mx_qo (TK 32, scale + offset + the activations' block sums)
-struct Kern { std::string name; int ta, tm, tn, sg, kind, tk; };
+// 4 = mx_qk (TK 32/64/128), 5 = mx_qo (TK 32, scale + offset + the activations' block sums),
+// 6 = mx_skq (mx_sk's KS simdgroups with mx_qk/mx_qo's per-TK chunk: sg is KS, off = 1 adds the Q4_K offset term)
+struct Kern { std::string name; int ta, tm, tn, sg, kind, tk, off; };
 
 const std::vector<Kern> KS = {
     {"mx_full_half_8_32_1", 2, 8, 32, 1, 0, 0},      {"mx_full_half_8_64_1", 2, 8, 64, 1, 0, 0},
@@ -134,8 +136,14 @@ const std::vector<Kern> KS = {
     {"mx_qk_8_32_1_k128", 2, 8, 32, 1, 4, 128},     {"mx_qk_16_32_1_k32", 2, 16, 32, 1, 4, 32},
     {"mx_qk_16_32_1_k64", 2, 16, 32, 1, 4, 64},     {"mx_qk_16_32_1_k128", 2, 16, 32, 1, 4, 128},
     {"mx_qk_16_64_2_k32", 2, 16, 64, 2, 4, 32},     {"mx_qk_16_64_2_k64", 2, 16, 64, 2, 4, 64},
-    {"mx_qk_16_64_2_k128", 2, 16, 64, 2, 4, 128},   {"mx_qo_8_32_1", 2, 8, 32, 1, 5, 32},
-    {"mx_qo_16_32_1", 2, 16, 32, 1, 5, 32},         {"mx_qo_16_64_2", 2, 16, 64, 2, 5, 32},
+    {"mx_qk_16_64_2_k128", 2, 16, 64, 2, 4, 128},   {"mx_qo_8_32_1", 2, 8, 32, 1, 5, 32, 1},
+    {"mx_qo_16_32_1", 2, 16, 32, 1, 5, 32, 1},      {"mx_qo_16_64_2", 2, 16, 64, 2, 5, 32, 1},
+    {"mx_skq_16_16_4_k256", 2, 16, 16, 4, 6, 256, 0}, {"mx_skq_16_16_4_k32", 2, 16, 16, 4, 6, 32, 0},
+    {"mx_skq_16_16_4_k32o", 2, 16, 16, 4, 6, 32, 1},  {"mx_skq_16_32_4_k256", 2, 16, 32, 4, 6, 256, 0},
+    {"mx_skq_16_32_4_k32", 2, 16, 32, 4, 6, 32, 0},   {"mx_skq_16_32_4_k32o", 2, 16, 32, 4, 6, 32, 1},
+    {"mx_skq_16_16_2_k256", 2, 16, 16, 2, 6, 256, 0}, {"mx_skq_16_16_2_k32", 2, 16, 16, 2, 6, 32, 0},
+    {"mx_skq_16_16_2_k32o", 2, 16, 16, 2, 6, 32, 1},  {"mx_skq_8_16_4_k256", 2, 8, 16, 4, 6, 256, 0},
+    {"mx_skq_8_16_4_k32", 2, 8, 16, 4, 6, 32, 0},     {"mx_skq_8_16_4_k32o", 2, 8, 16, 4, 6, 32, 1},
 };
 
 // the conversion check: over random blocks, is float(s) * float(c) exactly float(d) * (l-32) * (q-4)?
@@ -228,7 +236,7 @@ void check_one(mtl::Context& cx, int lib, const Kern& k, int K) {
     const mtl::Buffer& B = (k.kind == 2) ? Bh : B8;
     if (k.kind == 1 || k.kind == 4)
         d.args = {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(S), mtl::Arg::B(C), mtl::Arg::V(a)};
-    else if (k.kind == 5)
+    else if (k.kind == 5 || k.kind == 6)
         d.args = {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(S), mtl::Arg::B(O), mtl::Arg::B(X),
                   mtl::Arg::B(C), mtl::Arg::V(a)};
     else
@@ -248,15 +256,17 @@ void check_one(mtl::Context& cx, int lib, const Kern& k, int K) {
             } else if (k.kind == 3) {
                 for (int q = 0; q < K; ++q)
                     refv += double(ref::f16_to_f32(Ahv[size_t(m) * K + q])) * double(B8v[size_t(n) * K + q]);
-            } else if (k.kind == 5) {
-                for (int b = 0; b < K / 32; ++b) {
+            } else if (k.kind == 5 || k.kind == 6) {
+                const int TK = k.tk;
+                for (int b = 0; b < K / TK; ++b) {
                     double acc = 0;
-                    for (int q = 0; q < 32; ++q)
-                        acc += double(ref::f16_to_f32(Ahv[size_t(m) * K + b * 32 + q])) *
-                               double(B8v[size_t(n) * K + b * 32 + q]);
-                    refv += double(ref::f16_to_f32(Sv[size_t(n) * (K / 32) + b])) * acc -
-                            double(ref::f16_to_f32(Ov[size_t(n) * (K / 32) + b])) *
-                            double(Xv[size_t(m) * (K / 32) + b]);
+                    for (int q = 0; q < TK; ++q)
+                        acc += double(ref::f16_to_f32(Ahv[size_t(m) * K + b * TK + q])) *
+                               double(B8v[size_t(n) * K + b * TK + q]);
+                    refv += double(ref::f16_to_f32(Sv[size_t(n) * (K / TK) + b])) * acc;
+                    if (k.off)
+                        refv -= double(ref::f16_to_f32(Ov[size_t(n) * (K / TK) + b])) *
+                                double(Xv[size_t(m) * (K / TK) + b]);
                 }
             } else if (k.kind == 0) {
                 for (int q = 0; q < K; ++q)
@@ -285,7 +295,7 @@ void check_one(mtl::Context& cx, int lib, const Kern& k, int K) {
 
 void correctness(mtl::Context& cx, int lib, const Kern& k) {
     check_one(cx, lib, k, 768);
-    if (k.kind == 3) check_one(cx, lib, k, 6144);   // mx_sk: the split must cover all of K
+    if (k.kind == 3 || k.kind == 6) check_one(cx, lib, k, 6144);   // mx_sk / mx_skq: the split must cover all of K
 }
 
 bool matches(const std::string& only, const std::string& name) {
@@ -380,6 +390,10 @@ void timing(mtl::Context& cx, int lib, const std::string& only) {
                 else if (k.kind == 5)
                     d.args = {mtl::Arg::B(A), mtl::Arg::B(B8s[i % c8]), mtl::Arg::B(S32s[i % c8]),
                               mtl::Arg::B(O32s[i % c8]), mtl::Arg::B(X), mtl::Arg::B(C), mtl::Arg::V(a)};
+                else if (k.kind == 6)
+                    d.args = {mtl::Arg::B(A), mtl::Arg::B(B8s[i % c8]),
+                              mtl::Arg::B((k.tk == 32 ? S32s : S256s)[i % c8]),
+                              mtl::Arg::B(O32s[i % c8]), mtl::Arg::B(X), mtl::Arg::B(C), mtl::Arg::V(a)};
                 else
                     d.args = {mtl::Arg::B(A), mtl::Arg::B(k.kind == 2 ? B16s[i % c16] : B8s[i % c8]), mtl::Arg::B(C),
                               mtl::Arg::V(a)};
@@ -395,6 +409,7 @@ void timing(mtl::Context& cx, int lib, const std::string& only) {
             const double bytes = double(k.kind == 2 ? hbytes
                                                     : k.kind == 5 ? cbytes + s32b + s32b
                                                     : k.kind == 4 ? cbytes + (k.tk == 32 ? s32b : k.tk == 64 ? s64b : s128b)
+                                                    : k.kind == 6 ? cbytes + (k.tk == 32 ? s32b : s256b) + (k.off ? s32b : 0)
                                                     : k.kind == 1 ? cbytes + s256b : cbytes);
             std::printf("bench %-24s %dx%d 8 tok: %.2f us, %.2f GB/s\n", k.name.c_str(), N, K, m * 1e6, bytes / m / 1e9);
             std::fflush(stdout);

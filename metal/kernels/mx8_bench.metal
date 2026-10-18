@@ -19,6 +19,8 @@
 //                            with a scale per 32 weights (Q4_K also needs an offset per 32 - see mx_qo).
 //   mx_qo<TA, TM, TN, SG>    TK = 32 with a per-32 scale S and offset O (both half) and X[m * (K/32) + b], the
 //                            sum of A's half values over block b, computed on the host: the Q4_K shape.
+//   mx_skq<TA, TM, TN, KS, TK, OFF>  mx_sk's split-K over KS simdgroups with mx_qk/mx_qo's per-chunk scale (and
+//                            offset): many simdgroups AND the 4-bit-exact scale shape.  See (e).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
@@ -178,12 +180,66 @@ kernel void mx_qo(device TA* A [[buffer(0)]], device int8_t* B [[buffer(1)]], de
     tot.store(rC);
 }
 
+// (e) mx_sk and mx_qk/mx_qo combined: one threadgroup of KS simdgroups computes one TM x TN tile, the K of the
+// tile split into chunks of TK over the simdgroups, each simdgroup running one matmul2d per chunk into its own
+// cooperative destination, scaled (and, when OFF, offset by O and the activations' block sums X) into a per-
+// simdgroup total, which is written to that simdgroup's threadgroup partial; after a barrier the threadgroup's
+// threads add the KS partials.  The split is by integer division, so it can be uneven (K 2560, TK 256, KS 4 is
+// 2,3,2,3 chunks) and a simdgroup can get no chunk at all (K 768, TK 256, KS 4 is 0,1,1,1) - an empty simdgroup
+// still writes its zeroed total.
+template <typename TA, int TM, int TN, int KS, int TK, int OFF>
+kernel void mx_skq(device TA* A [[buffer(0)]], device int8_t* B [[buffer(1)]], device half* S [[buffer(2)]],
+                   device half* O [[buffer(3)]], device const float* X [[buffer(4)]], device float* C [[buffer(5)]],
+                   constant Mx8Args& a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                   ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const int n0 = int(tg.x) * TN, m0 = int(tg.y) * TM;
+    const int nchunks = a.K / TK;
+    const int lo = int(sg) * nchunks / KS, hi = (int(sg) + 1) * nchunks / KS;   // the chunks this simdgroup runs
+    threadgroup float part[KS][TM * TN];
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false);
+    matmul2d<desc, execution_simdgroup> op;
+    // the whole operands, the A one already at the tile's first row; a chunk is a slice of them, so its rows keep
+    // the operands' stride (K) and the descriptor's static TK limits the run
+    tensor<device TA, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
+    auto fA = tA.slice(0, m0);
+    auto fB = tB.slice(0, n0);
+    auto tot = op.template get_destination_cooperative_tensor<decltype(fA), decltype(fB), float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+    for (int kc = lo; kc < hi; ++kc) {
+        auto cA = tA.slice(kc * TK, m0);
+        auto cB = tB.slice(kc * TK, n0);
+        auto pg = op.template get_destination_cooperative_tensor<decltype(cA), decltype(cB), float>();
+        op.run(cA, cB, pg);
+        for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
+            if (!tot.is_valid_element(i)) continue;
+            const auto ix = tot.get_multidimensional_index(i);   // (column = weight row, row = token)
+            const int n = n0 + int(ix[0]), m = m0 + int(ix[1]);
+            tot[i] += float(S[ulong(n) * nchunks + kc]) * pg[i];
+            if (OFF) tot[i] -= float(O[ulong(n) * nchunks + kc]) * X[ulong(m) * nchunks + kc];
+        }
+    }
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(part[sg], dextents<int32_t, 2>(TN, TM));
+    tot.store(tO);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int tid = int(sg) * 32 + int(lane);
+    for (int i = tid; i < TM * TN; i += KS * 32) {
+        float s = 0.0f;
+        for (int j = 0; j < KS; ++j) s += part[j][i];
+        const int m = i / TN, n = i - m * TN;
+        C[ulong(m0 + m) * a.N + n0 + n] = s;
+    }
+}
+
 #define MXF(TA, M, N, S) template [[host_name("mx_full_" #TA "_" #M "_" #N "_" #S)]] kernel decltype(mx_full<TA, M, N, S>) mx_full<TA, M, N, S>;
 #define MXQ(TA, M, N, S) template [[host_name("mx_q_" #TA "_" #M "_" #N "_" #S)]] kernel decltype(mx_q<TA, M, N, S>) mx_q<TA, M, N, S>;
 #define MXH(M, N, S) template [[host_name("mx_h16_" #M "_" #N "_" #S)]] kernel decltype(mx_h16<M, N, S>) mx_h16<M, N, S>;
 #define MXS(M, N, K) template [[host_name("mx_sk_" #M "_" #N "_" #K)]] kernel decltype(mx_sk<half, M, N, K>) mx_sk<half, M, N, K>;
 #define MXK(M, N, S, T) template [[host_name("mx_qk_" #M "_" #N "_" #S "_k" #T)]] kernel decltype(mx_qk<half, M, N, S, T>) mx_qk<half, M, N, S, T>;
 #define MXO(M, N, S) template [[host_name("mx_qo_" #M "_" #N "_" #S)]] kernel decltype(mx_qo<half, M, N, S>) mx_qo<half, M, N, S>;
+#define MXQ2(M, N, K, T) template [[host_name("mx_skq_" #M "_" #N "_" #K "_k" #T)]] kernel decltype(mx_skq<half, M, N, K, T, 0>) mx_skq<half, M, N, K, T, 0>;
+#define MXQ2O(M, N, K, T) template [[host_name("mx_skq_" #M "_" #N "_" #K "_k" #T "o")]] kernel decltype(mx_skq<half, M, N, K, T, 1>) mx_skq<half, M, N, K, T, 1>;
 
 MXF(half, 8, 32, 1) MXF(half, 8, 64, 1) MXF(half, 8, 64, 2) MXF(half, 8, 128, 2) MXF(half, 8, 128, 4)
 MXF(half, 16, 32, 1) MXF(half, 16, 64, 1) MXF(half, 16, 64, 2) MXF(half, 16, 128, 2) MXF(half, 16, 128, 4)
@@ -207,3 +263,8 @@ MXK(16, 32, 1, 32) MXK(16, 32, 1, 64) MXK(16, 32, 1, 128)
 MXK(16, 64, 2, 32) MXK(16, 64, 2, 64) MXK(16, 64, 2, 128)
 
 MXO(8, 32, 1) MXO(16, 32, 1) MXO(16, 64, 2)
+
+MXQ2(16, 16, 4, 256) MXQ2(16, 16, 4, 32) MXQ2O(16, 16, 4, 32)
+MXQ2(16, 32, 4, 256) MXQ2(16, 32, 4, 32) MXQ2O(16, 32, 4, 32)
+MXQ2(16, 16, 2, 256) MXQ2(16, 16, 2, 32) MXQ2O(16, 16, 2, 32)
+MXQ2(8, 16, 4, 256) MXQ2(8, 16, 4, 32) MXQ2O(8, 16, 4, 32)
