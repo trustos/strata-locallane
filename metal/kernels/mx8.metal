@@ -6,12 +6,14 @@
 //                             at or past ntok are zero.  A 16-row tile is the shape every format runs at (Bench 12),
 //                             and the low halves ride on rows 8-15 for free.
 //
-//   mx8_gemv<F>               F in {Q3_K(11), Q2_0(42), IQ4_XS(23), Q4_K(12), Q5_K(13)}: bench 12's mx_skq_16_32_4
-//                             with each format's scales.  TM = 16, TN = 32, KS = 4 simdgroups a threadgroup,
-//                             TK = 256 (Q3_K), 64 (Q2_0) or 32 (IQ4_XS, Q4_K, Q5_K).  Per chunk the scale is formed
-//                             in float:
+//   mx8_gemv<F>               F in {Q3_K(11), Q2_0(42), IQ4_XS(23), Q4_K(12), Q5_K(13), Q6_K(14)}: bench 12's
+//                             mx_skq_16_32_4 with each format's scales.  TM = 16, TN = 32, KS = 4 simdgroups a
+//                             threadgroup, TK = 256 (Q3_K), 64 (Q2_0), 16 (Q6_K) or 32 (IQ4_XS, Q4_K, Q5_K).
+//                             Per chunk the scale is formed in float:
 //                               Q3_K, Q2_0:   float(S0[n][b])
 //                               IQ4_XS:       float(S0[n][b]) * float(L[n][kc])
+//                               Q6_K:         float(S0[n][b]) * float(L[n][kc]), its L being the int8 scale of the
+//                                             16 weights (TK = 16, so one L entry a chunk)
 //                               Q4_K, Q5_K:   float(S0[n][b]) * float(SC[n][kc]), minus float(DM[n][b]) *
 //                                             float(M[n][kc]) * X(m, kc), where X(m, kc) = S16[m][2kc] + S16[m][2kc+1]
 //                                             is the token's raw sum over the chunk, on the hi rows only (m < 8).
@@ -49,7 +51,7 @@ kernel void mx8_prep(device const float* x [[buffer(0)]], device half* A [[buffe
 
 // ---- the GEMV.  The arrays are mx8_convert.h's, row-major:
 //   S0: half,  [n_out][n_in / DBLOCK]   (Q3_K: -d per 256; Q2_0: d per 64; the others: d per 256)
-//   L:  int8,  [n_out][n_in / 32]       (IQ4_XS: ls - 32)
+//   L:  int8,  [n_out][n_in / 32]       (IQ4_XS: ls - 32)  /  [n_out][n_in / 16] (Q6_K: the int8 scale)
 //   SC: uint8, [n_out][n_in / 32]       (Q4_K, Q5_K: sc)
 //   DM: half,  [n_out][n_in / 256]      (Q4_K, Q5_K: dmin)
 //   MM: uint8, [n_out][n_in / 32]       (Q4_K, Q5_K: m)
@@ -62,11 +64,12 @@ kernel void mx8_gemv(device half* A [[buffer(0)]], device int8_t* B [[buffer(1)]
                      device float* y [[buffer(8)]], constant Mx8Args& a [[buffer(9)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int TK = (F == 11) ? 256 : (F == 42) ? 64 : 32;   // Q3_K 256, Q2_0 64, IQ4_XS / Q4_K / Q5_K 32
+    constexpr int TK = (F == 11) ? 256 : (F == 42) ? 64 : (F == 14) ? 16 : 32;   // Q3_K 256, Q2_0 64, Q6_K 16,
+                                                                                 // IQ4_XS / Q4_K / Q5_K 32
     constexpr int DBLOCK = (F == 42) ? 64 : 256;                // the block S0 is stored per
     constexpr int CPER = DBLOCK / TK;                           // chunks per S0 entry
     constexpr bool OFF = (F == 12 || F == 13);
-    constexpr bool SUB = (F == 23 || OFF);
+    constexpr bool SUB = (F == 23 || F == 14 || OFF);           // L for IQ4_XS / Q6_K, SC for the K-quants
 
     const uint n_in = a.n_in, n_out = a.n_out, ntok = a.ntok;
     const int n0 = int(tg.x) * TN, m0 = int(tg.y) * TM;
@@ -97,7 +100,8 @@ kernel void mx8_gemv(device half* A [[buffer(0)]], device int8_t* B [[buffer(1)]
             const int n = n0 + int(ix[0]), m = int(ix[1]);
             const size_t si = (size_t)n * nchunks + kc;
             float scale = float(S0[(size_t)n * (n_in / DBLOCK) + kc / CPER]);
-            if (SUB) scale *= (F == 23) ? float(L[si]) : float(SC[si]);
+            // IQ4_XS and Q6_K keep their sub-scale in the int8 L; the K-quants' is the uint8 SC
+            if (SUB) scale *= (F == 12 || F == 13) ? float(SC[si]) : float(L[si]);
             float acc = scale * pg[i];
             if (OFF && m < 8) {
                 const size_t bi = (size_t)n * (n_in / 256) + kc / 8;
@@ -125,4 +129,4 @@ kernel void mx8_gemv(device half* A [[buffer(0)]], device int8_t* B [[buffer(1)]
 }
 
 #define MXG(F) template [[host_name("mx8_gemv_" #F)]] kernel decltype(mx8_gemv<F, 16, 32, 4>) mx8_gemv<F, 16, 32, 4>;
-MXG(11) MXG(42) MXG(23) MXG(12) MXG(13)
+MXG(11) MXG(42) MXG(23) MXG(12) MXG(13) MXG(14)

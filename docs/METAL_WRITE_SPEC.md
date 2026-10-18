@@ -607,8 +607,8 @@ Bench 12:
 
 An opt-in path for the large dense projections of a decode window of 5-8 rows:
 - what it does: it runs them on the matrix units with int8 copies of the weights made at load;
-- what it covers: attn_qkv, attn_gate, attn_q, ssm_out, attn_output and output.weight, in Q3_K, Q2_0, IQ4_XS, Q4_K
-  or Q5_K;
+- what it covers: attn_qkv, attn_gate, attn_q, ssm_out, attn_output and output.weight, in Q3_K, Q2_0, IQ4_XS, Q4_K,
+  Q5_K or Q6_K;
 - the default: off, and the off path is byte-identical.
 
 Benches 10-13 measured it at ~4.87 ms of the 41.95 ms 8-row step. The engine facts below were mapped by a local
@@ -630,8 +630,10 @@ agent and checked here against the code:
 | Q2_0 | c-1 | d per 64 (half) | - |
 | IQ4_XS | kvalue | d per 256 (half) x (ls-32) per 32 (int8) | - |
 | Q4_K, Q5_K | q | d per 256 (half) x sc per 32 (uint8) | dmin per 256 (half) x m per 32 (uint8) |
+| Q6_K | q-32 | d per 256 (half) x sc per 16 (int8) | - |
 
-The products d x sub-scale are 17 bits, exact in float, and the kernel forms them in float.
+The products d x sub-scale are 17 bits, exact in float, and the kernel forms them in float. Q6_K is the one format
+whose sub-scale is per 16 rather than per 32, so its kernel chunk (TK) is 16.
 
 **The pieces.**
 1. **`metal/src/mx8_convert.h`** (header-only, so the engine and the tests share it): it converts one tensor's rows
@@ -642,8 +644,8 @@ The products d x sub-scale are 17 bits, exact in float, and the kernel forms the
 2. **`metal/kernels/mx8.metal`**:
    - `mx8_prep`: x plane 0 rows [0, ntok) -> a half tile [16][n_in]. Row r is hi = half(x), and row 8+r is
      lo = half(x - hi). Rows past ntok are zero.
-   - `mx8_gemv<F>` (F = Q3_K, Q2_0, IQ4_XS, Q4_K/Q5_K): bench 12's mx_skq_16_32_4 with each format's scales (TK
-     256 / 64 / 32 / 32):
+   - `mx8_gemv<F>` (F = Q3_K, Q2_0, IQ4_XS, Q4_K/Q5_K, Q6_K): bench 12's mx_skq_16_32_4 with each format's scales
+     (TK 256 / 64 / 32 / 32 / 16):
      - The offset uses X(m, b) = S16[m][2b] + S16[m][2b+1], on the hi rows only.
      - The final sum adds the 4 partials of rows m and m+8, in a fixed order, and writes y[m * y_stride + n] for
        m < ntok.

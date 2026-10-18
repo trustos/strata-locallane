@@ -29,7 +29,7 @@
 namespace {
 
 constexpr int MAXT = 8, TN = 32;
-const int fmts[] = {ref::Q3_K, ref::Q2_0, ref::IQ4_XS, ref::Q4_K, ref::Q5_K};
+const int fmts[] = {ref::Q3_K, ref::Q2_0, ref::IQ4_XS, ref::Q4_K, ref::Q5_K, ref::Q6_K};
 
 // the engine's struct (metal/src/engine/window.cpp:66)
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };

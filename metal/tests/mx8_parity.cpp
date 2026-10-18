@@ -23,13 +23,14 @@ struct Mx8Args { uint32_t n_in, n_out, ntok, y_stride; };
 const int MAXT = 8;
 const int TM = 16, TN = 32, KS = 4;
 
-const int fmts[] = {ref::Q3_K, ref::Q2_0, ref::IQ4_XS, ref::Q4_K, ref::Q5_K};
+const int fmts[] = {ref::Q3_K, ref::Q2_0, ref::IQ4_XS, ref::Q4_K, ref::Q5_K, ref::Q6_K};
 
 // the largest real shapes of each format (the lm head is 102400 x 2560; a 4096-row cut stands in for it)
 struct Shape { int t, n_out, n_in; };
 const Shape real_shapes[] = {
     {ref::Q3_K, 10240, 2560}, {ref::Q2_0, 6144, 2560}, {ref::IQ4_XS, 12288, 2560},
     {ref::Q4_K, 2560, 6144},  {ref::Q5_K, 2560, 6144}, {ref::Q5_K, 4096, 2560},
+    {ref::Q6_K, 10240, 2560},
 };
 
 // the tile Window::gemv picks with the flags off (metal/src/engine/window.cpp:757-796)
@@ -105,8 +106,8 @@ int convert_exact(int t, int n_out, int n_in) {
     mx8::Arrays a = mx8::mx8_layout(buf.data(), t, n_out, n_in);
     mx8::mx8_convert_row(t, raw.data(), (size_t)ref::row_bytes(t, n_in), a, 0, n_out, n_in);
 
-    const int chunk = mx8::mx8_chunk(t), dblock = mx8::mx8_d_block(t);
-    const int nchunks = n_in / chunk, nd = n_in / dblock, n32 = n_in / 32;
+    const int chunk = mx8::mx8_chunk(t), dblock = mx8::mx8_d_block(t), sblock = mx8::mx8_sub_block(t);
+    const int nd = n_in / dblock, nsub = n_in / sblock;
     int bad = 0;
     for (int r = 0; r < n_out; ++r) {
         for (int i = 0; i < n_in; ++i) {
@@ -114,11 +115,11 @@ int convert_exact(int t, int n_out, int n_in) {
             const float d = ref::f16_to_f32(a.s256[(size_t)r * nd + b]);
             const float code = (float)a.codes[(size_t)r * n_in + i];
             float v;
-            if (t == ref::IQ4_XS) {
-                v = d * (float)a.sub[(size_t)r * n32 + kc] * code;
+            if (t == ref::IQ4_XS || t == ref::Q6_K) {
+                v = d * (float)a.sub[(size_t)r * nsub + kc] * code;
             } else if (t == ref::Q4_K || t == ref::Q5_K) {
-                const float dd = d * (float)a.sub[(size_t)r * n32 + kc];
-                const float dl = ref::f16_to_f32(a.dmin[(size_t)r * nd + b]) * (float)a.m[(size_t)r * n32 + kc];
+                const float dd = d * (float)a.sub[(size_t)r * nsub + kc];
+                const float dl = ref::f16_to_f32(a.dmin[(size_t)r * nd + b]) * (float)a.m[(size_t)r * nsub + kc];
                 v = dd * code - dl;
             } else {
                 v = d * code;

@@ -9,7 +9,8 @@ F = (108.8 / 95.2 + 68.1 / 61.2) / 2
 SHAPE = {"attn_qkv": (10240, 2560), "attn_gate": (6144, 2560), "attn_q": (12288, 2560),
          "ssm_out": (2560, 6144), "attn_output": (2560, 6144), "output": (248320, 2560)}
 # ggml type -> (name, scale kind); kinds: 256 = Q3_K, 64 = Q2_0 (timed as 32, an upper bound), 32 = IQ4_XS,
-# "32o" = Q4_K/Q5_K (scale + offset per 32); Q6_K has no int8 form with a scale per 32 or more
+# "32o" = Q4_K/Q5_K (scale + offset per 32).  Q6_K has an int8 form too (a scale per 16, mx8_gemv_14), but
+# mx8_bench has never timed a k16 kernel, so this estimator still has no number to price it with.
 TY = {11: ("Q3_K", "k256"), 42: ("Q2_0", "k32"), 23: ("IQ4_XS", "k32"), 12: ("Q4_K", "k32o"),
       13: ("Q5_K", "k32o"), 14: ("Q6_K", None)}
 SCB = {"k256": 2 / 256, "k32": 2 / 32, "k32o": 4 / 32}

@@ -11,10 +11,13 @@
 //   IQ4_XS   kvalue                  d per 256 (half) x (ls-32) per 32 (int8)  -
 //   Q4_K     q                       d per 256 (half) x sc per 32 (uint8)     dmin per 256 (half) x m per 32 (uint8)
 //   Q5_K     q (with the high bit)   ditto                                     ditto
+//   Q6_K     q - 32                  d per 256 (half) x sc per 16 (int8)      -
 //
 // The d x sub-scale products are 17 bits: exact in float, not in half, so the kernel forms them in float from the
 // two parts.  Q3_K's code is negated because (sc-32) in [-32,31] times (q-4) in [-4,3] reaches +128, which int8
-// cannot hold; its scale is -d.
+// cannot hold; its scale is -d.  Q6_K is the other way round: its code q-32 fits int8 on its own, but the sub-scale
+// is per 16 weights (every other format's is per 32), so the kernel's chunk for it is 16 and its d x sc product is
+// still 17 bits.
 //
 // The engine calls mx8_supported / mx8_sizes at load, then mx8_convert_row over row ranges on up to 16 threads,
 // into one 256-byte-aligned buffer.
@@ -29,7 +32,7 @@ namespace mx8 {
 
 // the formats this path can take
 inline bool mx8_supported(int t) {
-    return t == ref::Q3_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::Q5_K;
+    return t == ref::Q3_K || t == ref::Q2_0 || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K;
 }
 
 // the block the kernel runs one matmul2d over (its TK)
@@ -37,18 +40,22 @@ inline int mx8_chunk(int t) {
     switch (t) {
         case ref::Q3_K: return 256;
         case ref::Q2_0: return 64;
-        default: return 32;   // IQ4_XS, Q4_K, Q5_K
+        case ref::Q6_K: return 16;   // its sub-scale is per 16
+        default: return 32;          // IQ4_XS, Q4_K, Q5_K
     }
 }
 
 // the block the format's own d lives in (Q2_0: 64, the K-quants and IQ4_XS: 256)
 inline int mx8_d_block(int t) { return t == ref::Q2_0 ? 64 : 256; }
 
+// the block the format's per-block sub-scale lives in (Q6_K: 16, the others: 32)
+inline int mx8_sub_block(int t) { return t == ref::Q6_K ? 16 : 32; }
+
 struct Sizes {
     size_t codes;   // n_out * n_in int8
     size_t s256;    // n_out * (n_in / dblock) half
     size_t dmin;    // n_out * (n_in / 256) half   (Q4_K, Q5_K)
-    size_t sub;     // n_out * (n_in / 32) bytes: IQ4_XS's (ls-32) int8, Q4_K/Q5_K's sc uint8
+    size_t sub;     // n_out * (n_in / sub_block) bytes: IQ4_XS's (ls-32) and Q6_K's sc int8, Q4_K/Q5_K's sc uint8
     size_t off;     // n_out * (n_in / 32) bytes: Q4_K/Q5_K's m uint8
     int chunk;      // the kernel's TK
     int dblock;     // the format's own d block
@@ -60,8 +67,8 @@ inline Sizes mx8_sizes(int t, int n_out, int n_in) {
     z.dblock = mx8_d_block(t);
     z.codes = (size_t)n_out * (size_t)n_in;
     z.s256 = (size_t)n_out * ((size_t)n_in / (size_t)z.dblock) * 2;
-    if (t == ref::IQ4_XS || t == ref::Q4_K || t == ref::Q5_K) {
-        z.sub = (size_t)n_out * ((size_t)n_in / 32);
+    if (t == ref::IQ4_XS || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) {
+        z.sub = (size_t)n_out * ((size_t)n_in / (size_t)mx8_sub_block(t));
         if (t == ref::Q4_K || t == ref::Q5_K) {
             z.dmin = (size_t)n_out * ((size_t)n_in / 256) * 2;
             z.off = z.sub;
@@ -161,6 +168,27 @@ static inline void q3k_block(const uint8_t* b, int8_t* c, uint16_t* scale) {
     scale[0] = ref::f32_to_f16(-ref::f16_to_f32(rd16(b + 108)));
 }
 
+// One Q6_K block (210 bytes) -> 256 int8 codes (q - 32) and 16 int8 sub-scales, in the same order as
+// ref::deq_block(Q6_K): ql 0..127, qh 128..191, the sixteen int8 scales at 192..207, d at 208..209.  Weight j of the
+// block takes sc[j / 16] (ref's is = l / 16 with y[l], y[l+32], y[l+64], y[l+96] and sc += 8 per 128).
+static inline void q6k_block(const uint8_t* b, int8_t* c, int8_t* sub, uint16_t* scale) {
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const int8_t* sc = (const int8_t*)(b + 192);
+    for (int j = 0; j < 16; ++j) sub[j] = sc[j];
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            c[n + l] = (int8_t)(((ql[l] & 15) | (((qh[l] >> 0) & 3) << 4)) - 32);
+            c[n + l + 32] = (int8_t)(((ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32);
+            c[n + l + 64] = (int8_t)(((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+            c[n + l + 96] = (int8_t)(((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+        }
+        ql += 64;
+        qh += 32;
+    }
+    scale[0] = rd16(b + 208);
+}
+
 // rows [r0, r1) of one tensor: the raw GGUF rows -> codes and scales.  row_bytes = ref::row_bytes(t, n_in).
 inline void mx8_convert_row(int t, const uint8_t* src, size_t row_bytes, Arrays a, int r0, int r1, int n_in) {
     if (t == ref::Q3_K) {
@@ -206,6 +234,18 @@ inline void mx8_convert_row(int t, const uint8_t* src, size_t row_bytes, Arrays 
                     qs += 16;
                 }
             }
+        }
+        return;
+    }
+    if (t == ref::Q6_K) {
+        const int nb = n_in / 256, n16 = n_in / 16;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = src + (size_t)r * row_bytes;
+            for (int b = 0; b < nb; ++b)
+                q6k_block(row + (size_t)b * 210,
+                          a.codes + (size_t)r * n_in + (size_t)b * 256,
+                          a.sub + (size_t)r * n16 + (size_t)b * 16,
+                          a.s256 + (size_t)r * nb + b);
         }
         return;
     }
