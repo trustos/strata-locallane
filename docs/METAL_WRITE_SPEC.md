@@ -459,3 +459,35 @@ pass). Log: `agent-sdk-mvp/logs/strata/rounds/mx8-bench-20261018.log`. Times are
 - **Not wired.** The larger version would cover the 4-bit formats too: IQ4_XS 3.76 ms and Q4_K 1.99 ms at 8 rows.
   They are exact in int8 only with a scale (and for Q4_K an offset) per 32 weights, so its cost turns on the price
   of a run per 32 of K.
+
+## Bench 11: more simdgroups, and a scale per 32 weights (2026-10-18 07:55, a 15 s pause)
+
+Bench 10's open questions: do more simdgroups lift the int8 rate, and what does a run per 32 of K cost? The 4-bit
+formats are exact in int8 only with a scale per 32 weights (IQ4_XS: the kvalues in [-127, 113] times d*(ls-32);
+Q4_K: q times d*sc, minus dmin*m times the block's activation sum). New kernels in `mx8_bench`:
+- `mx_sk`: K split over KS simdgroups of a threadgroup, each with its own single-simdgroup matmul2d over K/KS
+  (operands built with explicit strides (1, K)), added through threadgroup memory in order.
+- `mx_qk`: mx_q with a run per 32 / 64 / 128 of K.
+- `mx_qo`: a run per 32 with a scale and an offset per 32, plus the activations' block sums (Q4_K's form).
+- `mx_full` at 16-row tiles.
+
+All 80 checks pass, at rel L2 <= 4.9e-7 (`mx_sk` also at K 6144). The third shape is the GDN output projection
+(ssm_out). Log: `agent-sdk-mvp/logs/strata/rounds/mx8-bench2-20261018.log`. Times in us at 8 tokens. In the
+lane columns, "in step" is the 8-row profile's time per dispatch of that format:
+
+| shape | lane, Bench 5 / in step | mx_full 8_32_1 / 8_16_1 | mx_sk 8_16_4 | mx_q 16_32_1 (per 256) | mx_qk 16_32_1 k32 / k128 | mx_qo 16_32_1 |
+|---|---|---|---|---|---|---|
+| 10240x2560 | 95.2 / Q3_K 108.8, IQ4_XS 97.5 | 67.2 / 65.2 | 59.2 (443 GB/s) | 68.9 | 76.7 / 69.3 | 82.2 |
+| 6144x2560 | 61.2 / Q3_K 68.1 | 48.6 / 46.1 | 38.2 (411 GB/s) | 50.6 | 58.0 / 51.0 | 63.3 |
+| 2560x6144 | - / IQ4_XS 88.1, Q4_K 101.7 | 80.8 / 66.7 | 39.6 (398 GB/s) | 87.0 | 119.2 / 92.0 | 136.1 |
+
+- **K split over 4 simdgroups lifts int8 to ~400-440 GB/s.** That is 1.61x / 1.60x the lane on the input shapes,
+  and it halves the output shape (81 -> 40 us; 2560 rows are only 80 simdgroups of 32 rows without a split).
+  16-row tiles alone gain 3-17%.
+- **A run per 32 of K is cheap only with 16-token tiles:**
+  - +11-15% over one run per 256 on the input shapes, +37% on the output shape (192 runs a simdgroup).
+  - With 8-token tiles it is 1.7-2.7x.
+  - Q4_K's offset adds 7-9% more.
+  - So a 16-row tile is the shape for every format. With half activations its rows 8-15 can carry the low halves
+    of the 8 tokens' activations (x = hi + lo), which gives near-float inputs at no cost.
+- **Not measured yet:** the split and the per-32 runs together, which is the kernel the 4-bit formats need.
