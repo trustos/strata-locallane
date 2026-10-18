@@ -282,6 +282,106 @@ kernel void gr_down_nr(device const uchar* w_down [[buffer(0)]], device const uc
     }
 }
 
+// NR rows a quad of 4 lanes (Q8_0 only): the threadgroup still owns 16 consecutive d for all 4 streams = 64 rows,
+// still 4 lanes a row with the same li -> units map, but quad g = tid / 4 computes the NR rows
+// rho = g + (64 / NR) * r, r = 0..NR-1, so a unit's codes are decoded once and applied to NR rows.  Threads
+// 256 / NR.  Per row the operands and their order are gr_up_f's exactly (same units, same s0..s3 chains, same
+// lane_sum<4>, same gate, same epilogue order), so the xp bits are identical.
+template <int NR>
+kernel void gr_up_nd(device const uchar* w_up [[buffer(0)]], device const float* lo [[buffer(1)]],
+                     device const float* xn [[buffer(2)]], device float* xp [[buffer(3)]],
+                     constant GrArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<T_Q8_0>::UNIT, TPR = (256 / NR) / 16;   // tokens an epilogue pass
+    threadgroup float gate[8][4][16];
+    threadgroup float msum[8][16];
+    const int n = int(a.n_embd), lr = int(a.hc_lr), li = lane & 3;
+    const int g = int(tid) / 4;
+    const uint rb = uint(lr / fmt<T_Q8_0>::QK * fmt<T_Q8_0>::BB);   // 320 / 32 * 34 bytes a row
+    device const uchar* wp[NR];
+    int cr[NR], dl[NR];
+    for (int r = 0; r < NR; ++r) {
+        const int rho = g + (64 / NR) * r;
+        cr[r] = rho / 16;
+        dl[r] = rho % 16;
+        wp[r] = w_up + ulong(size_t(cr[r]) * n + (size_t(tg.x) * 16 + dl[r])) * rb;
+    }
+    const int U = lr / UNIT;
+    float acc[NR][8];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    for (int u = li; u < U; u += 4) {
+        half q[NR][UNIT];
+        float sc[NR];
+        for (int r = 0; r < NR; ++r) {
+            device const uchar* b = wp[r] + ulong(u) * fmt<T_Q8_0>::BB;   // one unit = one Q8_0 block
+            device const ushort* p = (device const ushort*)(b + 2);       // uint reads would misalign
+            sc[r] = rdh(b);
+            for (int j = 0; j < UNIT / 2; ++j) {
+                const ushort v = p[j];
+                q[r][2 * j] = half(float(as_type<char>(uchar(v & 255))));
+                q[r][2 * j + 1] = half(float(as_type<char>(uchar(v >> 8))));
+            }
+        }
+        for (int t = 0; t < GR_NTOK; ++t) {
+            float s0[NR], s1[NR], s2[NR], s3[NR];
+            for (int r = 0; r < NR; ++r) s0[r] = 0.0f, s1[r] = 0.0f, s2[r] = 0.0f, s3[r] = 0.0f;
+            float xs[16];
+            load16(lo + t * lr + UNIT * u, xs);
+            for (int r = 0; r < NR; ++r)
+                for (int j = 0; j < UNIT / 2; j += 2) {
+                    s0[r] = fma(float(q[r][j]), xs[j], s0[r]);
+                    s1[r] = fma(float(q[r][j + 1]), xs[j + 1], s1[r]);
+                }
+            load16(lo + t * lr + UNIT * u + 16, xs);   // the same 16 registers now hold codes 16 .. 31
+            for (int r = 0; r < NR; ++r)
+                for (int j = 0; j < UNIT / 2; j += 2) {
+                    s2[r] = fma(float(q[r][UNIT / 2 + j]), xs[j], s2[r]);
+                    s3[r] = fma(float(q[r][UNIT / 2 + j + 1]), xs[j + 1], s3[r]);
+                }
+            for (int r = 0; r < NR; ++r) acc[r][t] += sc[r] * (s0[r] + s1[r]) + sc[r] * (s2[r] + s3[r]);
+        }
+    }
+    for (int r = 0; r < NR; ++r) {
+        for (int t = 0; t < GR_NTOK; ++t) {
+            const float v = lane_sum<4>(acc[r][t]);
+            if (li == 0) gate[t][cr[r]][dl[r]] = 1.0f / (1.0f + exp(-v));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // 16 threads per token: thread j -> d0 + j
+    const uint plane = a.n_tok * uint(n);
+    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                          0.00006103515625f};
+    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    const int hc = int(a.hc);
+    for (int tb = 0; tb < GR_NTOK; tb += TPR) {
+        const int t = tb + int(tid) / 16, j = int(tid) & 15;
+        if (t >= GR_NTOK) continue;
+        const int dd = int(tg.x) * 16 + j;
+        float m = 0.0f;
+        for (int cc = 0; cc < hc; ++cc) m = fma(xn[(t * hc + cc) * n + dd], gate[t][cc][j], m);
+        m = m / float(hc);
+        device float* raw = xp + t * n + dd;
+        raw[0] = m;
+        raw[plane] = m * q2s[j & 7];
+        raw[2 * plane] = m * p4s[j & 3];
+        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        msum[t][j] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int tb = 0; tb < GR_NTOK; tb += TPR) {
+        const int t = tb + int(tid) / 16, j = int(tid) & 15;
+        if (t < GR_NTOK && j == 0) {
+            // the per-16 sum in xprep's order (even and odd partial sums, then added)
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+            xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+        }
+    }
+}
+
 // A threadgroup owns 16 consecutive d for all hc = 4 streams: 8 simdgroups, simdgroup s -> stream s / 2 and
 // d0 + 8 (s % 2) .. + 8; LPR = 4 lanes per row (320 = 20 units of 16, 5 per lane).
 // XP: [4 kinds][n_tok][n] then S16 [n_tok][n / 16] (units.metal's xprep layout).
@@ -363,3 +463,5 @@ GRND(8, 4, 2, h, half) GRND(8, 4, 3, h, half) GRND(8, 4, 4, h, half)
 GRND(8, 8, 2, f, float) GRND(8, 4, 2, f, float)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;
+template [[host_name("gr_up_q8_h2")]] kernel decltype(gr_up_nd<2>) gr_up_nd<2>;
+template [[host_name("gr_up_q8_h4")]] kernel decltype(gr_up_nd<4>) gr_up_nd<4>;

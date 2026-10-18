@@ -215,6 +215,39 @@ int main(int argc, char** argv) {
                             el.l2(), ei.l2(), same ? "bitwise =" : "NOT bitwise =", ok ? "PASS" : "FAIL");
             }
         }
+        // gr_up with NR rows a quad of lanes: bitwise the same xp as gr_up_q8
+        auto up_d_nr = [&](const mtl::Pipeline& p, int s, int NRk, const GrArgs& a) {
+            mtl::Dispatch d;
+            d.p = &p;
+            d.args = {mtl::Arg::B(W, (size_t)s * set + bd + bi + bu + qd + qi), mtl::Arg::B(lo), mtl::Arg::B(xn),
+                      mtl::Arg::B(xp), mtl::Arg::V(a)};
+            d.grid[0] = N / 16;
+            d.tg[0] = 256 / NRk;
+            return d;
+        };
+        const size_t xpb = 4 * (size_t)MAXT * N + (size_t)MAXT * (N / 16);
+        for (int NRk : {2, 4}) {
+            for (int nt : {8, 3, 1}) {
+                mtl::Pipeline pd = cx.pipeline(lib, "gr_down_q8_8_4", mtl::Constants().i(1, nt));
+                mtl::Pipeline pu = cx.pipeline(lib, "gr_up_q8", mtl::Constants().i(1, nt));
+                mtl::Pipeline ph = cx.pipeline(lib, "gr_up_q8_h" + std::to_string(NRk), mtl::Constants().i(1, nt));
+                std::memcpy(R3.ptr, R0.ptr, 4 * (size_t)MAXT * NIN);
+                std::memset(lo.ptr, 0, 4 * (size_t)MAXT * LR);
+                std::memset(injo.ptr, 0, 4 * (size_t)MAXT * HC);
+                std::memset(xp.ptr, 0, 4 * xpb);
+                cx.run({norm_d(0, nt, a), down_d(pd, 0, 8, 4, a), up_d(pu, 0, a)});
+                std::vector<uint8_t> ref((uint8_t*)xp.ptr, (uint8_t*)xp.ptr + xpb);
+                std::memcpy(R3.ptr, R0.ptr, 4 * (size_t)MAXT * NIN);
+                std::memset(lo.ptr, 0, 4 * (size_t)MAXT * LR);
+                std::memset(injo.ptr, 0, 4 * (size_t)MAXT * HC);
+                std::memset(xp.ptr, 0, 4 * xpb);
+                cx.run({norm_d(0, nt, a), down_d(pd, 0, 8, 4, a), up_d_nr(ph, 0, NRk, a)});
+                const bool same = std::memcmp(xp.ptr, ref.data(), xpb) == 0;
+                fails += !same;
+                std::printf("grup parity gr_up_q8_h%d ntok %d: bitwise = gr_up_q8  %s\n", NRk, nt,
+                            same ? "PASS" : "FAIL");
+            }
+        }
         if (grbench) {
             std::vector<NT> btiles;
             for (auto [SG, KS] : tiles) btiles.push_back({SG, KS, 1, 'n'});
@@ -242,6 +275,29 @@ int main(int argc, char** argv) {
                     const double ta = tm(all), td = tm(down);
                     std::printf("grdown bench ntok %d %-22s (%d rows a group, %3d groups): read %7.2f us, gr_down alone %6.2f us\n",
                                 nt, nm.c_str(), (SG / KS) * RR, (NR + (SG / KS) * RR - 1) / ((SG / KS) * RR), ta, td);
+                }
+            }
+            for (int nt : {1, 3, 8}) {
+                mtl::Pipeline pd = cx.pipeline(lib, "gr_down_q8_8_4_h2", mtl::Constants().i(1, nt));
+                for (const std::string& un : {std::string("gr_up_q8"), std::string("gr_up_q8_h2"), std::string("gr_up_q8_h4")}) {
+                    const int NRk = un == "gr_up_q8" ? 1 : std::stoi(un.substr(un.size() - 1));
+                    mtl::Pipeline pu = cx.pipeline(lib, un, mtl::Constants().i(1, nt));
+                    std::vector<mtl::Dispatch> all, only;
+                    for (int k = 0; k < 96; ++k) {
+                        const int s = k % SETS;
+                        all.push_back(norm_d(s, nt, a));
+                        all.push_back(down_d_nr(pd, s, 8, 4, 2, a));
+                        all.push_back(NRk > 1 ? up_d_nr(pu, s, NRk, a) : up_d(pu, s, a));
+                        only.push_back(NRk > 1 ? up_d_nr(pu, s, NRk, a) : up_d(pu, s, a));
+                    }
+                    auto tm = [&](std::vector<mtl::Dispatch>& ds) {
+                        cx.warm(ds, 0.1);
+                        std::vector<double> t;
+                        for (int i = 0; i < 7; ++i) t.push_back(cx.run(ds) / 96);
+                        return median(t) * 1e6;
+                    };
+                    const double ta = tm(all), tu = tm(only);
+                    std::printf("grup bench ntok %d %-12s: read %7.2f us, gr_up alone %6.2f us\n", nt, un.c_str(), ta, tu);
                 }
             }
         }
