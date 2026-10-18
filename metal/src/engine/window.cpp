@@ -14,6 +14,8 @@
 #include "gguf_lite.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "mx8_convert.h"
+#include "mx8_dispatch.h"
 #include "arena_budget.h"
 #include "stream.h"
 #include "../../tests/coop_probe.h"
@@ -65,6 +67,7 @@ constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
+struct Mx8Args { uint32_t n_in, n_out, ntok, y_stride; };   // metal/kernels/mx8.metal
 struct MoeArgs {
     uint64_t gate_off, up_off, down_off, gu_stride, d_stride;
     uint32_t gu_row, d_row, n_embd, n_ff, n_tok, topk, n_expert, gx_gu, gx_dn, pad;
@@ -318,6 +321,14 @@ private:
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
+    // the int8 path (STRATA_METAL_MX8): one buffer of per-tensor int8 arrays, the shared 16-row half tile, and the
+    // per-tensor offsets inside MX8_ (mx8row_ holds the arrays' offsets inside it, rebuilt from the offset at dispatch)
+    bool mx8_on_ = false;
+    int mx8_min_ = 5;
+    int lib_mx8_ = -1;
+    mtl::Buffer MX8_, A8_;
+    std::map<std::string, size_t> mx8off_;
+    std::map<std::string, mx8::Arrays> mx8row_;
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
@@ -736,6 +747,64 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (st_pred_) predL_ = A(4 * (size_t) 48 * MAXT * 512);
         if (st_pred_ && st_->ahead2() > 0) predL2_ = A(4 * (size_t) 48 * MAXT * 512);
     }
+    // ---- the int8 (MX8) copies of the dense decode projections (STRATA_METAL_MX8=1; off: nothing is made, nothing
+    // is compiled, every dispatch is today's).  See docs/METAL_WRITE_SPEC.md "The int8 path (STRATA_METAL_MX8)".
+    {
+        const char* e = std::getenv("STRATA_METAL_MX8");
+        mx8_on_ = e && std::atoi(e) == 1;
+        const char* m = std::getenv("STRATA_METAL_MX8_MIN");
+        mx8_min_ = m ? std::atoi(m) : 5;
+        if (mx8_min_ < 1) mx8_min_ = 1;
+    }
+    if (mx8_on_) {
+        const double tq = now_ms();
+        // the dense decode projections Window::gemv runs, in the formats mx8_convert.h can write.  The small gemvs
+        // (GDN alpha/beta 48 rows, the indexer's q/k 512/128, the router's gate 512, the shared expert's gate/up 640)
+        // stay on the lane path: the prep runs 8 x n_in threads whatever n_out is, so at a few hundred rows it costs
+        // more than it saves.  The routed experts never reach Window::gemv (the moe_* kernels read them from the arena).
+        static const char* suffixes[] = {"attn_qkv.weight", "attn_gate.weight", "attn_q.weight", "ssm_out.weight",
+                                        "attn_output.weight", "output.weight"};
+        std::vector<const gguf::Tensor*> ts;
+        for (const auto& kv : f_.tensors) {
+            const gguf::Tensor& x = kv.second;
+            bool hit = false;
+            for (const char* nm : suffixes) {
+                const size_t l = std::string(nm).size();
+                if (x.name.size() >= l && x.name.compare(x.name.size() - l, l, nm) == 0) { hit = true; break; }
+            }
+            if (!hit || !mx8::mx8_supported(x.type)) continue;
+            const int n_in = (int) x.shape[0], n_out = x.shape.size() > 1 ? (int) x.shape[1] : 1;
+            if (n_in % 256 || n_out % 32) continue;                     // the kernel's TK and TN
+            ts.push_back(&x);
+        }
+        size_t tot = 0;
+        for (const gguf::Tensor* x : ts) tot += mx8::mx8_bytes(x->type, (int) x->shape[1], (int) x->shape[0]);
+        MX8_ = cx_->alloc((tot + 4095) / 4096 * 4096 + 4096);
+        size_t o = 0;
+        for (const gguf::Tensor* x : ts) {
+            const int n_in = (int) x->shape[0], n_out = (int) x->shape[1];
+            mx8off_[x->name] = o;
+            mx8row_[x->name] = mx8::mx8_layout(MX8_.as<uint8_t>() + o, x->type, n_out, n_in);
+            o += mx8::mx8_bytes(x->type, n_out, n_in);
+        }
+        lib_mx8_ = cx_->compile({"mx8.metal"}, "#define NO_GGML_COMMON 1\n");
+        size_t maxn = 0;
+        for (const gguf::Tensor* x : ts) maxn = std::max(maxn, (size_t) x->shape[0]);
+        A8_ = cx_->alloc((size_t) 16 * maxn * 2 + 4096);
+        std::vector<std::thread> th;
+        const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        for (unsigned k = 0; k < nth; ++k)
+            th.emplace_back([&, k] {
+                for (size_t i = k; i < ts.size(); i += nth) {
+                    const gguf::Tensor& x = *ts[i];
+                    mx8::mx8_convert_row(x.type, (const uint8_t*) W_.ptr + x.offset, ref::row_bytes(x.type, (int) x.shape[0]),
+                                        mx8row_[x.name], 0, (int) x.shape[1], (int) x.shape[0]);
+                }
+            });
+        for (auto& x : th) x.join();
+        std::fprintf(stderr, "strata metal: int8 dense copies (STRATA_METAL_MX8, from %d rows): %zu tensors, %.2f GB, made in %.0f ms\n",
+                     mx8_min_, ts.size(), tot / 1e9, now_ms() - tq);
+    }
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     if (ple_on_ && T("blk.1.ple_conv1d.weight").type == ref::F32) {
         const gguf::Tensor& k = T("blk.1.ple_conv1d.weight");
@@ -758,6 +827,36 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
                   size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
+    // ---- STRATA_METAL_MX8=1: the int8 path for the big dense projections of a window of at least
+    // STRATA_METAL_MX8_MIN (default 5) rows.  Two dispatches: mx8_prep turns the window's raw x (plane 0 of the
+    // prepared activation) into the 16 x n half tile, mx8_gemv_<F> runs it against the tensor's int8 copy.
+    // Ordering: run_graph encodes the whole window in ONE concurrent encoder, and push() puts a buffer memory
+    // barrier before every dispatch pushed with nb_ false (d.barrier = !nb_): the dispatches between two barriers
+    // may overlap.  The prep writes the shared A8_ tile and the gemv reads it, and any other mx8 pair in the same
+    // barrier-free stretch would read A8_ while a different x is being prepared into it, so both dispatches are
+    // pushed with nb_ = false: the prep waits for whatever wrote x, the gemv waits for the prep.  The lane path
+    // already pays these barriers - every gemv here is followed by nb_ = true in layer() (attn_qkv, attn_gate,
+    // ssm_alpha, attn_q, attn_k, attn_v ...), so the pair sits exactly where a barrier already was; the only new
+    // barrier is the one before the prep, which the lane's gemv would have needed anyway to see a freshly written
+    // x.  The alternative (one A8_ per concurrent group) would need the graph's groups to be fixed, which they are
+    // not.  With the flag off, or ntok below the minimum, or a tensor with no copy, or a `wb` (the MTP head's own
+    // buffer), everything below is skipped and the dispatch is today's.
+    if (mx8_on_ && !wb && ntok >= mx8_min_) {
+        auto it = mx8off_.find(t.name);
+        // x.n == n_in: mx8_pair finds plane 0 and S16 from n_in, the lane from x.plane_bytes(); equal only then
+        if (it != mx8off_.end() && n_in % 256 == 0 && n_out % 32 == 0 && x.n == n_in) {
+            const size_t base = it->second;
+            // both pushed with nb_ = false, so each sits behind a barrier: the prep sees the x the previous group
+            // wrote, the gemv sees the prep's A8_, and no other mx8 pair prepares its x into A8_ while this one reads it
+            nb_ = false;
+            auto [pr, gm] = mx8::mx8_pair(*P(lib_mx8_, "mx8_prep", {}, "mx8_prep"),
+                                        *P(lib_mx8_, "mx8_gemv_" + std::to_string(ty), {}, "mx8_gemv_" + std::to_string(ty)),
+                                        x.b, A8_, MX8_, base, mx8row_[t.name], n_in, n_out, ntok, y, y_off, y_stride);
+            push(ds, pr);
+            push(ds, gm);
+            return;
+        }
+    }
     int L = 16, Rr = 1, S = 4, K = 1;
     if (n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
