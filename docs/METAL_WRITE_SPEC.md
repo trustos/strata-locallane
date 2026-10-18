@@ -421,7 +421,7 @@ outputs; for gr_up the whole xp buffer). Written by a local agent, checked here.
 **The measured writing levers at 8 rows** (ms of the 42): `STRATA_METAL_GEMV_KSPLIT` 1.2 and `STRATA_METAL_GR_TILE=2`
 ~1.7 (1.1 + 0.64), both opt-in on mb-write, to be checked on the real model together.
 
-## Bench 10: the matrix units with 8-bit weights read straight from memory (2026-10-18 06:55, a 19 s pause)
+## Bench 10: the matrix units with 8-bit weights read straight from memory (2026-10-18 06:50, a 19 s pause)
 
 Benches 4-5 stopped because the shader cores had to decode Q3_K and feed the matrix units. The toolkit
 (`MPPTensorOpsMatMul2dImpl.h:4378` in the MacOSX27.0 SDK) also takes int8 operands from device memory, which needs
@@ -460,7 +460,7 @@ pass). Log: `agent-sdk-mvp/logs/strata/rounds/mx8-bench-20261018.log`. Times are
   They are exact in int8 only with a scale (and for Q4_K an offset) per 32 weights, so its cost turns on the price
   of a run per 32 of K.
 
-## Bench 11: more simdgroups, and a scale per 32 weights (2026-10-18 07:55, a 15 s pause)
+## Bench 11: more simdgroups, and a scale per 32 weights (2026-10-18 07:36, a 15 s pause)
 
 Bench 10's open questions: do more simdgroups lift the int8 rate, and what does a run per 32 of K cost? The 4-bit
 formats are exact in int8 only with a scale per 32 weights (IQ4_XS: the kvalues in [-127, 113] times d*(ls-32);
