@@ -838,13 +838,20 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     // 8, 2 rows a threadgroup.  gr2_parity --grdown bench: at 8 tokens 42.2 -> 31.4 us (the read 66.8 -> 55.7), at 1
     // and 3 tokens the same or faster.  The same tile for any ntok, so a token's bits do not depend on the window; they
     // differ from today's in the low places (another sum order).
-    static const bool gr_tile = [] { const char* e = std::getenv("STRATA_METAL_GR_TILE"); return e && std::atoi(e) == 1; }();
-    const bool tile4 = gr_tile && q8 && !injf;
-    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? (tile4 ? "gr_down_q8_8_4" : "gr_down_q8_8_8") : "gr_down_8_8";
+    // STRATA_METAL_GR_TILE=2: the same tile, and a window of 4+ tokens takes gr_down_q8_8_4_h2 (2 rows a simdgroup
+    // sharing each x load, each block decoded once), bitwise the same as gr_down_q8_8_4, so the bits are
+    // GR_TILE=1's.  gr2_parity --grdown bench: at 8 tokens 31.4 -> 24.7 us (the read 56.0 -> 49.0); at 1 and 3 tokens
+    // 0.3-0.5 us slower, hence from 4 tokens only.
+    static const int gr_tile = [] { const char* e = std::getenv("STRATA_METAL_GR_TILE"); return e ? std::atoi(e) : 0; }();
+    const bool tile4 = (gr_tile == 1 || gr_tile == 2) && q8 && !injf;
+    const bool h2 = tile4 && gr_tile == 2 && ntok >= 4;
+    const char* dn = injf ? "gr_down_q8f_8_8"
+                   : q8   ? (h2 ? "gr_down_q8_8_4_h2" : tile4 ? "gr_down_q8_8_4" : "gr_down_q8_8_8")
+                          : "gr_down_8_8";
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = tile4 ? (LR + HC + 1) / 2 : LR + HC;
+    d2.grid[0] = h2 ? (LR + HC + 3) / 4 : tile4 ? (LR + HC + 1) / 2 : LR + HC;   // h2: 4 rows a threadgroup
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;

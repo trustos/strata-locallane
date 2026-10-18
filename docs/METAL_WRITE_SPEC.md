@@ -383,3 +383,40 @@ not checked against memory; the Q2_0 rt tiles have another LPR, so only IQ4_XS k
 gr_up ~1; the experts ~0. Together ~4 ms (~10%), not the 15-20% Bench 6 estimated. The dense and expert kernels (~23
 of the 42 ms) run at the ALU's rate for decode-and-multiply; only the matrix units go past it, and their decode was
 the problem (Benches 4 and 5).
+
+## Bench 9: the HC read with several rows a simdgroup (2026-10-18 04:40-05:05, three pauses of 14-22 s)
+
+Kernels on mb-write: `gr_down_nr` e78341b (codes converted per token), `gr_down_nd` 5c3322d (each block decoded
+once, the codes as half or float), `gr_up_nd` b4c72fe. Timed by `gr2_parity --grdown bench` (48 weight sets rotated,
+so the weights come from memory); logs `agent-sdk-mvp/logs/strata/rounds/grdown-{nr,nd}-20261018.log` and
+`grup-nd-20261018.log`. Every variant is bitwise equal to its one-row kernel at 1, 3 and 8 tokens (memcmp of all 324
+outputs; for gr_up the whole xp buffer). Written by a local agent, checked here. us a call, 96 calls a step:
+
+| kernel | 1 token | 3 tokens | 8 tokens |
+|---|---|---|---|
+| gr_down 8_8 (default) | 8.76 | 13.76 | 42.08 |
+| gr_down 8_4 (`GR_TILE=1`) | 8.63 | 12.88 | 31.37 |
+| 8_4_r2: 2 rows, codes converted per token | 9.09 | 13.76 | 27.67 |
+| **8_4_h2: 2 rows, each block decoded once (half)** | 9.13 | 13.16 | **24.80** |
+| 8_4_h3 / 8_4_h4 | 9.64 / 12.08 | 14.36 / 18.81 | 26.86 / 35.23 |
+| 8_4_f2: 2 rows, float codes | 9.46 | 13.92 | 29.48 |
+| gr_up_q8 (today) | 8.69 | 11.19 | 18.46 |
+| gr_up_q8_h2 / gr_up_q8_h4 | 8.87 / 14.32 | 11.25 / 18.15 | 19.00 / 29.59 |
+
+(The third run repeated 8_4 at 31.38 and 8_4_h2 at 24.72 us at 8 tokens.)
+
+- **gr_down:** two rows sharing each load of x, with each block decoded once, cut 8 tokens by 21% (31.4 -> 24.8 us).
+  More rows, float codes (registers) and converting the codes per token (8x the conversions) are slower. Wired as
+  `STRATA_METAL_GR_TILE=2` (window.cpp `gr_read`, opt-in): GR_TILE=1's tile below 4 tokens, 8_4_h2 from 4. Same bits
+  as GR_TILE=1, so a token's bits still do not depend on its window; ~0.64 ms a step at 8 rows (the read 56.0 -> 49.0
+  us), nothing at one row.
+- **gr_up:** no variant is faster. Its x (lo, 10 KB at 8 tokens) stays in the cache, so the loads were not its limit.
+  The kernels are kept, not wired.
+- **gdn_step is at the memory's speed** (a read-only study by a local agent, the sizes checked against window.cpp:671):
+  each GDN layer reads and writes its row's whole state each token (48 heads x 128 x 128 FP32 = 3.15 MB, so ~6.6 MB a
+  dispatch with the conv history), ~387 GB/s at one row and ~475 GB/s at 8 in the profile, which runs each dispatch
+  alone. No kernel lever; only a smaller state type (FP16: ~1.9 ms a step at 8 rows) would move it, and that is a
+  numerics decision against the FP32 reference, not taken.
+
+**The measured writing levers at 8 rows** (ms of the 42): `STRATA_METAL_GEMV_KSPLIT` 1.2 and `STRATA_METAL_GR_TILE=2`
+~1.7 (1.1 + 0.64), both opt-in on mb-write, to be checked on the real model together.
