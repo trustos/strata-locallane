@@ -121,6 +121,89 @@ static inline void grd8(ulong c, thread float& a, thread float& b, thread const 
     }
 }
 
+// Same NR rows a simdgroup, but each unit's NR rows are decoded ONCE (into QT q[NR][32], QT = half or float)
+// before the token loop, so the int8 -> float conversion happens once a unit instead of once a token.  With QT =
+// half the codes are exact (every int8 is a half), so float(q) is exactly Dec<T_Q8_0>'s value.  Everything else -
+// the lane -> unit map, the s0/s1/s2/s3 chains and their order, simd_sum, the k = 0..KS-1 sum, the epilogue - is
+// gr_down_nr's, so the bits match the NR = 1 kernel.
+template <int SG, int KS, int NR, typename QT>
+kernel void gr_down_nd(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                       device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
+                       device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RS = SG / KS;
+    threadgroup float red[KS * RS * NR * 8];
+    const int ks = sg / RS, rs = sg % RS;
+    const int nrows = int(a.hc_lr + a.hc), nin = int(a.hc * a.n_embd);
+    const int row0 = (int(tg.x) * RS + rs) * NR;
+    const uint rb = uint(nin / fmt<T_Q8_0>::QK * fmt<T_Q8_0>::BB);   // nin / 32 * 34 bytes a row
+    const int U = nin / 32, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+    device const uchar* wp[NR];
+    for (int r = 0; r < NR; ++r) {
+        const int row = min(row0 + r, nrows - 1);
+        if (row < int(a.hc_lr)) wp[r] = w_down + ulong(row) * rb;
+        else wp[r] = w_inject + ulong(row - int(a.hc_lr)) * rb;
+    }
+    float acc[NR][8];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    for (int u = u0 + lane; u < u1; u += 32) {
+        QT q[NR][32];
+        float sc[NR];
+        for (int r = 0; r < NR; ++r) {
+            device const uchar* b = wp[r] + ulong(u) * fmt<T_Q8_0>::BB;   // for Q8_0 one unit is one block
+            device const ushort* p = (device const ushort*)(b + 2);       // uint reads would be misaligned
+            sc[r] = rdh(b);
+            for (int j = 0; j < 16; ++j) {
+                const ushort v = p[j];
+                q[r][2 * j] = QT(float(as_type<char>(uchar(v & 255))));
+                q[r][2 * j + 1] = QT(float(as_type<char>(uchar(v >> 8))));
+            }
+        }
+        for (int t = 0; t < GR_NTOK; ++t) {
+            float s0[NR], s1[NR], s2[NR], s3[NR];
+            for (int r = 0; r < NR; ++r) s0[r] = 0.0f, s1[r] = 0.0f, s2[r] = 0.0f, s3[r] = 0.0f;
+            float xs[16];
+            load16(xn + t * nin + 32 * u, xs);
+            for (int r = 0; r < NR; ++r)
+                for (int j = 0; j < 16; j += 2) {
+                    s0[r] = fma(float(q[r][j]), xs[j], s0[r]);
+                    s1[r] = fma(float(q[r][j + 1]), xs[j + 1], s1[r]);
+                }
+            load16(xn + t * nin + 32 * u + 16, xs);   // the same 16 registers now hold codes 16 .. 31
+            for (int r = 0; r < NR; ++r)
+                for (int j = 0; j < 16; j += 2) {
+                    s2[r] = fma(float(q[r][16 + j]), xs[j], s2[r]);
+                    s3[r] = fma(float(q[r][16 + j + 1]), xs[j + 1], s3[r]);
+                }
+            for (int r = 0; r < NR; ++r) acc[r][t] += sc[r] * (s0[r] + s1[r]) + sc[r] * (s2[r] + s3[r]);
+        }
+    }
+    for (int r = 0; r < NR; ++r) {
+        for (int t = 0; t < GR_NTOK; ++t) {
+            const float v = simd_sum(acc[r][t]);
+            if (lane == 0) red[((ks * RS + rs) * NR + r) * 8 + t] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks == 0 && lane < GR_NTOK) {
+        const int t = lane;
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row >= nrows) continue;
+            float v = 0.0f;
+            for (int k = 0; k < KS; ++k) v += red[((k * RS + rs) * NR + r) * 8 + t];
+            if (row < int(a.hc_lr)) {
+                const float z = v / float(a.hc);
+                lo[t * int(a.hc_lr) + row] = z / (1.0f + exp(-z));
+            } else {
+                inject[t * int(a.hc) + row - int(a.hc_lr)] = v;
+            }
+        }
+    }
+}
+
 // NR rows a simdgroup (Q8_0 only): RS = SG / KS simdgroup-rows per threadgroup, simdgroup (ks, rs) computes the
 // NR consecutive rows row0 + r, r = 0..NR-1, row0 = (tg.x * RS + rs) * NR.  Every xs (one unit of one token) is
 // loaded once and fed to all NR rows, so at 8 tokens xn is read 1/NR as often.  The per-row arithmetic is exactly
@@ -272,5 +355,11 @@ GRD(8, 2) GRD(8, 1) GRD(4, 1) GRD(16, 4) GRD(16, 2) GRD(32, 8) GRD(32, 4)
 #define GRDN(S, K, N) template [[host_name("gr_down_q8_" #S "_" #K "_r" #N)]] \
     kernel decltype(gr_down_nr<S, K, N>) gr_down_nr<S, K, N>;
 GRDN(8, 8, 2) GRDN(8, 8, 4) GRDN(8, 4, 2) GRDN(8, 4, 4) GRDN(8, 2, 2) GRDN(8, 2, 4)
+// decode once a unit (gr2_parity --grdown): h = half codes, f = float codes
+#define GRND(S, K, N, L, T) template [[host_name("gr_down_q8_" #S "_" #K "_" #L #N)]] \
+    kernel decltype(gr_down_nd<S, K, N, T>) gr_down_nd<S, K, N, T>;
+GRND(8, 8, 2, h, half) GRND(8, 8, 3, h, half) GRND(8, 8, 4, h, half)
+GRND(8, 4, 2, h, half) GRND(8, 4, 3, h, half) GRND(8, 4, 4, h, half)
+GRND(8, 8, 2, f, float) GRND(8, 4, 2, f, float)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;

@@ -185,11 +185,17 @@ int main(int argc, char** argv) {
                             vs_today.c_str(), ok ? "PASS" : "FAIL");
             }
         }
-        // the NR-rows-a-simdgroup kernels: the double reference, and bitwise the same as the NR = 1 kernel
-        const std::vector<std::tuple<int, int, int>> ntiles = {{8, 8, 2}, {8, 8, 4}, {8, 4, 2}, {8, 4, 4},
-                                                               {8, 2, 2}, {8, 2, 4}};
-        for (auto [SG, KS, RR] : ntiles) {
-            const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS) + "_r" + std::to_string(RR);
+        // the NR-rows-a-simdgroup kernels (r = codes converted inside the token loop, h = half codes decoded once
+        // a unit, f = float codes decoded once a unit): the double reference, and bitwise the NR = 1 kernel
+        struct NT { int SG, KS, RR; char kind; };
+        const std::vector<NT> ntiles = {{8, 8, 2, 'r'}, {8, 8, 4, 'r'}, {8, 4, 2, 'r'}, {8, 4, 4, 'r'},
+                                        {8, 2, 2, 'r'}, {8, 2, 4, 'r'},
+                                        {8, 8, 2, 'h'}, {8, 8, 3, 'h'}, {8, 8, 4, 'h'},
+                                        {8, 4, 2, 'h'}, {8, 4, 3, 'h'}, {8, 4, 4, 'h'},
+                                        {8, 8, 2, 'f'}, {8, 4, 2, 'f'}};
+        for (auto [SG, KS, RR, kind] : ntiles) {
+            const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS) +
+                                   "_" + std::string(1, kind) + std::to_string(RR);
             for (int nt : {8, 3, 1}) {
                 mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
                 std::memcpy(R3.ptr, R0.ptr, 4 * (size_t)MAXT * NIN);   // norm folds R3 in place
@@ -210,14 +216,14 @@ int main(int argc, char** argv) {
             }
         }
         if (grbench) {
-            std::vector<std::tuple<int, int, int>> btiles;
-            for (auto [SG, KS] : tiles) btiles.push_back({SG, KS, 1});
+            std::vector<NT> btiles;
+            for (auto [SG, KS] : tiles) btiles.push_back({SG, KS, 1, 'n'});
             for (auto t : ntiles) btiles.push_back(t);
             for (int nt : {1, 3, 8}) {
                 mtl::Pipeline pu = cx.pipeline(lib, "gr_up_q8", mtl::Constants().i(1, nt));
-                for (auto [SG, KS, RR] : btiles) {
+                for (auto [SG, KS, RR, kind] : btiles) {
                     const std::string nm = "gr_down_q8_" + std::to_string(SG) + "_" + std::to_string(KS) +
-                                          (RR > 1 ? "_r" + std::to_string(RR) : "");
+                                          (kind == 'n' ? "" : "_" + std::string(1, kind) + std::to_string(RR));
                     mtl::Pipeline pd = cx.pipeline(lib, nm, mtl::Constants().i(1, nt));
                     std::vector<mtl::Dispatch> all, down;
                     for (int k = 0; k < 96; ++k) {
