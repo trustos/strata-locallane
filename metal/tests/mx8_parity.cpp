@@ -362,16 +362,19 @@ int main(int argc, char** argv) {
     if (bench) {
         // (d) the lane against prep + mx8 at the real shapes, ntok 8.  Weight copies rotate so the timing is not
         // served from cache (as mx8_bench.cpp's timing() does).
-        std::printf("\n(d) bench: lane vs prep + mx8 (ms per dispatch, warm 0.1 s, median of 5 runs of 100)\n");
+        std::printf("\n(d) bench: lane vs prep + mx8 (ms per GEMV, warm 0.1 s, median of 5 runs of 100)\n");
         const int NCOPY = 8;
         for (const Shape& sh : real_shapes) {
             const int t = sh.t, n_out = sh.n_out, n_in = sh.n_in;
             Case c = make_case(cx, t, n_out, n_in);
-            std::vector<mtl::Buffer> copies;
+            std::vector<mtl::Buffer> copies, raws;   // int8 copies and raw-format copies, rotated alike
             for (int i = 0; i < NCOPY; ++i) {
                 mtl::Buffer b = cx.alloc(c.w.W8.bytes);
                 std::memcpy(b.ptr, c.w.W8.ptr, b.bytes);
                 copies.push_back(b);
+                mtl::Buffer r = cx.alloc(c.w.Wraw.bytes);
+                std::memcpy(r.ptr, c.w.Wraw.ptr, r.bytes);
+                raws.push_back(r);
             }
             std::vector<float> x((size_t)MAXT * n_in, 0.0f);
             fill_x(x, 8, n_in, 0x1234);
@@ -381,32 +384,37 @@ int main(int argc, char** argv) {
             Tile tile = window_tile(t, n_in, n_out);
             mtl::Pipeline lane = cx.pipeline(lib, lane_name(t, tile), mtl::Constants().i(0, 8));
 
-            auto timed = [&](const std::vector<mtl::Dispatch>& ds) {
+            // run() returns seconds for all reps; this is ms per item (an item = per_item dispatches)
+            auto timed = [&](const std::vector<mtl::Dispatch>& ds, int per_item) {
                 cx.warm(ds, 0.1);
                 std::vector<double> v;
-                for (int i = 0; i < 5; ++i) v.push_back(cx.run(ds, 100) / ds.size());
+                for (int i = 0; i < 5; ++i) v.push_back(cx.run(ds, 100) * 1e3 / (100.0 * ds.size() / per_item));
                 std::sort(v.begin(), v.end());
                 return v[2];
             };
 
             std::vector<mtl::Dispatch> lds;
-            for (int i = 0; i < NCOPY; ++i)
-                lds.push_back(lane_dispatch(lane, c.w, c.xp, c.y1, t, n_out, n_in, 8, tile));
-            const double tl = timed(lds);
+            for (int i = 0; i < NCOPY; ++i) {
+                Weights wi = c.w;
+                wi.Wraw = raws[i];
+                lds.push_back(lane_dispatch(lane, wi, c.xp, c.y1, t, n_out, n_in, 8, tile));
+            }
+            const double tl = timed(lds, 1);
 
             std::vector<mtl::Dispatch> pds;
             for (int i = 0; i < NCOPY; ++i) pds.push_back(prep_dispatch(prep, c.xp, c.A, n_in, 8));
-            const double tp = timed(pds);
+            const double tp = timed(pds, 1);
 
             std::vector<mtl::Dispatch> mds;
             for (int i = 0; i < NCOPY; ++i) {
                 mds.push_back(prep_dispatch(prep, c.xp, c.A, n_in, 8));
                 mds.push_back(mx8_dispatch(gemv, c, copies[i], 0, c.y1, 0, (uint32_t)n_out, 8));
             }
-            const double tm = timed(mds);
-            std::printf("  %-7s %5dx%-5d: lane %.3f  prep %.3f  prep+mx8 %.3f  (%.2fx)\n", ref::type_name(t), n_out,
+            const double tm = timed(mds, 2);
+            std::printf("  %-7s %5dx%-5d: lane %.4f  prep %.4f  prep+mx8 %.4f  (%.2fx)\n", ref::type_name(t), n_out,
                         n_in, tl, tp, tm, tl / tm);
             for (mtl::Buffer& b : copies) cx.free(b);
+            for (mtl::Buffer& b : raws) cx.free(b);
             free_case(cx, c);
         }
     }
