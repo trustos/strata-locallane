@@ -2102,21 +2102,23 @@ def stage_elastic(run: Run) -> None:
                               "no slot added", order == [r.label for r in q] and waited >= 2 and
                               all(r.r.get("status") == 200 for r in q) and sl.get("added") == marks["a0"],
                               marks["queue"])
-                    marks["k_total"] = sl.get("retired", 0) - sl.get("added", 0)   # absent now
+                    marks["k_total"] = sl.get("absent", 0)   # absent now (a start below 8 had slots added by fill_slots)
+                    marks["a_b"] = sl.get("added", 0)
+                    marks["elog_b"] = os.path.getsize(srv.elog.path)
                     sim.set_keep(None)
                     ok = hl.wait(lambda s: (s.get("addable") or 0) >= 8 - (s.get("present") or 0) > 0, 10)
                     marks["lowered"] = {"health": hl.last(), "addable_back": ok}
                     marks["b_t0"] = now()
                 elif name == "after-B":
                     sl = hl.last()
-                    adds = [x for x in srv.elog.since(0) if re.search(r"strata batch: slot \d+ added at its", x)]
+                    adds = [x for x in srv.elog.since(marks["elog_b"]) if re.search(r"strata batch: slot \d+ added at its", x)]
                     marks["back"] = {"health": sl, "add_lines": adds}
                     marks["b_end"] = now()
                     run.check(st, "the keep lowered: slots come back as requests are admitted (8 present again)",
                               marks["lowered"]["addable_back"] and sl.get("present") == 8 and
-                              sl.get("added", 0) - marks["a0"] == marks["k_total"] and len(adds) == marks["k_total"] and
+                              sl.get("added", 0) - marks["a_b"] == marks["k_total"] and len(adds) == marks["k_total"] and
                               room_gb(sl) is not None and room_gb(sl) > 0,
-                              {"added": sl.get("added", 0) - marks["a0"], "absent_before": marks["k_total"],
+                              {"added": sl.get("added", 0) - marks["a_b"], "absent_before": marks["k_total"],
                                "add_lines": adds, "slots": sl})
                 elif name == "S-running":
                     r00 = hl.last().get("retired", 0)
