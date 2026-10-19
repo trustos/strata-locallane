@@ -23,7 +23,11 @@ struct ConversationImageKey {
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
+#if defined(STRATA_GPU_METAL)
+    ConversationBytes gdn, ple, tails, dead, block_pos;   // B4: from mmap with STRATA_METAL_CC_MMAP=1 (conversation_buffer.hpp)
+#else
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+#endif
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
@@ -222,7 +226,12 @@ public:
         reuse_ = {};
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
+#if defined(STRATA_GPU_METAL)
+        // elastic slots (METAL_ELASTIC_B_SPEC.md 11): bytes_ above the budget would wrap the subtraction
+        if (enabled() && bytes_ <= budget_ && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+#else
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+#endif
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
@@ -335,6 +344,34 @@ public:
         return dropped;
     }
     size_t superseded() const { return superseded_; }
+#if defined(STRATA_GPU_METAL)
+
+    // Elastic slots (STRATA_METAL_SLOTS_ELASTIC=1, METAL_ELASTIC_B_SPEC.md 6.2 and 11): the budget moves while the
+    // engine runs.  It drops the retained K/V and then the oldest unpinned entries until the bytes held fit the target,
+    // stops when only pinned ones are left, and never leaves the budget below the bytes held or at 0 (enabled() stays
+    // true).  A cache that is off stays off.  Returns the bytes freed and the budget in effect (maybe above the target).
+    struct SetBudget {
+        size_t freed = 0;
+        size_t budget = 0;
+    };
+    SetBudget set_budget(size_t target) {
+        if (!enabled()) return {0, budget_};
+        const size_t before = bytes();
+        if (bytes() > target) reuse_ = {};
+        while (bytes() > target)
+            if (!evict_oldest()) break;   // only pinned entries are left
+        budget_ = std::max(std::max(target, bytes()), (size_t) 1);
+        return {before - bytes(), budget_};
+    }
+    size_t budget() const { return budget_; }
+    size_t configured() const { return configured_; }   // the budget asked at construction
+    // B4 (6.2 step 2): the bytes no eviction frees - the parked conversations that hold a pinned shared prefix
+    size_t pinned_bytes() const {
+        size_t n = 0;
+        for (const auto& e : entries_) if (e.pinned()) n += e.bytes();
+        return n;
+    }
+#endif
 
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
@@ -351,6 +388,9 @@ private:
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     ConversationKvReuse reuse_;
+#if defined(STRATA_GPU_METAL)
+    size_t configured_ = budget_;   // budget_ is initialized first (declared first)
+#endif
 };
 
 } // namespace strata::core

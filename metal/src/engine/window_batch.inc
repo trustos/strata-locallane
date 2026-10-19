@@ -123,7 +123,10 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     const SlotFit f = cc_yield ? cy.f : slots_fit(am, stream_, wrapped, (double) per, want);
     const int rule = f.n;
     const int fit = forced ? want : rule;
-    const int made = fit < 2 ? 0 : fit;
+    // B2 (METAL_ELASTIC_B_SPEC.md 3, 4, 8): with STRATA_METAL_SLOTS_ELASTIC=1 the table keeps every slot asked; the rule's
+    // slots are made now (any number, 0 or 1 too) and the driver adds the others at admission when there is room
+    const bool elastic = env_is("STRATA_METAL_SLOTS_ELASTIC", "1") && want >= 2;
+    const int made = fit < 2 && !elastic ? 0 : fit;
     // 5. every term, at the number asked: resident (wrapped) and anonymous sums, each against its cap
     const double slots_b = want * (double) per;
     std::string terms;
@@ -156,7 +159,7 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     }
     std::string note;
     if (forced) note = " (forced: STRATA_METAL_SLOTS_FORCE=1)";
-    else if (fit == 1) note = " (the rule allows 1; fewer than 2: none)";
+    else if (fit == 1) note = elastic ? " (the rule allows 1)" : " (the rule allows 1; fewer than 2: none)";
     else if (fit < want) note = " (the rule allows " + std::to_string(fit) + ")";
     std::fprintf(stderr, "strata metal: batch slots: %d of %d fit (%.3f GB each at %lld cells)%s; %s [%s; allocated %.2f GB, process "
                          "%.2f GB, wrapped %.2f GB, RAM %.1f GB, GPU working set %.1f GB, available %.1f GB]\n",
@@ -208,11 +211,12 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
         why += cy.room - mx8_got >= cy.budget ? ", the whole cache fits" : cy.room - mx8_got < cy.floor ? ", under the floor: the cache keeps its floor"
                                                                   : mx8_got > 0 ? ", the rest to the cache" : ", all of it to the cache";
         std::fprintf(stderr, "strata metal: batch slots: the conversation cache gives way (STRATA_METAL_CC_YIELD=1): %d slots made, conversation "
-                             "cache %lld of %lld MiB (floor %lld MiB); why: %s\n", fit < 2 ? 0 : fit, (long long) given_mib,
+                             "cache %lld of %lld MiB (floor %lld MiB); why: %s\n", made, (long long) given_mib,
                      (long long) asked_mib, (long long) (cy.floor / 1048576.0 + 0.5), why.c_str());
     }
-    // 4. fewer than 2: nothing allocated, no owner kept (the Metal buffers measured again against the reading)
-    if (fit < 2) {
+    // 4. fewer than 2: nothing allocated, no owner kept (the Metal buffers measured again against the reading); elastic: the
+    // table all the same, with the 0 or 1 slot the rule allows present
+    if (fit < 2 && !elastic) {
         const double a1 = (double) cx_->allocated();
         char moved[64] = "unchanged";
         if (a1 != am.allocated) std::snprintf(moved, sizeof moved, "%+.0f B since the reading", a1 - am.allocated);
@@ -221,41 +225,14 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     }
     const double t0 = now_ms();
     const double a0 = (double) cx_->allocated();
-    const size_t MAXC = (size_t) max_cells_, MB = MAXC / 4 + 2;
-    auto free_seq = [&](Seq& x) {
-        for (auto* v : {&x.gst, &x.ghist[0], &x.ghist[1], &x.kq, &x.vq, &x.ksc, &x.vsc, &x.tail, &x.dead, &x.pooled})
-            for (auto& b : *v) if (b.handle) cx_->free(b);
-        if (x.pleHist.handle) cx_->free(x.pleHist);
-    };
     for (int q = 1; q <= fit; ++q) {
         auto s = std::make_unique<Seq>();
-        bool ok = true;
-        auto A = [&](size_t bytes) {
-            mtl::Buffer b = cx_->alloc(bytes);   // zeroed; mtl::Context::alloc exits the process when Metal has no memory
-            ok = ok && b.handle != nullptr;
-            return b;
-        };
-        for (int l = 0; l < 48; ++l) {
-            if (l % 4 != 3) {
-                s->gst.push_back(A(kGst));
-                s->ghist[0].push_back(A(kHist));
-                s->ghist[1].push_back(A(kHist));
-            } else {
-                s->kq.push_back(A(MAXC * kCellKV));
-                s->vq.push_back(A(MAXC * kCellKV));
-                s->ksc.push_back(A(MAXC * kCellSc));
-                s->vsc.push_back(A(MAXC * kCellSc));
-                s->tail.push_back(A(kTail));
-                s->dead.push_back(A(kDead));
-                s->pooled.push_back(A(MB * kPooledRow));
-            }
-        }
-        s->pleHist = A(kPleHist);
+        const bool ok = fill_seq(*s, false, 0);
         if (!ok) { free_seq(*s); break; }   // an allocator that returns null: stop at the sequences made
         s->owner = slots[(size_t) q - 1];
         seqs_.push_back(std::move(s));
     }
-    if (seqs_.size() < 2) {
+    if (seqs_.size() < 2 && !elastic) {
         for (auto& x : seqs_) free_seq(*x);
         seqs_.clear();
         std::fprintf(stderr, "strata metal: batch slots: the allocation fell short of 2: none\n");
@@ -272,19 +249,298 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     std::fprintf(stderr, "strata metal: batch slots: %d sequences made (%.2f GB, %.2f GB allocated now) in %.0f ms\n", (int) seqs_.size(),
                  ((double) cx_->allocated() - a0) / gb, (double) cx_->allocated() / gb, now_ms() - t0);
     if (!mx8_pick.empty()) mx8_build(mx8_pick);
+    if (elastic) {
+        // B2: the table is sized to the slots asked (absent: null); the driver adds and retires slots while it serves
+        const int made_n = (int) seqs_.size();
+        elastic_ = true;
+        owners_.assign(slots.begin(), slots.begin() + want);
+        seqs_.resize((size_t) want);   // the slots not made: absent (null)
+        std::fprintf(stderr, "strata metal: batch slots: elastic (STRATA_METAL_SLOTS_ELASTIC=1): a table of %d, %d present, live %.2f GB; "
+                             "slots are added at admission and retired at the driver's ticks\n", want, made_n, (double) cx_->live() / gb);
+    }
     if (selftest_on) {
         const int rc = selftest();
         std::fflush(nullptr);
         std::_Exit(rc);
     }
-    return (int) seqs_.size();
+    return slots_present();
+}
+
+// One slot's buffers, in init_slots' order (36 GDN layers: gst, ghist 0/1; 12 QSA layers: kq, vq, ksc, vsc, tail, dead,
+// pooled; then pleHist).  At start (run_time false) each comes from mtl::Context::alloc, zeroed (it exits the process
+// when Metal has no memory).  At run time (elastic slot_add) each comes from try_alloc without the clear; the first one
+// refused - or the refuse_k-th, the sim file's test refusal - stops the fill (the rest stay empty).  false: a buffer
+// is missing (the caller frees the ones made).
+bool Window::fill_seq(Seq& s, bool run_time, int refuse_k) {
+    const size_t MAXC = (size_t) max_cells_, MB = MAXC / 4 + 2;
+    bool ok = true;
+    int k = 0;
+    auto A = [&](size_t bytes) {
+        if (!run_time) {
+            mtl::Buffer b = cx_->alloc(bytes);   // zeroed; mtl::Context::alloc exits the process when Metal has no memory
+            ok = ok && b.handle != nullptr;
+            return b;
+        }
+        ++k;
+        if (!ok || k == refuse_k) { ok = false; return mtl::Buffer{}; }
+        mtl::Buffer b = cx_->try_alloc(bytes, false);
+        ok = b.handle != nullptr;
+        return b;
+    };
+    for (int l = 0; l < 48; ++l) {
+        if (l % 4 != 3) {
+            s.gst.push_back(A(kGst));
+            s.ghist[0].push_back(A(kHist));
+            s.ghist[1].push_back(A(kHist));
+        } else {
+            s.kq.push_back(A(MAXC * kCellKV));
+            s.vq.push_back(A(MAXC * kCellKV));
+            s.ksc.push_back(A(MAXC * kCellSc));
+            s.vsc.push_back(A(MAXC * kCellSc));
+            s.tail.push_back(A(kTail));
+            s.dead.push_back(A(kDead));
+            s.pooled.push_back(A(MB * kPooledRow));
+        }
+    }
+    s.pleHist = A(kPleHist);
+    return ok;
+}
+
+void Window::free_seq(Seq& x, bool purge) {
+    for (auto* v : {&x.gst, &x.ghist[0], &x.ghist[1], &x.kq, &x.vq, &x.ksc, &x.vsc, &x.tail, &x.dead, &x.pooled})
+        for (auto& b : *v) if (b.handle) { if (purge) cx_->purge(b); cx_->free(b); }
+    if (x.pleHist.handle) { if (purge) cx_->purge(x.pleHist); cx_->free(x.pleHist); }
+}
+
+void Window::zero_seq_state(Seq& s) {
+    auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
+    for (size_t i = 0; i < s.gst.size(); ++i) {
+        zero(s.gst[i], kGst);
+        zero(s.ghist[0][i], kHist);
+        zero(s.ghist[1][i], kHist);
+    }
+    zero(s.pleHist, kPleHist);
+    for (size_t j = 0; j < s.tail.size(); ++j) {
+        zero(s.tail[j], kTail);
+        zero(s.dead[j], kDead);
+    }
+    s.hp = 0;
+}
+
+// B6 (folded into B2): the K/V, scale and pooled pages of a slot added at run time, touched on 4 helper threads (one
+// byte per 16 KB page; the contents are not read before they are written, 3.3).  B1's X3: without it the first window
+// that binds the slot made the whole buffer resident, 12.5 ms over the next window.
+void Window::warm_start(int q) {
+    if (q < 1 || q > MAXT || !present(q) || env_is("STRATA_METAL_SLOTS_WARM", "0")) return;
+    warm_join(q);
+    Seq& s = *seqs_[(size_t) q - 1];
+    std::vector<std::pair<char*, size_t>> bufs;
+    for (auto* v : {&s.kq, &s.vq, &s.ksc, &s.vsc, &s.pooled})
+        for (auto& b : *v) bufs.push_back({(char*) b.ptr, b.bytes});
+    auto w = std::make_unique<Warm>();
+    constexpr int kThreads = 4;
+    w->left = kThreads;
+    w->t0 = now_ms();
+    Warm* wp = w.get();
+    for (int t = 0; t < kThreads; ++t)
+        w->th.emplace_back([bufs, t, wp] {
+            for (size_t i = (size_t) t; i < bufs.size(); i += kThreads) {
+                volatile char* p = bufs[i].first;
+                for (size_t o = 0; o < bufs[i].second; o += 16384) p[o] = 0;
+            }
+            wp->left.fetch_sub(1);
+        });
+    warm_[(size_t) q - 1] = std::move(w);
+}
+
+void Window::warm_join(int q) {
+    if (q == 0) {
+        for (int k = 1; k <= MAXT; ++k) warm_join(k);
+        return;
+    }
+    if (q < 1 || q > MAXT || !warm_[(size_t) q - 1]) return;
+    Warm& w = *warm_[(size_t) q - 1];
+    const bool done = w.left.load() == 0;
+    const double t = now_ms();
+    for (auto& th : w.th) th.join();
+    std::fprintf(stderr, "strata metal: batch slots: slot %d's pages touched (%.0f ms after its add; %s)\n", q - 1, now_ms() - w.t0,
+                 done ? "done before its first use" : ("its first use waited " + std::to_string((int) (now_ms() - t)) + " ms").c_str());
+    warm_[(size_t) q - 1].reset();
+}
+
+double Window::warm_us() const {
+    double us = 0;
+    const double per = (double) seq_bytes_at(max_cells_);
+    for (int k = 0; k < MAXT; ++k)
+        if (warm_[(size_t) k] && warm_[(size_t) k]->left.load() > 0) us += std::max(0.0, per - kSlotStateBytes);
+    return us;
+}
+
+// ---- elastic slots (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md 3.3, 4.5, 5.1)
+namespace {
+constexpr const char* kNotElastic = "metal window: the slots are not elastic (STRATA_METAL_SLOTS_ELASTIC=1)";
+double env_num(const char* name, double dflt) {
+    const char* e = std::getenv(name);
+    return e && *e ? std::atof(e) : dflt;
+}
+// B5 (6.4): macOS's memory-pressure events, registered by window_pressure_watch (the driver, elastic slots only); never
+// freed (its queue may run until the process ends).  Written once on the main thread, before any read.
+PressureSource* g_pressure = nullptr;
+// macOS's memory pressure (kern.memorystatus_vm_pressure_level): 1 normal, 2 warn, 4 critical; 1 when unreadable
+int pressure_level() {
+    int lvl = 0;
+    size_t len = sizeof lvl;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &len, nullptr, 0) != 0 || lvl < 1) return 1;
+    return lvl;
+}
+}  // namespace
+
+int Window::slots_present() const {
+    int k = 0;
+    for (const auto& x : seqs_) k += x != nullptr;
+    return k;
+}
+
+bool Window::owner_absent(const strata::core::SessionState* ss) const {
+    if (!elastic_ || ss == nullptr) return false;
+    for (size_t q = 0; q < owners_.size() && q < seqs_.size(); ++q)
+        if (owners_[q] == ss && !seqs_[q]) return true;
+    return false;
+}
+
+// STRATA_METAL_SLOTS_SIM (test only): lines "keep_gb <x>", "level <1|2|4>", "refuse_alloc <k>"; read again only when the
+// file's inode, size or mtime changed (a missing file: everything unset).  refuse_alloc is taken by the next slot_add.
+void Window::sim_read() {
+    const char* f = std::getenv("STRATA_METAL_SLOTS_SIM");
+    if (f == nullptr || *f == 0) return;
+    struct stat st;
+    if (stat(f, &st) != 0) {
+        if (sim_.size >= 0) std::fprintf(stderr, "strata metal: batch slots: the sim file %s is gone: keep, level and refusals unset\n", f);
+        sim_ = ElasticSim{};
+        return;
+    }
+    const int64_t mt = (int64_t) st.st_mtimespec.tv_sec * 1000000000ll + st.st_mtimespec.tv_nsec;
+    if ((uint64_t) st.st_ino == sim_.ino && (int64_t) st.st_size == sim_.size && mt == sim_.mtime_ns) return;
+    ElasticSim x;
+    x.ino = (uint64_t) st.st_ino;
+    x.size = (int64_t) st.st_size;
+    x.mtime_ns = mt;
+    if (std::FILE* fp = std::fopen(f, "r")) {
+        char line[256], key[64];
+        double v = 0;
+        while (std::fgets(line, sizeof line, fp))
+            if (std::sscanf(line, "%63s %lf", key, &v) == 2) {
+                const std::string k = key;
+                if (k == "keep_gb") x.keep_gb = v;
+                else if (k == "level") x.level = (int) v;
+                else if (k == "refuse_alloc") x.refuse_alloc = (int) v;
+            }
+        std::fclose(fp);
+    }
+    sim_ = x;
+    std::fprintf(stderr, "strata metal: batch slots: the sim file %s: keep_gb %.2f, level %d, refuse_alloc %d\n", f, sim_.keep_gb,
+                 sim_.level, sim_.refuse_alloc);
+}
+
+int Window::slot_add(int q, std::string& err) {
+    if (!elastic_) { err = kNotElastic; return -1; }
+    if (bpending_) { err = kBatchPending; return -1; }
+    if (q < 1 || q > n_slots()) { err = "metal window: slot_add: no slot sequence " + std::to_string(q) + " (1.." + std::to_string(n_slots()) + ")"; return -1; }
+    if (present(q)) { err = "metal window: slot_add: sequence " + std::to_string(q) + " is present"; return -1; }
+    if (owners_[(size_t) q - 1] == nullptr) { err = "metal window: slot_add: sequence " + std::to_string(q) + " has no session"; return -1; }
+    sim_read();
+    const int refuse = sim_.refuse_alloc;
+    sim_.refuse_alloc = 0;   // once
+    const double gb = 1e9, t0 = now_ms();
+    const uint64_t live0 = cx_->live(), per = seq_bytes_at(max_cells_);
+    auto s = std::make_unique<Seq>();
+    if (!fill_seq(*s, true, refuse)) {
+        free_seq(*s);
+        refused_ms_ = now_ms();
+        const bool moved = cx_->live() != live0;
+        if (!refusing_)
+            std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d): Metal refused its memory (%.3f GB)%s; present %d of %d, "
+                                 "live %.2f GB%s; no add for %.0f s\n", q - 1, q, per / gb, refuse > 0 ? " (the sim file's refuse_alloc)" : "",
+                         slots_present(), n_slots(), (double) cx_->live() / gb, moved ? " (CHANGED)" : " (unchanged)",
+                         env_num("STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S", 10));
+        refusing_ = true;
+        err = "metal window: slot_add: Metal has no memory for sequence " + std::to_string(q);
+        return 0;
+    }
+    refusing_ = false;
+    zero_seq_state(*s);
+    s->owner = owners_[(size_t) q - 1];
+    s->owner->ple_prev[0] = s->owner->ple_prev[1] = -1;
+    s->owner->ple_token = -1;
+    seqs_[(size_t) q - 1] = std::move(s);
+    warm_start(q);
+    std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d) added (%.3f GB, K/V not cleared%s) in %.1f ms; present %d of %d, "
+                         "live %.2f GB\n", q - 1, q, (double) (cx_->live() - live0) / gb, warm_[(size_t) q - 1] ? ", its pages touched on 4 helpers" : "",
+                 now_ms() - t0, slots_present(), n_slots(), (double) cx_->live() / gb);
+    return 1;
+}
+
+int Window::slot_retire(int q, std::string& err, bool purge) {
+    if (!elastic_) { err = kNotElastic; return -1; }
+    if (bpending_) { err = kBatchPending; return -1; }
+    if (q < 1 || q > n_slots()) { err = "metal window: slot_retire: no slot sequence " + std::to_string(q) + " (1.." + std::to_string(n_slots()) + ")"; return -1; }
+    if (!present(q)) { err = "metal window: slot_retire: sequence " + std::to_string(q) + " is absent"; return -1; }
+    const double gb = 1e9;
+    warm_join(q);
+    const uint64_t live0 = cx_->live();
+    free_seq(*seqs_[(size_t) q - 1], purge);   // the command buffers are synchronous: no window holds these buffers now
+    seqs_[(size_t) q - 1].reset();
+    std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d) retired (%.3f GB%s); present %d of %d, live %.2f GB\n", q - 1, q,
+                 (double) (live0 - cx_->live()) / gb, purge ? ", pages purged first" : "", slots_present(), n_slots(), (double) cx_->live() / gb);
+    return 1;
+}
+
+// The run-time reading (5.1): mem_reading, the sim file's keep, the live Metal bytes, macOS's level (or the sim file's,
+// whichever is higher), the refusal back-off, then elastic_plan.  The caller has set the cache's fields, idle and us.
+bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
+    if (!elastic_) { err = kNotElastic; return false; }
+    sim_read();
+    in.m = mem_reading();
+    if (sim_.keep_gb >= 0) in.m.keep_gb = sim_.keep_gb;
+    in.live = (double) cx_->live();
+    in.streamed = stream_;
+    in.wrapped = stream_ ? 0.0 : (double) W_.bytes + (double) Wm_.bytes;
+    if (in.own_out) {   // 20.1: the wrapped pack's own pages out of the file cache (OwnFileCache), from the same counters
+        vm_statistics64_data_t vs;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        static const mach_port_t host = mach_host_self();   // once: each call takes a send right
+        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
+            const double pg = (double) vm_page_size;
+            const bool first = own_cache_.file_base < 0;
+            in.file = (double) vs.external_page_count * pg;
+            in.m.available = own_cache_.avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
+                                              vs.speculative_count * pg, in.file, in.wrapped, in.gpu_busy);
+            in.own = own_cache_.own_file;
+            if (first && own_cache_.file_base >= 0)
+                std::fprintf(stderr, "strata metal: elastic: the reading's base (a window just ran, the pack wired): file-backed "
+                                     "%.2f GB, inactive + speculative %.2f GB; idle readings take the rise above it, at most the "
+                                     "pack's %.2f GB, out of the file cache (20.1)\n", own_cache_.file_base / kGB,
+                             own_cache_.queue_base / kGB, in.wrapped / kGB);
+        }
+    }
+    in.per = (double) seq_bytes_at(max_cells_);
+    in.present = slots_present();
+    in.range = n_slots();
+    in.us += warm_us();   // a slot whose pages are being touched: promised, not all of it in the reading yet
+    in.level = std::max(in.level, std::max(pressure_level(), sim_.level));   // in.level: the caller's (B5's swap-out rule)
+    if (g_pressure) in.level = std::max(in.level, g_pressure->level.load(std::memory_order_relaxed));   // B5: the last event's
+    in.backoff = refused_ms_ >= 0 && now_ms() - refused_ms_ < 1000.0 * env_num("STRATA_METAL_SLOTS_REFUSAL_BACKOFF_S", 10);
+    in.add_hyst = env_num("STRATA_METAL_SLOTS_ADD_HYST_GB", 1.0) * kGB;
+    in.retire_hyst = env_num("STRATA_METAL_SLOTS_RETIRE_HYST_GB", 1.0) * kGB;
+    plan = elastic_plan(in);
+    return true;
 }
 
 int Window::seq_of(const strata::core::SessionState* ss) const {
     if (ss == nullptr) return -1;
     if (ss == ss_) return 0;
     for (size_t q = 0; q < seqs_.size(); ++q)
-        if (seqs_[q]->owner == ss) return (int) q + 1;
+        if (seqs_[q] && seqs_[q]->owner == ss) return (int) q + 1;
     return -1;
 }
 
@@ -302,12 +558,14 @@ void Window::flush_fold() {
 bool Window::seq_copy(int from, int to, int64_t upto, bool state, std::string& err) {
     if (bpending_) { err = kBatchPending; return false; }
     const int n = n_slots();
-    if (from < 0 || from > n || to < 0 || to > n || from == to) {
+    if (!seq_ok(from) || !seq_ok(to) || from == to) {
         err = "metal window: seq_copy from " + std::to_string(from) + " to " + std::to_string(to) + ": no such pair (" +
               std::to_string(n) + " slots)";
         return false;
     }
     if (upto < 0 || upto >= max_cells_) { err = "metal window: seq_copy: " + std::to_string(upto) + " cells is out of range"; return false; }
+    warm_join(from);
+    warm_join(to);
     if (from == 0 || (to == 0 && !state)) flush_fold();   // the state the copy reads (or keeps) is the folded one
     else if (to == 0) pend_fold_ = 0;                     // replaced: the pending fold is dropped
     const SeqView a = view(from), b = view(to);
@@ -344,23 +602,12 @@ bool Window::seq_copy(int from, int to, int64_t upto, bool state, std::string& e
 
 bool Window::seq_reset(int q, std::string& err) {
     if (bpending_) { err = kBatchPending; return false; }
-    if (q < 0 || q > n_slots()) { err = "metal window: seq_reset: no sequence " + std::to_string(q); return false; }
+    if (!seq_ok(q)) { err = "metal window: seq_reset: no sequence " + std::to_string(q); return false; }
+    warm_join(q);
     if (q == 0) {
         reset();
     } else {
-        Seq& s = *seqs_[(size_t) q - 1];
-        auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
-        for (size_t i = 0; i < s.gst.size(); ++i) {
-            zero(s.gst[i], kGst);
-            zero(s.ghist[0][i], kHist);
-            zero(s.ghist[1][i], kHist);
-        }
-        zero(s.pleHist, kPleHist);
-        for (size_t j = 0; j < s.tail.size(); ++j) {
-            zero(s.tail[j], kTail);
-            zero(s.dead[j], kDead);
-        }
-        s.hp = 0;
+        zero_seq_state(*seqs_[(size_t) q - 1]);
     }
     strata::core::SessionState* o = view(q).owner;
     o->ple_prev[0] = o->ple_prev[1] = -1;
@@ -370,8 +617,9 @@ bool Window::seq_reset(int q, std::string& err) {
 
 bool Window::seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c, std::string& err) {
     if (bpending_) { err = kBatchPending; return false; }
-    if (q < 0 || q > n_slots()) { err = "metal window: seq_checkpoint_save: no sequence " + std::to_string(q); return false; }
+    if (!seq_ok(q)) { err = "metal window: seq_checkpoint_save: no sequence " + std::to_string(q); return false; }
     if (q == 0) return checkpoint_save(c, err);
+    warm_join(q);
     const SeqView v = view(q);
     const int h = *v.hp;
     c.gdn.resize(v.gst->size() * (kGst + kHist));
@@ -392,8 +640,9 @@ bool Window::seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c,
 
 bool Window::seq_checkpoint_restore(int q, const strata::core::ConversationCheckpoint& c, std::string& err) {
     if (bpending_) { err = kBatchPending; return false; }
-    if (q < 0 || q > n_slots()) { err = "metal window: seq_checkpoint_restore: no sequence " + std::to_string(q); return false; }
+    if (!seq_ok(q)) { err = "metal window: seq_checkpoint_restore: no sequence " + std::to_string(q); return false; }
     if (q == 0) return checkpoint_restore(c, err);
+    warm_join(q);
     const SeqView v = view(q);
     if (c.gdn.size() != v.gst->size() * (kGst + kHist) || c.ple.size() != kPleHist || c.tails.size() != v.tail->size() * kCkptTail ||
         c.dead.size() != v.dead->size() * kDead || c.block_pos.size() != v.tail->size() * kCkptBlockPos) {
@@ -429,6 +678,7 @@ int Window::kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& 
         return 1;
     }
     for (int q = 0; q <= n_slots(); ++q) {
+        if (!seq_ok(q)) continue;   // an absent slot (elastic): nothing behind it
         const SeqView v = view(q);
         const strata::core::SessionState* o = v.owner;
         if (o == nullptr || o->qsa_states == nullptr || o->qsa_alloc <= 0) continue;
@@ -437,6 +687,7 @@ int Window::kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& 
         const size_t k = (size_t) (st - o->qsa_states);   // the global QSA ordinal: the window's QSA layer k
         if (k >= v.kq->size()) { err = "metal window: QSA state " + std::to_string(k) + " is past the window's layers"; return -1; }
         if (bpending_) { err = kBatchPending; return -1; }
+        warm_join(q);
         out = WindowKv{(*v.kq)[k].ptr, (*v.vq)[k].ptr, (*v.ksc)[k].ptr, (*v.vsc)[k].ptr, (*v.pooled)[k].ptr, max_cells_,
                        (int64_t) MB};
         return 1;
@@ -729,7 +980,7 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
     const int64_t n_embd_rows = (int64_t) te.shape[1];
     for (int s = 0; s < S; ++s) {
         const int q = sq[s];
-        if (q < 0 || q > n_slots()) { err = "metal window: batch row " + std::to_string(s) + ": no sequence " + std::to_string(q); return false; }
+        if (!seq_ok(q)) { err = "metal window: batch row " + std::to_string(s) + ": no sequence " + std::to_string(q); return false; }
         for (int j = 0; j < s; ++j)
             if (sq[j] == q) { err = "metal window: sequence " + std::to_string(q) + " is in the batch twice"; return false; }
         if (ps[s] < 0 || ps[s] + 2 >= max_cells_) {   // as run(): pos0 + T + 1 < max_cells_
@@ -739,6 +990,7 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
         if (tk[s] < 0 || tk[s] >= n_embd_rows) { err = "metal window: batch row " + std::to_string(s) + ": token out of range"; return false; }
         if (q == 0 && mrope_on()) { err = "metal window: sequence 0 reads pictures (M-RoPE): not batched"; return false; }
     }
+    for (int s = 0; s < S; ++s) warm_join(sq[s]);   // B6: a slot just added, its pages touched before the GPU binds them
     if (rb_[0].gst.size() != 36 || rb_[MAXT - 1].pooled.size() != 12) {   // sized once by init_slots, never resized
         err = "metal window: the batch row bindings are not set";
         return false;
@@ -965,7 +1217,9 @@ int Window::selftest() {
         return c;
     };
     std::string err;
-    const int n = n_slots();
+    // the slots present at the front (every slot without the switch; elastic, B1: the ones init_slots made)
+    int n = n_slots();
+    if (elastic_) { n = 0; while (n < n_slots() && present(n + 1)) ++n; }
     // A no-head window's commit leaves its fold pending only with the lazy fold on and STRATA_METAL_PARTIAL off: with
     // STRATA_METAL_LAZY_FOLD=0 commit folds at once, and a partial window commits every row in its step (commit: nf 0).
     // Then the checks that a fold is pending are skipped (logged); every other check holds in each mode (the batch part's
@@ -981,8 +1235,10 @@ int Window::selftest() {
         std::fprintf(stderr, "strata metal: self-test: skip \"%s\": %s leaves no fold pending\n", what.c_str(), fold_mode.c_str());
         return ok(cond && pend_fold_ == 0, what.substr(0, what.find(':') + 1) + " the step ran, no fold pending (" + fold_mode + ")");
     };
-    std::fprintf(stderr, "strata metal: self-test (W1 + W2): %d slots, %lld cells, %s, %s, hp_ %d\n", n, (long long) max_cells_,
-                 stream_ ? "streamed" : "wrapped", fold_mode.c_str(), hp_);
+    std::fprintf(stderr, "strata metal: self-test (W1 + W2%s): %d slots, %lld cells, %s, %s, hp_ %d\n", elastic_ ? " + X" : "", n,
+                 (long long) max_cells_, stream_ ? "streamed" : "wrapped", fold_mode.c_str(), hp_);
+    if (elastic_)
+        std::fprintf(stderr, "strata metal: self-test: elastic slots: a table of %d, %d present\n", n_slots(), slots_present());
     if (n < 2) { ok(false, "at least 2 slots"); return 3; }
     const int64_t L = 2040;   // the prompt: a decode from it crosses the 2051-cell selection threshold
     const int ND = 16;
@@ -1230,7 +1486,8 @@ int Window::selftest() {
         r = r && init_slots(again, e) == -1;
         ok(r && state_hash(0) == h0 && state_hash(1) == h1, "L: bad sequences, cell counts, checkpoint sizes and a second init_slots "
                                                             "fail and change nothing (last: " + e + ")");
-        bool own = seq_of(ss_) == 0 && seq_of(nullptr) == -1 && window_seq_of(ss_) == 0 && window_slots() == n;
+        bool own = seq_of(ss_) == 0 && seq_of(nullptr) == -1 && window_seq_of(ss_) == 0 && window_slots() == n_slots() &&
+                   window_slots_present() == n;
         for (int q = 1; q <= n; ++q) own = own && seq_of(seqs_[(size_t) q - 1]->owner) == q && window_seq_of(seqs_[(size_t) q - 1]->owner) == q;
         ok(own, "L: seq_of / window_seq_of: main 0, slot owners 1.." + std::to_string(n) + ", others -1");
     }
@@ -1280,7 +1537,8 @@ int Window::selftest() {
     // and its logits row (FNV-1a over the n_vocab floats) must equal the solo T=1 reference's at the same step.
     const double t_w2 = now_ms();
     const int Pn = n / 2;    // prompts: slot i + 1 holds prompt i, slot Pn + i + 1 its twin
-    const int NREF = 80;     // reference steps per prompt (5.2's 56, then the S = n and S = 3, 5, 6, 7 steps)
+    const int NREF = elastic_ ? 120 : 80;   // reference steps per prompt (5.2's 56, then the S = n and S = 3, 5, 6, 7 steps;
+                                            // elastic: section X's steps after them)
     const size_t vb = (size_t) n_vocab_ * 4;
     std::vector<std::vector<int32_t>> pr((size_t) Pn);
     std::vector<int64_t> plen((size_t) Pn);
@@ -1580,6 +1838,316 @@ int Window::selftest() {
             ok(d.empty(), "8c: S=" + std::to_string(S) + " [" + list(rows) + "], 3 windows: equal the reference" + (d.empty() ? "" : ": " + d));
         }
     }
+    // ================================================================================================ X: elastic
+    // slots (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md 13.2): retire, no running row cut, add back
+    // (no K/V clear), admission into the new slot, NaN-filled K/V, the ledger on the device, Metal refusing, errors.
+    // Run before 9's timings (which overwrite every sequence's state); every slot is present again at the end.
+    if (elastic_) {
+        const double t_x = now_ms();
+        const uint64_t per = seq_bytes_at(max_cells_);
+        if (n < 4 || Pn < 2 || n != 2 * Pn) {
+            ok(false, "X: at least 4 slots present (" + std::to_string(n) + ")");
+            return 3;
+        }
+        // the sim file (test only): written by rename so that each version is a new inode
+        const bool sim_set = std::getenv("STRATA_METAL_SLOTS_SIM") != nullptr;
+        const std::string sim_path = sim_set ? std::getenv("STRATA_METAL_SLOTS_SIM")
+                                             : (std::filesystem::temp_directory_path() / ("strata-elastic-sim-" + std::to_string(getpid()))).string();
+        if (!sim_set) setenv("STRATA_METAL_SLOTS_SIM", sim_path.c_str(), 1);
+        auto sim_write = [&](const std::string& body) {
+            const std::string tmp = sim_path + ".tmp";
+            if (std::FILE* f = std::fopen(tmp.c_str(), "w")) {
+                std::fputs(body.c_str(), f);
+                std::fclose(f);
+                std::rename(tmp.c_str(), sim_path.c_str());
+            }
+        };
+        auto foot = [&](double& avail) { const ArenaMem m = mem_reading(); avail = m.available; return m.proc_footprint; };
+        auto sleep_s = [](double sec) { std::this_thread::sleep_for(std::chrono::milliseconds((int) (sec * 1000))); };
+        auto prompts = [&]() { std::vector<int> r; for (int i = 1; i <= Pn; ++i) r.push_back(i); return r; };
+        // X1. retire slot n (an idle twin)
+        {
+            const int q = n;
+            strata::core::SessionState* o = view(q).owner;
+            WindowKv kv{};
+            std::string e;
+            const strata::core::QsaState* st = o->qsa_states && o->qsa_alloc > 0 ? o->qsa_states + o->qsa_ord0 : nullptr;
+            const bool kv_before = st == nullptr || kv_of(st, kv, e) == 1;
+            const uint64_t h0 = state_hash(0), h1 = state_hash(1), live0 = cx_->live();
+            double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            const double f0 = foot(a0);
+            const int r = slot_retire(q, e);
+            const double f1 = foot(a1);
+            sleep_s(1.0);
+            const double f2 = foot(a2);
+            sleep_s(2.0);
+            const double f3 = foot(a3);
+            bool g = r == 1 && live0 - cx_->live() == per && !present(q) && seq_of(o) == -1 && owner_absent(o) && !owner_absent(ss_) &&
+                     !owner_absent(view(1).owner);
+            int sq[1] = {q};
+            int32_t tk[1] = {px0[0]}, oo[MAXT];
+            int64_t ps[1] = {10};
+            strata::core::ConversationCheckpoint cc;
+            g = g && !run_batch(sq, 1, tk, ps, oo, e) && !bpending_ && !seq_copy(0, q, 10, true, e) && !seq_copy(q, 0, 10, true, e) &&
+                !seq_copy(1, q, 10, false, e) && !seq_reset(q, e) && !seq_checkpoint_save(q, cc, e) && !seq_checkpoint_restore(q, cs, e);
+            const bool kv_after = st == nullptr || kv_of(st, kv, e) == 0;
+            ok(g && kv_before && kv_after && state_hash(0) == h0 && state_hash(1) == h1,
+               "X1: slot_retire(" + std::to_string(q) + "): live() down by exactly " + std::to_string(per) + " B, absent, seq_of -1, "
+               "owner_absent (window_seq_of would abort), run_batch / seq_copy / seq_copy_kv / seq_reset / seq_checkpoint_save/restore "
+               "refuse, kv_of finds nothing" + (st ? "" : " (no QSA states: kv_of not checked)") + ", nothing else changes (last: " + e + ")");
+            std::fprintf(stderr, "strata metal: self-test: X1: footprint %.2f -> %.2f GB at once -> %.2f GB 1 s later -> %.2f GB 3 s later; "
+                                 "available %.2f -> %.2f -> %.2f -> %.2f GB (%s)\n", f0 / gb, f1 / gb, f2 / gb, f3 / gb, a0 / gb, a1 / gb,
+                         a2 / gb, a3 / gb,
+                         a1 - a0 > 0.5 * per ? "the memory leaves at once" : a2 - a0 > 0.5 * per ? "available lags, back within 1 s"
+                                                                     : a3 - a0 > 0.5 * per ? "available lags, back within 3 s" : "available lags past 3 s");
+        }
+        // X2. no running row cut: the prompts' slots and the twins but the last two run; slot n - 1 (idle) retires between
+        {
+            std::vector<int> rows = prompts();
+            for (int q = Pn + 1; q <= n - 2; ++q) rows.push_back(q);
+            std::string e;
+            d = bsteps(rows, 3);
+            double a0 = 0, a1 = 0, a2 = 0;
+            const double f0 = foot(a0);
+            const int r = d.empty() ? slot_retire(n - 1, e, true) : -1;   // against X1's plain free: the pages purged first
+            const double f1 = foot(a1);
+            const std::string d2 = d.empty() ? bsteps(rows, 1) : "";
+            sleep_s(1.0);
+            const double f2 = foot(a2);
+            const std::string d3 = d2.empty() ? bsteps(rows, 2) : "";
+            std::fprintf(stderr, "strata metal: self-test: X2: a retire with the pages purged first: footprint %.2f -> %.2f GB at once -> %.2f GB "
+                                 "1 s later; available %.2f -> %.2f -> %.2f GB\n", f0 / gb, f1 / gb, f2 / gb, a0 / gb, a1 / gb, a2 / gb);
+            ok(d.empty() && r == 1 && d2.empty() && d3.empty() && !present(n - 1),
+               "X2: S=" + std::to_string(rows.size()) + " [" + list(rows) + "], 3 windows, slot_retire(" + std::to_string(n - 1) +
+                   ") between (pages purged), 3 more: every row's token and logits equal the reference" + (d.empty() ? "" : ": " + d) +
+                   (d2.empty() ? "" : ": " + d2) + (d3.empty() ? "" : ": " + d3) +
+                   (r == 1 ? "" : " (retire: " + e + ")"));
+        }
+        // X3. add slot n back: try_alloc, the state zeroed, the K/V not cleared
+        const int src = Pn >= 3 ? 3 : 1;   // the 2040-token prompt: its decode crosses the 2051-cell selection threshold
+        double add_ms = 0, foot_add = 0, avail_add = 0;
+        {
+            std::string e;
+            const uint64_t live0 = cx_->live(), h0 = state_hash(0), h1 = state_hash(1);
+            const double t = now_ms();
+            const int r = slot_add(n, e);
+            add_ms = now_ms() - t;
+            foot_add = foot(avail_add);
+            ok(r == 1 && present(n) && cx_->live() - live0 == per && zero_state(n) && seq_of(owners_[(size_t) n - 1]) == n &&
+                   !owner_absent(owners_[(size_t) n - 1]) && state_hash(0) == h0 && state_hash(1) == h1,
+               "X3: slot_add(" + std::to_string(n) + ") = " + std::to_string(r) + ": live() up by " + std::to_string(per) +
+                   " B, the state as a freshly zeroed sequence's, the owner back, nothing else changes" + (r == 1 ? "" : ": " + e));
+            tp[(size_t) n] = -1;
+        }
+        // X4. admission into the re-added slot: seq_copy(prompt slot -> n), then n decodes beside the prompts' slots
+        {
+            const std::vector<int> base = prompts();
+            std::vector<int> rows = base;
+            rows.push_back(n);
+            d = bstep(base, true);   // the window before (no slot n)
+            const double ms_before = bms_;
+            const int64_t upto = plen[(size_t) tp[(size_t) src]] + ts[(size_t) src];
+            const bool cp = seq_copy(src, n, upto, true, err);
+            tp[(size_t) n] = tp[(size_t) src];
+            ts[(size_t) n] = ts[(size_t) src];
+            const std::string d1 = cp ? bstep(rows, true) : "seq_copy: " + err;
+            const double ms_first = bms_;
+            double av = 0;
+            const double foot_first = foot(av);
+            const std::string d2 = d1.empty() ? bsteps(rows, 3) : "";
+            const double ms_next = bms_;
+            ok(d.empty() && cp && d1.empty() && d2.empty(),
+               "X4: seq_copy(" + std::to_string(src) + " -> " + std::to_string(n) + ", " + std::to_string(upto) + " cells), then S=" +
+                   std::to_string(rows.size()) + " [" + list(rows) + "], 4 windows: slot " + std::to_string(n) + " equals prompt " +
+                   std::to_string(tp[(size_t) src]) + "'s reference, every other row too" + (d.empty() ? "" : ": " + d) + (d1.empty() ? "" : ": " + d1) +
+                   (d2.empty() ? "" : ": " + d2));
+            std::fprintf(stderr, "strata metal: self-test: X3: the add %.1f ms (the start's alloc clears: about 82 ms a slot), footprint "
+                                 "%.2f GB after it, %.2f GB after the first window that binds it; that window %.2f ms (S=%d) vs the one before "
+                                 "%.2f ms (S=%d) and the next %.2f ms (S=%d): %s\n", add_ms, foot_add / gb, foot_first / gb, ms_first,
+                         (int) rows.size(), ms_before, (int) base.size(), ms_next, (int) rows.size(),
+                         ms_first - ms_next > 10.0 ? "the first window STALLS (> 10 ms over the next: B6 touches the pages)" : "no stall (within 10 ms of the next)");
+        }
+        // X5. as X4 into slot n - 1 (retired in X2), its K/V, scales and pooled rows filled with 0xFF (NaN as fp16 and as f32)
+        {
+            std::string e;
+            const int q = n - 1;
+            const int r = slot_add(q, e);
+            if (r == 1) {
+                warm_join(q);   // the helpers write the pages the 0xFF fill writes
+                Seq& sq = *seqs_[(size_t) q - 1];
+                const size_t MAXC = (size_t) max_cells_, MB = MAXC / 4 + 2;
+                for (size_t j = 0; j < sq.kq.size(); ++j) {
+                    std::memset(sq.kq[j].ptr, 0xFF, MAXC * kCellKV);
+                    std::memset(sq.vq[j].ptr, 0xFF, MAXC * kCellKV);
+                    std::memset(sq.ksc[j].ptr, 0xFF, MAXC * kCellSc);
+                    std::memset(sq.vsc[j].ptr, 0xFF, MAXC * kCellSc);
+                    std::memset(sq.pooled[j].ptr, 0xFF, MB * kPooledRow);
+                }
+            }
+            const int64_t upto = plen[(size_t) tp[(size_t) src]] + ts[(size_t) src];
+            const bool cp = r == 1 && seq_copy(src, q, upto, true, err);
+            tp[(size_t) q] = cp ? tp[(size_t) src] : -1;
+            ts[(size_t) q] = ts[(size_t) src];
+            std::vector<int> rows = prompts();
+            rows.push_back(n);
+            rows.push_back(q);
+            d = cp ? bsteps(rows, 4) : "add / seq_copy: " + e + err;
+            ok(cp && d.empty(), "X5: slot_add(" + std::to_string(q) + "), its K/V, scales and pooled rows 0xFF, seq_copy(" + std::to_string(src) +
+                                    " -> " + std::to_string(q) + ", " + std::to_string(upto) + " cells), S=" + std::to_string(rows.size()) + " [" +
+                                    list(rows) + "], 4 windows: equal the reference (no clear needed)" + (d.empty() ? "" : ": " + d));
+        }
+        // X7. Metal refusing: the first buffer, then the 100th (the 99 made are given back); nothing changes either time
+        {
+            std::string e;
+            const int q = n;
+            const int r0 = slot_retire(q, e);
+            const uint64_t live0 = cx_->live(), h0 = state_hash(0), h1 = state_hash(1);
+            sim_write("refuse_alloc 1\n");
+            const int r1 = slot_add(q, e);
+            const bool same1 = !present(q) && cx_->live() == live0;
+            sim_write("refuse_alloc 100\n");
+            const int r2 = slot_add(q, e);
+            const bool same2 = !present(q) && cx_->live() == live0;
+            ElasticIn in;
+            ElasticPlan pl;
+            const bool room = slot_room(in, pl, e);
+            sim_write("keep_gb -1\n");
+            const int r3 = slot_add(q, e);   // the back-off is the ledger's (addable 0); slot_add itself makes the slot
+            tp[(size_t) q] = -1;
+            refused_ms_ = -1;   // the back-off ends here for the rest of the test (X6 reads addable)
+            ok(r0 == 1 && r1 == 0 && same1 && r2 == 0 && same2 && room && in.backoff && pl.addable == 0 && r3 == 1 && zero_state(q) &&
+                   state_hash(0) == h0 && state_hash(1) == h1,
+               "X7: refuse_alloc 1 and 100: slot_add 0, the slot absent, live() unchanged; the ledger's back-off (addable 0); then "
+               "slot_add 1; nothing else changes");
+        }
+        // X8. programming errors: -1 and nothing changes
+        {
+            std::string e;
+            const uint64_t live0 = cx_->live(), h0 = state_hash(0), h1 = state_hash(1);
+            const int pres = slots_present();
+            bool g = slot_add(1, e) == -1 && slot_add(0, e) == -1 && slot_add(n_slots() + 1, e) == -1 && slot_add(-1, e) == -1 &&
+                     slot_retire(0, e) == -1 && slot_retire(n_slots() + 1, e) == -1;
+            const int r = slot_retire(n, e);
+            g = g && r == 1 && slot_retire(n, e) == -1;   // absent now
+            bpending_ = true;
+            g = g && slot_add(n, e) == -1 && e == kBatchPending && slot_retire(1, e) == -1 && e == kBatchPending;
+            bpending_ = false;
+            g = g && slot_add(n, e) == 1;
+            tp[(size_t) n] = -1;
+            ok(g && slots_present() == pres && cx_->live() == live0 && state_hash(0) == h0 && state_hash(1) == h1,
+               "X8: slot_add of a present slot, of 0, -1 and past the range, slot_retire of 0, past the range and of an absent slot, both "
+               "while a batch window is pending: -1, nothing changes");
+        }
+        // X6. the ledger on the device: a pretended keep that asks for 2 retires; the gate; the retires one per reading;
+        // the keep put back: the room for them again; added back
+        {
+            std::string e;
+            std::vector<int> idle_q;
+            for (int q = n; q > Pn; --q) idle_q.push_back(q);   // the twins, the highest first
+            auto plan_eq = [](const ElasticPlan& a, const ElasticPlan& b) {
+                return a.free == b.free && a.slack == b.slack && a.room == b.room && a.addable == b.addable && a.budget_to == b.budget_to &&
+                       a.deficit == b.deficit && a.warn == b.warn && a.retire == b.retire && a.retire_need == b.retire_need && a.bind == b.bind &&
+                       a.nothing_left == b.nothing_left && a.grow_to == b.grow_to;
+            };
+            // Us: slot n was made again in X8 and only its state written (its K/V untouched); the other slots were cleared
+            // at start (alloc), filled (X5) or copied into
+            auto read_room = [&](int idle, ElasticIn& in, ElasticPlan& pl) {
+                in = ElasticIn{};
+                in.idle = idle;
+                in.us = present(n) ? elastic_untouched((double) per, 0) : 0.0;
+                return slot_room(in, pl, e);
+            };
+            auto line = [&](const char* what, const ElasticIn& in, const ElasticPlan& pl) {
+                std::fprintf(stderr, "strata metal: self-test: X6: %s: available %.2f, keep %.2f, live %.2f GB, %d present, idle %d, level %d: free "
+                                     "%.2f (%s) slack %.2f room %.2f GB, addable %d, deficit %d, retire %d of %d\n", what, in.m.available / gb,
+                             arena_keep(in.m) / gb, in.live / gb, in.present, in.idle, in.level, pl.free / gb,
+                             pl.bind == 0 ? "RAM" : pl.bind == 1 ? "anonymous" : "resident", pl.slack / gb, pl.room / gb, pl.addable, pl.deficit,
+                             pl.retire, pl.retire_need);
+            };
+            ElasticIn in0, in1, in2;
+            ElasticPlan p0, p1, p2;
+            bool g = read_room((int) idle_q.size(), in0, p0);
+            line("the real reading", in0, p0);
+            g = g && plan_eq(p0, elastic_plan(in0)) && in0.live == (double) cx_->live() && in0.present == n && in0.range == n_slots() &&
+                in0.per == (double) per && in0.m.keep_gb < 0;
+            // the keep that puts the RAM term 1 GB + 1.5 slots under 0 for a reading taken just before (2 retires asked):
+            // pinned again before the gate's second reading, because macOS's available moves by GBs within a second
+            // (the first run of this test: 44.6 to 72.5 GB around this step)
+            double keep_x = 0;
+            char body[64] = "";
+            auto pin = [&]() {
+                const ArenaMem m = mem_reading();
+                const double us = present(n) ? elastic_untouched((double) per, 0) : 0.0;
+                keep_x = m.available - arena_ple_reserve(m) - 1.0 * kGB - us + 1.0 * kGB + 1.5 * (double) per;
+                std::snprintf(body, sizeof body, "keep_gb %.6f\n", keep_x / gb);
+                sim_write(body);
+            };
+            ElasticGate gate;
+            pin();
+            g = g && read_room((int) idle_q.size(), in1, p1);
+            line("the pretended keep", in1, p1);
+            const double t1 = now_ms() / 1000.0;
+            const bool first = gate.feed(p1, t1);
+            sleep_s(1.05);
+            pin();
+            g = g && read_room((int) idle_q.size(), in2, p2);
+            line("the pretended keep, 1 s later", in2, p2);
+            const bool open = gate.feed(p2, now_ms() / 1000.0);
+            const int need = p2.retire_need;
+            // the RAM term binds unless the pretended keep (about available + 1 GB) also lowers a cap below it (a reading of more
+            // than about 85 GB available): then more retires are asked, at most the idle ones
+            ok(g && plan_eq(p1, elastic_plan(in1)) && plan_eq(p2, elastic_plan(in2)) && std::fabs(in2.m.keep_gb * gb - keep_x) < 1e4 &&
+                   p1.deficit && p1.retire == 1 &&
+                   (p1.bind == 0 ? p1.retire_need == 2 : p1.retire_need >= 2) && !first && open && need >= 1 && p1.addable == 0,
+               "X6: slot_room = elastic_plan on its reading; the sim keep " + std::to_string(keep_x / gb) + " GB: a deficit, " +
+                   std::to_string(p1.retire_need) + " retires asked (2 with the RAM term binding), the gate closed on the first reading and "
+                   "open 1 s later" + (g ? "" : ": " + e));
+            // the retires the plan asked for, one per reading (the keep as pinned last); what each reading after a retire sees
+            // is logged: whether the memory shows in available at once (X1)
+            int retired = 0;
+            ElasticPlan pk = p2;
+            ElasticIn ik = in2;
+            bool rg = true;
+            while (retired < need && retired < (int) idle_q.size()) {
+                const uint64_t lv = cx_->live();
+                const int q = idle_q[(size_t) retired];
+                rg = rg && slot_retire(q, e) == 1 && lv - cx_->live() == per;
+                ++retired;
+                rg = rg && read_room((int) idle_q.size() - retired, ik, pk);
+                line(("after retire " + std::to_string(retired)).c_str(), ik, pk);
+            }
+            ok(rg && retired == need && retired >= 1 && slots_present() == n - retired,
+               "X6: " + std::to_string(retired) + " idle slot(s) retired, one per reading, live() down by a slot each");
+            // the keep put back: the room for them again (when the real reading had room before), then added back
+            sim_write("keep_gb -1\n");
+            ElasticIn ib;
+            ElasticPlan pb;
+            bool bg = read_room((int) idle_q.size() - retired, ib, pb);
+            for (int w = 0; bg && pb.addable < retired && w < 30; ++w) {   // up to 3 s for the memory to show in the reading
+                sleep_s(0.1);
+                bg = read_room((int) idle_q.size() - retired, ib, pb);
+            }
+            line("the keep put back", ib, pb);
+            if (p0.room >= ib.add_hyst + 0.25 * kGB) {
+                ok(bg && pb.addable >= retired && plan_eq(pb, elastic_plan(ib)), "X6: the keep put back: addable " + std::to_string(pb.addable) +
+                                                                                     " >= the " + std::to_string(retired) + " retired");
+            } else {
+                std::fprintf(stderr, "strata metal: self-test: X6: skip \"addable >= retired\": the real reading had %.2f GB of room before "
+                                     "(under a slot's hysteresis + 0.25)\n", p0.room / gb);
+            }
+            bool ag = true;
+            for (int k = 0; k < retired; ++k) {
+                const int q = idle_q[(size_t) k];
+                ag = ag && slot_add(q, e) == 1;
+                tp[(size_t) q] = -1;
+            }
+            ok(ag && slots_present() == n, "X6: added back: " + std::to_string(slots_present()) + " present" + (ag ? "" : ": " + e));
+        }
+        std::remove(sim_path.c_str());
+        if (!sim_set) unsetenv("STRATA_METAL_SLOTS_SIM");
+        sim_read();   // the file gone: everything unset
+        std::fprintf(stderr, "strata metal: self-test: X (elastic slots) %.1f s\n", (now_ms() - t_x) / 1000.0);
+    }
     const double check_s = (now_ms() - t_w2) / 1000.0;
     // 9. timings at short contexts (under 2K cells): one sequence's state (prompt 3 of 777 tokens when there are 4)
     // copied into every sequence; windows of S = 1, 2, 4, 8 rows and solo T = 1, the median of 20 after 4 warm-ups
@@ -1649,8 +2217,8 @@ int Window::selftest() {
     }
     std::fprintf(stderr, "strata metal: self-test: the W2 checks %.1f s, all %.1f s\n", check_s, (now_ms() - t_w2) / 1000.0);
     const std::string skips = skipped ? ": " + std::to_string(skipped) + " pending-fold checks skipped" : "";
-    std::fprintf(stderr, "strata metal: batch self-test (W1 + W2): %s (%d checks, %d failed; %s%s)\n", fails ? "FAIL" : "PASS", checks,
-                 fails, fold_mode.c_str(), skips.c_str());
+    std::fprintf(stderr, "strata metal: batch self-test (W1 + W2%s): %s (%d checks, %d failed; %s%s)\n", elastic_ ? " + X" : "",
+                 fails ? "FAIL" : "PASS", checks, fails, fold_mode.c_str(), skips.c_str());
     return fails ? 3 : 0;
 }
 
@@ -1670,7 +2238,59 @@ int window_init_slots(void* w, const std::vector<strata::core::SessionState*>& s
 
 int window_slots() { return window_up() ? g_the_window->n_slots() : 0; }
 
-int window_seq_of(const strata::core::SessionState* ss) { return window_up() ? g_the_window->seq_of(ss) : -1; }
+int window_seq_of(const strata::core::SessionState* ss) {
+    if (!window_up()) return -1;
+    if (g_the_window->owner_absent(ss)) {   // R12: never sequence 0's behaviour for an absent slot's session
+        std::fprintf(stderr, "strata metal: window_seq_of: the session of a slot that is not present (elastic slots): a driver error\n");
+        std::abort();
+    }
+    return g_the_window->seq_of(ss);
+}
+
+bool window_slots_elastic() { return window_up() && g_the_window->slots_elastic(); }
+
+bool window_slot_present(int seq) { return window_up() && g_the_window->present(seq); }
+
+int window_slots_present() { return window_up() ? g_the_window->slots_present() : 0; }
+
+int window_slot_add(int seq, std::string& err) {
+    if (!window_up()) { err = kWindowNotUp; return -1; }
+    return g_the_window->slot_add(seq, err);
+}
+
+int window_slot_retire(int seq, std::string& err) {
+    if (!window_up()) { err = kWindowNotUp; return -1; }
+    return g_the_window->slot_retire(seq, err, true);   // B1's X2: a plain free keeps the pages; purged first, always
+}
+
+bool window_slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
+    if (!window_up()) { err = kWindowNotUp; return false; }
+    return g_the_window->slot_room(in, plan, err);
+}
+
+bool window_pressure_watch(std::function<void()> wake, std::string& err) {
+    if (g_pressure) return true;
+    if (!window_slots_elastic()) { err = kNotElastic; return false; }
+    auto* s = new PressureSource();
+    s->wake = std::move(wake);
+    if (const char* f = std::getenv("STRATA_METAL_SLOTS_SIM"); f && *f) s->sim = f;
+    if (!pressure_watch(*s, err)) {
+        delete s;
+        return false;
+    }
+    g_pressure = s;
+    return true;
+}
+
+int window_pressure_event_level() { return g_pressure ? g_pressure->level.load(std::memory_order_relaxed) : 0; }
+
+uint64_t window_pressure_events() { return g_pressure ? g_pressure->events.load(std::memory_order_acquire) : 0; }
+
+double window_pressure_event_age_ms() {
+    return g_pressure && g_pressure->events.load(std::memory_order_acquire) > 0
+               ? (double) (pressure_now_ns() - g_pressure->at_ns.load(std::memory_order_relaxed)) / 1e6
+               : -1.0;
+}
 
 bool window_seq_copy(int from_seq, int to_seq, int64_t upto, std::string& err) {
     if (!window_up()) { err = kWindowNotUp; return false; }

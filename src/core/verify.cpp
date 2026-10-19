@@ -2763,6 +2763,15 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         const int got = std::min(strata::metal_engine::window_init_slots(metal_, slots, err),
                                  strata::metal_engine::kBatchMaxRows);
         if (got < 0) return false;
+        if (strata::metal_engine::window_slots_elastic()) {
+            // elastic slots (STRATA_METAL_SLOTS_ELASTIC=1, METAL_ELASTIC_B_SPEC.md 3, 8): every shell is kept, with any number
+            // present (0 or 1 too); the driver adds the absent ones at admission and retires idle ones at its ticks
+            const size_t n = std::min<size_t>(slots.size(), (size_t) strata::metal_engine::kBatchMaxRows);
+            slots_.assign(slots.begin(), slots.begin() + (std::ptrdiff_t) n);
+            slot_sp_.assign(slots_.size(), sampling_);
+            std::fprintf(stderr, "strata verify: Metal batch windows of up to %d sequences (elastic: %d present now)\n", (int) slots_.size(), got);
+            return true;
+        }
         if (got < 2) {   // fewer than two fit: the window allocated nothing (and holds no owner); the driver turns --batch off
             slots_.clear();
             slot_sp_.clear();

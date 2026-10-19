@@ -4,6 +4,7 @@
 
 #include "mtl_rt.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -176,6 +177,20 @@ Buffer Context::alloc(size_t bytes) {
     }
     std::memset([b contents], 0, bytes);
     allocated_ += bytes;
+    live_ += bytes;
+    Buffer r;
+    r.handle = (__bridge_retained void*)b;
+    r.ptr = [b contents];
+    r.bytes = bytes;
+    return r;
+}
+
+Buffer Context::try_alloc(size_t bytes, bool zero) {
+    id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) return Buffer{};
+    if (zero) std::memset([b contents], 0, bytes);
+    allocated_ += bytes;
+    live_ += bytes;
     Buffer r;
     r.handle = (__bridge_retained void*)b;
     r.ptr = [b contents];
@@ -190,6 +205,7 @@ Buffer Context::wrap(void* p, size_t bytes) {
         std::exit(4);
     }
     allocated_ += bytes;
+    live_ += bytes;
     Buffer r;
     r.handle = (__bridge_retained void*)b;
     r.ptr = p;
@@ -197,10 +213,15 @@ Buffer Context::wrap(void* p, size_t bytes) {
     return r;
 }
 
+void Context::purge(const Buffer& b) {
+    if (b.handle) [(__bridge id<MTLBuffer>) b.handle setPurgeableState:MTLPurgeableStateEmpty];
+}
+
 void Context::free(Buffer& b) {
     if (b.handle) {
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
         x = nil;
+        live_ -= std::min<uint64_t>(live_, b.bytes);
     }
     b = Buffer{};
 }

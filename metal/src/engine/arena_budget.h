@@ -32,6 +32,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <vector>
 
@@ -110,6 +111,40 @@ inline double footprint_base(const ArenaMem& m) { return std::max(m.allocated, m
 inline double arena_avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b) {
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
 }
+
+/// Elastic slots' run-time reading (docs/METAL_ELASTIC_B_SPEC.md 20.1): arena_avail with the engine's own wrapped pack
+/// taken out of the file cache at every reading.  A wrapped pack (--mmap-experts: the GGUF mapped and wrapped as one
+/// Metal buffer, 38.51 GB with the MTP layer) is wired while the GPU uses it, so its pages sit in no paging queue and in
+/// no term of arena_avail.  Some seconds after the last command buffer (1.2 s in a 2 GB probe, 6 s after a wave of
+/// agents) Metal releases them: they go back onto the active and inactive queues as file-backed pages, and arena_avail
+/// counts up to all of them as cache macOS could drop - 32 to 39 GB more "available" while the engine idles than while it
+/// runs, for the same memory.  The engine holds those pages either way (dropping them means reading them from the SSD at
+/// the next request), so they are never available to it.  macOS does not say which pages on its queues are the
+/// engine's: at a reading taken with the GPU busy (a window committed just before it: the pack wired) the file-backed
+/// count and the inactive + speculative count are kept as the base; at any other reading what each rose by since is the
+/// engine's own - the file-backed rise at most the pack's bytes, the inactive rise at most the file-backed one - and it
+/// comes out of both before arena_avail's min.  A busy reading is arena_avail's.  Before the first busy reading, or with
+/// nothing wrapped (a streamed engine), nothing comes out.  Others' file cache that grows while the GPU idles is taken
+/// for the engine's too (the reading errs low by it, at most the pack); others' that is dropped meanwhile still counts
+/// until the next busy reading (the reading errs high by it).
+struct OwnFileCache {
+    double file_base = -1, queue_base = -1;   // the file-backed and inactive + speculative bytes at the last busy reading
+    double own_file = 0, own_queue = 0;       // the last reading's: the engine's bytes taken out of each
+    double avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b, double wrapped,
+                 bool busy) {
+        const double queue = inactive_b + speculative_b;
+        if (busy) {
+            file_base = file_b;
+            queue_base = queue;
+        }
+        own_file = own_queue = 0;
+        if (file_base >= 0 && wrapped > 0) {
+            own_file = std::clamp(file_b - file_base, 0.0, wrapped);
+            own_queue = std::clamp(queue - queue_base, 0.0, own_file);
+        }
+        return free_b + purgeable_b + std::min(queue - own_queue, file_b - own_file);
+    }
+};
 
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
@@ -258,6 +293,179 @@ inline Mx8Fit mx8_fit(double room, double floor, double budget, const std::vecto
     r.cache = std::min(budget, std::max(floor, room - r.bytes));
     return r;
 }
+
+/// Elastic slots, step B (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md 5 and 6): the run-time ledger.
+/// A2's start rule turned around.  At start nothing is held yet, so every term adds what will be held.  While the
+/// engine runs, one reading (mem_reading with allocated := the live Metal bytes) already contains everything held -
+/// the slots present, the conversation cache's bytes, the row cache, the arena - so only what was promised and not
+/// taken yet is added on top: the cache's unfilled budget U = max(0, B - Hc), and the K/V pages present slots have not
+/// touched (Us).  m.host_reserve (A2's budget, which mem_reading folds in) is not read: counting it would count U twice.
+///   free_ram  = A - K - P - M - Us                         (only with a reading, A > 0)
+///   free_anon = footprint_cap - (base + P + M + Us)        base = wrapped ? max(F, L - W) : max(L, F)
+///   free_res  = resident_cap - (L + P + M)                 (wrapped only; L counts every slot in full)
+///   free      = the least (bind: which)        slack = free - U        room = free - max(0, Fl - Hc) [+ evictable]
+///   addable   = level >= WARN or a refusal back-off ? 0 : clamp(floor((room - add_hyst) / per), 0, absent)
+/// Pressure, in order (each only when the one before did not clear it): 1 withdraw the unfilled budget (free and
+/// reversible); 2 (B4, cc_mmap) evict parked bytes down to the floor; 3 retire one idle slot per tick; at CRITICAL,
+/// once no idle slot is left, the floor goes too (down to the pinned bytes); 4 nothing left: admissions stop.  Steps 2
+/// and 3 need the gate (ElasticGate): a deficit (slack after the withdraw < -retire_hyst) on two readings at least
+/// 1 s apart, or the level at WARN or above on one.
+struct ElasticIn {
+    ArenaMem m;              // the reading: phys, working_set, available, proc_footprint, filecache_min, keep_gb (the
+                             // sim file's keep when set), leave_share, ple_mapped (allocated and host_reserve unused)
+    double live = 0;         // L: the live Metal bytes (mtl::Context::live)
+    double wrapped = 0;      // W: the wrapped packs' bytes (0 streamed)
+    bool streamed = false;
+    double per = 0;          // one slot's bytes (seq_bytes_at)
+    int present = 0;         // slots present
+    int range = 0;           // the table's size: the cap (at most 8)
+    int idle = 0;            // present slots that may be retired now (idle, not protected: the driver's count)
+    double us = 0;           // Us: K/V promised to present slots and not touched yet (elastic_untouched)
+    double cc_budget = 0;    // B: the conversation cache's budget now (0: no cache)
+    double cc_held = 0;      // Hc: the bytes it holds (ConversationCache::bytes)
+    double cc_pinned = 0;    // of those, the bytes no eviction frees (pinned shared prefixes)
+    double cc_floor = 0;     // Fl: A2's floor (STRATA_METAL_CC_FLOOR_MIB, at most Cmax)
+    double cc_max = 0;       // Cmax: --conversation-cache-mib asked
+    bool cc_mmap = false;    // B4 (STRATA_METAL_CC_MMAP): an eviction gives memory back to macOS
+    int level = 1;           // macOS's memory pressure: 1 normal, 2 warn, 4 critical
+    bool backoff = false;    // Metal refused a slot's memory within the back-off: addable 0
+    double add_hyst = 1.0 * kGB, retire_hyst = 1.0 * kGB;
+    bool own_out = false;    // 20.1 (the driver: STRATA_METAL_SLOTS_OWN_FILE): the reading takes the wrapped pack's own
+                             // pages out of the file cache (OwnFileCache; the window's slot_room)
+    bool gpu_busy = false;   // 20.1 (the driver): a window committed just before the reading (the pack wired): the base
+    double file = 0, own = 0;   // 20.1, logged (the window's): the file-backed bytes; the engine's taken out of them
+};
+
+struct ElasticPlan {
+    // the ledger
+    double free_ram = 0, free_anon = 0, free_res = 0;   // the terms (+inf when not applied)
+    double free = 0;          // the least term
+    int bind = 0;             // which: 0 RAM, 1 anonymous, 2 resident
+    double unfilled = 0;      // U
+    double slack = 0;         // free - U (>= 0: everything held and promised fits)
+    double room = 0;          // what slots may take
+    int addable = 0;          // slots an admission may add now
+    // pressure (6.2)
+    double budget_to = 0;     // step 1: the cache's budget after the withdraw (= B when nothing is withdrawn)
+    bool withdraw = false;    // budget_to < B
+    double slack_w = 0;       // the slack after the withdraw
+    bool deficit = false;     // slack_w < -retire_hyst (ElasticGate)
+    bool warn = false;        // level >= WARN (opens the gate on one reading)
+    bool normal = false;      // slack >= 0 and level NORMAL
+    // what to do when the gate is open, in this order
+    double evict = 0;         // step 2 (cc_mmap only): parked bytes to evict, oldest unpinned first, never below the floor
+    int retire = 0;           // step 3: idle slots to retire at this tick (0 or 1)
+    int retire_need = 0;      // the idle slots the deficit (or WARN: every idle one) asks for in all, one per tick
+    double evict_floor = 0;   // CRITICAL with no idle slot left (cc_mmap only): bytes below the floor, down to the pinned
+    double slack_end = 0;     // the slack once all of the above is done (retire_need slots retired)
+    bool nothing_left = false;   // step 4: the pressure stays with no idle slot: admissions stop
+    // growth (5.4)
+    double grow_to = 0;       // T, in [Fl, Cmax]: the budget the cache may grow back to (B4; after CC_GROW_S of room)
+};
+
+/// Bytes of a slot's state (cleared at an add: GDN states, both conv histories, tails, dead keys, the PLE history)
+/// and of one K/V cell over the 12 QSA layers (keys, values, their scales, a quarter of a pooled row).
+constexpr double kSlotStateBytes = 122505216.0, kSlotCellBytes = 14208.0;
+/// Us's term for one present slot: what it was promised (per) less what it has touched (its state and its cells up to
+/// the highest written).  0 for a slot cleared or touched at its add.
+inline double elastic_untouched(double per, double cells_touched) {
+    return std::max(0.0, per - (kSlotStateBytes + kSlotCellBytes * std::max(0.0, cells_touched)));
+}
+
+inline ElasticPlan elastic_plan(const ElasticIn& in) {
+    ElasticPlan p;
+    const ArenaMem& m = in.m;
+    const double inf = 1e300;
+    const double P = arena_ple_reserve(m), M = 1.0 * kGB, K = arena_keep(m);
+    p.free_ram = m.available > 0 ? m.available - K - P - M - in.us : inf;
+    const double base = in.streamed ? std::max(in.live, m.proc_footprint) : std::max(m.proc_footprint, in.live - in.wrapped);
+    p.free_anon = footprint_cap(m) - (base + P + M + in.us);
+    p.free_res = in.streamed ? inf : resident_cap(m) - (in.live + P + M);
+    p.free = p.free_anon;
+    p.bind = 1;
+    if (p.free_res < p.free) { p.free = p.free_res; p.bind = 2; }
+    if (p.free_ram < p.free) { p.free = p.free_ram; p.bind = 0; }
+    const double B = std::max(0.0, in.cc_budget), Hc = std::max(0.0, in.cc_held), Cmax = std::max(in.cc_max, B);
+    const double Fl = std::min(std::max(in.cc_floor, 0.0), Cmax);
+    const double Fp = in.level >= 4 ? 0.0 : Fl;                    // the floor the withdraw keeps (0 at CRITICAL)
+    const double keep = std::max(Fl, std::max(0.0, in.cc_pinned));  // what eviction never goes below (steps 2, add)
+    const int absent = std::max(0, in.range - in.present);
+    p.unfilled = std::max(0.0, B - Hc);
+    p.slack = p.free - p.unfilled;
+    p.room = p.free - std::max(0.0, Fl - Hc) + (in.cc_mmap ? std::max(0.0, Hc - keep) : 0.0);
+    p.warn = in.level >= 2;
+    if (!p.warn && !in.backoff && in.per > 0 && absent > 0) {
+        const double k = std::floor((p.room - in.add_hyst) / in.per);
+        p.addable = k <= 0 ? 0 : (int) std::min<double>(k, absent);
+    }
+    // 1. withdraw: the unfilled budget cut to what is free (nothing evicted, no memory moves)
+    p.budget_to = B;
+    if (p.slack < 0 && B > 0) p.budget_to = std::min(B, std::max(Fp, Hc + std::max(0.0, p.free)));
+    p.withdraw = p.budget_to < B;
+    p.slack_w = p.free - std::max(0.0, p.budget_to - Hc);
+    p.deficit = p.slack_w < -in.retire_hyst;
+    p.normal = p.slack >= 0 && in.level <= 1;
+    double s = p.slack_w, held = Hc;
+    // 2. evict (B4): parked conversations above the floor, the oldest unpinned first
+    if (in.cc_mmap && (p.deficit || p.warn) && s < 0) {
+        p.evict = std::min(std::max(0.0, held - keep), -s);
+        held -= p.evict;
+        s += p.evict;
+    }
+    // 3. retire idle slots, one per tick
+    if ((s < -in.retire_hyst || p.warn) && in.idle > 0 && in.per > 0) {
+        p.retire_need = p.warn ? in.idle : std::min(in.idle, (int) std::ceil((-s - in.retire_hyst) / in.per));
+        p.retire = 1;
+    }
+    double s_end = s + p.retire_need * in.per;
+    // CRITICAL, once no idle slot is left: the floor too, down to the pinned bytes
+    if (in.level >= 4 && in.cc_mmap && in.idle == 0 && s < 0) {
+        p.evict_floor = std::min(std::max(0.0, held - std::max(0.0, in.cc_pinned)), -s);
+        held -= p.evict_floor;
+        s += p.evict_floor;
+        s_end = s;
+    }
+    p.slack_end = s_end;
+    // 4. nothing left: the pressure stays and every remaining slot is running
+    p.nothing_left = (s < -in.retire_hyst || p.warn) && in.idle == 0;
+    // growth target: the cache grows only into memory beyond what every absent slot would need
+    p.grow_to = std::min(Cmax, std::max(Fl, Hc + std::max(0.0, p.free - absent * in.per - in.add_hyst)));
+    return p;
+}
+
+/// What one add does to the cache (5.3): the slot takes `per`; the cache keeps at most what is left free,
+/// B' = Hc + max(max(0, Fl - Hc), min(U, free - per)).  With cc_mmap and free < per + add_hyst, parked bytes are evicted
+/// first (oldest first, never below the floor).
+struct ElasticAdd {
+    double evict = 0;       // parked bytes to evict before the add (cc_mmap only)
+    double budget_to = 0;   // the cache's budget after the add
+};
+inline ElasticAdd elastic_add(const ElasticIn& in, const ElasticPlan& p) {
+    ElasticAdd a;
+    const double B = std::max(0.0, in.cc_budget), Cmax = std::max(in.cc_max, B);
+    const double Fl = std::min(std::max(in.cc_floor, 0.0), Cmax), keep = std::max(Fl, std::max(0.0, in.cc_pinned));
+    double held = std::max(0.0, in.cc_held), free = p.free;
+    if (in.cc_mmap && free < in.per + in.add_hyst) {
+        a.evict = std::min(std::max(0.0, held - keep), in.per + in.add_hyst - free);
+        held -= a.evict;
+        free += a.evict;
+    }
+    const double U = std::max(0.0, B - held);
+    a.budget_to = B > 0 ? std::min(B, held + std::max(std::max(0.0, Fl - held), std::min(U, free - in.per))) : 0.0;
+    return a;
+}
+
+/// The gate for eviction and retirement: a deficit on two readings at least 1 s apart (a deficit is ElasticPlan::deficit;
+/// a reading without one resets the count), or the level at WARN or above on one reading.
+struct ElasticGate {
+    double first = -1;   // the time (s) of the first reading of the current run of deficit readings; < 0: none
+    bool feed(const ElasticPlan& p, double t_s) {
+        if (p.warn) return true;
+        if (!p.deficit) { first = -1; return false; }
+        if (first < 0) { first = t_s; return false; }
+        return t_s - first >= 1.0;
+    }
+};
 
 /// Just before the arena is filled: the bytes it may still have when macOS can now give `available_now` (it shrinks,
 /// never grows; the explicit STRATA_METAL_ARENA_GB is kept as it is).

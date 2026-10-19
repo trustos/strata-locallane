@@ -948,6 +948,19 @@ class StrataEngine:
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        # B2 (METAL_ELASTIC_B_SPEC.md 8): elastic slots, only when the engine says INFO slots_elastic=1 (a Metal engine
+        # with STRATA_METAL_SLOTS_ELASTIC=1).  The engine adds a slot when a request is admitted to an absent one and
+        # there is room, and retires idle ones under pressure or after a while; its SLOTS lines say what is present
+        # and how many it may add (addable).  Without the switch every slot is present and none of this runs.
+        self.elastic = bool(self.info.get("slots_elastic")) and self.batch > 0
+        mask = int(self.info.get("slots_present") or 0) if self.elastic else (1 << self.batch) - 1
+        self.slot_present = [bool(mask >> b & 1) for b in range(self.batch)]
+        self.slot_addable = 0                           # the engine's figure (the claims on absent slots not taken off)
+        self.room_mib = None
+        self.cache_budget_live = None                   # the conversation cache's budget now (SLOTS cache_mib)
+        self.cache_held_mib = None
+        self.mem_level, self.mem_pressure, self.mem_deficit = 1, 0, 0
+        self.slots_added = self.slots_retired = 0
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -995,6 +1008,10 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if line.startswith("SLOTS ") and getattr(self, "elastic", False):   # B2: never a control line
+                btrace(f"{time.time():.2f}", line)
+                self._apply_slots(line)
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -1401,6 +1418,50 @@ class StrataEngine:
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
 
+    def _apply_slots(self, line: str) -> None:
+        """B2: a SLOTS line (present=<mask> addable=<n> room_mib= cache_mib= held_mib= level= pressure= deficit= added=
+        retired= swapouts=), applied under slot_cv.  A slot that went absent holds nothing any more; the waiters wake."""
+        f = {}
+        for kv in line.split()[1:]:
+            k, _, v = kv.partition("=")
+            if v.lstrip("-").isdigit():
+                f[k] = int(v)
+        with self.slot_cv:
+            if "present" in f:
+                for b in range(self.batch):
+                    now = bool(f["present"] >> b & 1)
+                    if self.slot_present[b] and not now:
+                        self.slot_held[b] = []
+                    self.slot_present[b] = now
+            self.slot_addable = max(0, f.get("addable", self.slot_addable))
+            self.room_mib = f.get("room_mib", self.room_mib)
+            self.cache_budget_live = f.get("cache_mib", self.cache_budget_live)
+            self.cache_held_mib = f.get("held_mib", self.cache_held_mib)
+            self.mem_level = f.get("level", self.mem_level)
+            self.mem_pressure = f.get("pressure", self.mem_pressure)
+            self.mem_deficit = f.get("deficit", self.mem_deficit)
+            self.slots_added = f.get("added", self.slots_added)
+            self.slots_retired = f.get("retired", self.slots_retired)
+            self.slot_cv.notify_all()
+
+    def _absent_claims(self) -> int:
+        """B2: absent slots a request has claimed (busy here) that the engine has not added yet (no SLOTS line says
+        them present): they are taken off addable, so two requests never count on one add (the caller holds slot_cv)."""
+        return sum(1 for b in range(self.batch) if self.slot_busy[b] and not self.slot_present[b])
+
+    def _addable_now(self) -> int:
+        return max(0, self.slot_addable - self._absent_claims()) if getattr(self, "elastic", False) else 0
+
+    def _no_slot_coming(self, ticket: int | None) -> bool:
+        """B2 (the caller holds slot_cv): elastic slots, none present, none busy (no add claimed, no read parked by
+        BYIELD, none parked after a refusal: nothing will free or add one) and none the engine may add - no slot can
+        come for a waiting request, maybe for as long as the memory stays taken.  The oldest request waiting for a slot
+        (D1: no earlier ticket waits for one) then goes to the solo path instead (one at a time, in arrival order: the
+        control lines); the ones behind it wait their turn for that, never forever for a slot.  Never while a request
+        with pictures waits for the slots to drain (EN2: it goes first, as before)."""
+        return (getattr(self, "elastic", False) and not any(self.slot_present) and not any(self.slot_busy)
+                and self._addable_now() == 0 and getattr(self, "solo_waiting", 0) == 0 and self._slot_turn(ticket))
+
     def _park_slot(self, slot: int) -> None:
         """#1994: the engine refused a BGEN for `slot`.  Keep it busy here for SLOT_PARK_S (no request owns it), then
         give it back: the engine's view has caught up, or the next refusal parks it again."""
@@ -1603,6 +1664,7 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        to_solo = False     # B2: it left the wait for a slot that cannot come (_no_slot_coming) for the solo path
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -1640,8 +1702,17 @@ class StrataEngine:
                 with self.slot_cv:
                     # (EN2: a request with pictures waiting for the control lines takes no slot: not a reason to go
                     # to one; it waits for this request's DONE)
-                    alone = not any(self.slot_busy) and (vsolo or (self._text_waiting() == 0 and self.solo_waiting == 0))
-                if alone and (left > 1 or vsolo):
+                    # B2: with no slot that can come, the solo path even with others waiting (they follow in turn).
+                    # D1: not alone while a request that arrived earlier waits for a slot (_slot_turn: it gave the
+                    # control lines back to wait, so it is not in _text_waiting; the slots may have freed just now,
+                    # before it came back for the lines) - this one would read its prompt first (the B2 review's
+                    # reorder).  Without D1 (no ticket) as before.
+                    nsc = self._no_slot_coming(ticket)
+                    alone = not any(self.slot_busy) and (vsolo or nsc or
+                                                         (self._text_waiting() == 0 and self.solo_waiting == 0
+                                                          and self._slot_turn(ticket)))
+                if alone and (left > 1 or vsolo or nsc or (getattr(self, "elastic", False) and not any(self.slot_present)
+                                                           and self._addable_now() == 0)):
                     if vwait:                               # it goes now: the slots may be claimed again
                         with self.slot_cv:
                             vwait = False
@@ -1655,6 +1726,10 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():     # (EN2: not for a request with pictures beside text-only slots: _text_waiting)
                         with self.slot_cv:
+                            if getattr(self, "elastic", False) and self._text_waiting() > 0:
+                                # B2 (8.2): promoted only when a slot is there for it and one for the waiter
+                                free = sum(1 for b in range(self.batch) if self.slot_present[b] and not self.slot_busy[b])
+                                return free + self._addable_now() >= 2
                             return self._text_waiting() > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
@@ -1727,6 +1802,17 @@ class StrataEngine:
                                         self._slot_queue_leave(ticket)
                                     btrace("slot claimed", slot, "ticket", ticket)
                                     break
+                                if self._no_slot_coming(ticket):
+                                    # B2: none present, none busy, none the engine may add (and its turn): no slot can
+                                    # come, maybe for long.  Out of the queue for a slot, to the solo path (it holds the
+                                    # control lines here); the requests behind it follow there in their turn
+                                    if admit_wait:
+                                        admit_wait = False
+                                        self.admitting = max(0, self.admitting - 1)
+                                        self._slot_queue_leave(ticket)
+                                    to_solo = True
+                                    btrace("no slot can come: the solo path", "ticket", ticket)
+                                    break
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
@@ -1747,7 +1833,8 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None or not self._slot_turn(ticket):
+                                if ((self.pick_slot(prompt) is None or not self._slot_turn(ticket))
+                                        and not self._no_slot_coming(ticket)):
                                     self.slot_cv.wait(timeout=1.0)
                             if cancel.is_set():
                                 return
@@ -1756,6 +1843,8 @@ class StrataEngine:
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
+                        if to_solo:
+                            break                           # (out of this loop too: the solo path, below)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
@@ -1798,6 +1887,23 @@ class StrataEngine:
                                 ask()
                                 yield None
                     except ValueError as e:
+                        if (getattr(self, "elastic", False) and self._ctl_erred and str(e).startswith("BGEN: no room")
+                                and not cancel.is_set()):
+                            # B2 (8.2): the engine had no room to add this absent slot.  Not a refusal (it never ends in a
+                            # 503) and nothing was read: no add counted on until the engine says otherwise, BROOM asks it
+                            # to say so, and the request waits for a slot in its turn
+                            print(f"[strata] parallel: no room to add slot {slot} ({e}); waiting for a slot", flush=True)
+                            self.slot_live[slot] = None
+                            phase = "none"
+                            self._ctl_erred = False
+                            with self.slot_cv:
+                                self.slot_addable = 0
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            self._send("BROOM")
+                            slot = None
+                            continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
@@ -1827,6 +1933,9 @@ class StrataEngine:
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
+                if to_solo:                                 # B2: no slot can come: the solo path, holding the lines
+                    to_solo = False
+                    continue
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -1961,6 +2070,8 @@ class StrataEngine:
         pictures waits for the slots to drain (EN2: text-only slots), so no new one is claimed meanwhile."""
         if getattr(self, "solo_waiting", 0) > 0:
             return None
+        if getattr(self, "elastic", False):
+            return self._pick_slot_elastic(prompt)
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
@@ -1990,6 +2101,25 @@ class StrataEngine:
         return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
                                         bool(self.slot_held[b]), self.slot_used[b]))
 
+    def _pick_slot_elastic(self, prompt: list[int]) -> int | None:
+        """B2 (8.2): a present free slot holding a start of the prompt; a present free empty one; an absent one when the
+        engine may add one (addable less the absent slots claimed); the present free one used longest ago; none."""
+        free = [b for b in self.slot_order if not self.slot_busy[b] and self.slot_present[b]]
+        def held_prefix(b):
+            h = self.slot_held[b]
+            return len(h) if h and len(h) < len(prompt) and prompt[:len(h)] == h else 0
+        if free:
+            best = max(free, key=held_prefix)
+            if held_prefix(best) >= 1:
+                return best
+            empty = [b for b in free if not self.slot_held[b]]
+            if empty:
+                return min(empty, key=lambda b: self.slot_used[b])
+        absent = [b for b in self.slot_order if not self.slot_busy[b] and not self.slot_present[b]]
+        if absent and self._addable_now() > 0:
+            return absent[0]
+        return min(free, key=lambda b: self.slot_used[b]) if free else None
+
     def slots_health(self) -> dict:
         """D1: /health's view of the batch slots - max (the parallel asked), present (what the engine runs), busy,
         free, waiting (for the control lines) and admitting (waiting for a slot) - and the conversation cache's
@@ -1998,16 +2128,48 @@ class StrataEngine:
         present = int(getattr(self, "batch", 0) or 0)
         busy = sum(1 for b in list(getattr(self, "slot_busy", []) or [])[:present] if b)
         mib = (getattr(self, "info", None) or {}).get("conversation_cache_mib")
+        if getattr(self, "elastic", False):
+            return self._slots_health_elastic(mib)
         return {"slots": {"max": int(getattr(self, "batch_asked", 0) or 0), "present": present, "busy": busy,
                           "free": max(0, present - busy), "waiting": int(getattr(self, "waiting", 0) or 0),
                           "admitting": int(getattr(self, "admitting", 0) or 0)},
                 "conversation_cache": {"budget_mib": mib if isinstance(mib, int) and mib > 0 else 0}}
+
+    def _slots_health_elastic(self, mib) -> dict:
+        """B2 (8.3): D1's keys (present: the slots present now; free: present ones not busy) and the elastic ones -
+        absent, addable (less the absent slots claimed), elastic, room_mib, pressure, added, retired - and the cache's
+        live budget.  D2's capacity is free + addable."""
+        n = int(getattr(self, "batch", 0) or 0)
+        pres = list(self.slot_present)[:n]
+        sbusy = list(self.slot_busy)[:n]
+        present = sum(1 for p in pres if p)
+        busy = sum(1 for b in range(n) if pres[b] and sbusy[b])
+        absent = n - present
+        addable = max(0, int(self.slot_addable) - sum(1 for b in range(n) if sbusy[b] and not pres[b]))
+        lvl, pr = int(self.mem_level or 1), int(self.mem_pressure or 0)
+        pressure = ("critical" if lvl >= 4 else "warn" if lvl >= 2 else "pressure" if pr else
+                    "deficit" if self.mem_deficit else "normal")
+        info = getattr(self, "info", None) or {}
+        budget = self.cache_budget_live if self.cache_budget_live is not None else (mib if isinstance(mib, int) and mib > 0 else 0)
+        return {"slots": {"max": int(getattr(self, "batch_asked", 0) or 0), "present": present, "busy": busy,
+                          "free": max(0, present - busy), "absent": absent, "addable": addable,
+                          "waiting": int(getattr(self, "waiting", 0) or 0),
+                          "admitting": int(getattr(self, "admitting", 0) or 0), "elastic": True,
+                          "room_mib": self.room_mib, "pressure": pressure, "added": int(self.slots_added or 0),
+                          "retired": int(self.slots_retired or 0)},
+                "conversation_cache": {"budget_mib": budget,
+                                       "configured_mib": int(info.get("slots_cc_configured_mib") or 0),
+                                       "held_mib": self.cache_held_mib if self.cache_held_mib is not None else 0,
+                                       "floor_mib": int(info.get("slots_cc_floor_mib") or 0)}}
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
         now, view = time.time(), []
         for b in range(self.batch):
             r = self.slot_live[b]
+            if r is None and getattr(self, "elastic", False) and not self.slot_present[b]:
+                view.append({"slot": b, "state": "absent"})     # B2: retired (or not made at start)
+                continue
             if r is None:
                 view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
                 continue

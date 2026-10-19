@@ -384,5 +384,121 @@ int main() {
         check(tiny.put(std::move(p2)), "a pinned one fits an empty cache");
         check(!tiny.put(image({7,8,9})) && tiny.size() == 1, "nothing else fits beside it: parking is refused, the pin stays");
     }
+#if defined(STRATA_GPU_METAL)
+    {
+        // elastic slots (METAL_ELASTIC_B_SPEC.md 11): set_budget below a pinned entry ends, keeps budget >= bytes >= 1
+        auto pin = image({1,2,3});
+        pin.checkpoints.push_back(ConversationCheckpoint{});
+        pin.checkpoints.back().ids = {1,2};
+        pin.checkpoints.back().pinned = true;
+        pin.checkpoints.back().gdn.resize(4096, 1);
+        const size_t pin_bytes = pin.bytes(), one = image({7,8,9}).bytes();
+        ConversationCache cache(pin_bytes + 4 * one, 8);
+        check(cache.configured() == pin_bytes + 4 * one && cache.budget() == cache.configured(), "the budget starts as configured");
+        check(cache.put(std::move(pin)) && cache.put(image({7,8,9})) && cache.put(image({4,5,6})) && cache.size() == 3, "a pinned one and two more");
+        auto none = cache.set_budget(pin_bytes + 4 * one);
+        check(none.freed == 0 && none.budget == pin_bytes + 4 * one && cache.size() == 3, "set_budget at the bytes held or above frees nothing");
+        auto cut = cache.set_budget(pin_bytes + one);
+        check(cut.freed == one && cache.size() == 2 && cut.budget == pin_bytes + one && cache.budget() == cut.budget,
+              "set_budget evicts the oldest unpinned one to fit the target");
+        auto zero = cache.set_budget(0);
+        check(zero.freed == one && cache.size() == 1 && cache.bytes() == pin_bytes, "set_budget(0) evicts every unpinned one and ends");
+        check(cache.budget() >= cache.bytes() && cache.budget() >= 1 && cache.enabled() && zero.budget == cache.budget(),
+              "the budget is clamped to the pinned bytes held, never 0: the cache stays enabled");
+        ConversationKv layer;
+        layer.k.resize(1 << 16);
+        std::vector<ConversationKv> layers;
+        layers.push_back(std::move(layer));
+        cache.retain(std::move(layers), 16);
+        check(cache.retained_bytes() == 0 && cache.bytes() == pin_bytes, "a large retain is refused at the clamped budget");
+        check(!cache.put(image({4,5,6})) && cache.size() == 1, "parking is refused at the clamped budget, the pin stays");
+        auto back = cache.set_budget(pin_bytes + 4 * one);
+        check(back.freed == 0 && cache.budget() == pin_bytes + 4 * one && cache.put(image({4,5,6})), "the budget grows back");
+        check(cache.configured() == pin_bytes + 4 * one, "configured() is the budget asked at construction");
+        ConversationCache off(0, 4);
+        auto o = off.set_budget(1 << 20);
+        check(!off.enabled() && o.budget == 0 && o.freed == 0, "a cache that is off stays off");
+        ConversationCache small(2 * one, 4);
+        auto s1 = small.put(image({1,2})) ? small.set_budget(1) : ConversationCache::SetBudget{};
+        check(s1.budget == 1 && small.size() == 0 && small.enabled(), "nothing pinned: set_budget(1) empties it, budget 1, enabled");
+    }
+    {
+        // B4 (METAL_ELASTIC_B_SPEC.md 5.3, 5.4, 6.2 step 2; STRATA_METAL_CC_MMAP=1): a segment of 1 MiB or more comes from
+        // mmap and an eviction unmaps it; a lowered budget evicts, a raised one parks again.  Without the switch nothing is
+        // mapped (operator new, as std::vector's own allocator).  The test runs both ways (the switch is read once).
+        const char* env = std::getenv("STRATA_METAL_CC_MMAP");
+        const bool mm = env && std::strcmp(env, "1") == 0;
+        check(conversation_segments_mmap() == mm, "the segments' allocator follows STRATA_METAL_CC_MMAP=1");
+        const size_t seg = ConversationBuffer::segment_bytes, m0 = conversation_segments_mapped();
+        auto big = [&](int32_t id, uint8_t fill) {
+            SavedConversation s = image({id, id + 1, id + 2});
+            ConversationKv layer;
+            layer.k.resize(seg + seg / 2, fill);        // two segments: 16 MiB and 8 MiB, both mapped
+            layer.v.resize(seg / 32, fill);              // 512 KiB: below the 1 MiB threshold, operator new
+            s.kv.push_back(std::move(layer));
+            return s;
+        };
+        const size_t per_map = mm ? seg + seg / 2 : 0;
+        {
+            ConversationBuffer small;
+            small.resize(1000, 1);
+            check(conversation_segments_mapped() == m0, "a small buffer is never mapped");
+        }
+        ConversationCache cache(64 * seg, 8);
+        for (int i = 0; i < 4; ++i) check(cache.put(big(10 * (i + 1), (uint8_t) (i + 1))), "park four large conversations");
+        check(conversation_segments_mapped() == m0 + 4 * per_map, "their large segments are mapped (with the switch)");
+        check(cache.pinned_bytes() == 0, "nothing pinned: pinned_bytes() is 0");
+        const size_t held = cache.bytes(), one = big(1, 1).bytes();
+        check(held == 4 * one, "four parked, their bytes");
+        auto low = cache.set_budget(held - one);
+        check(low.freed == one && cache.size() == 3 && cache.budget() == held - one, "a lowered budget evicts the oldest one");
+        check(conversation_segments_mapped() == m0 + 3 * per_map, "its segments are unmapped at once (with the switch)");
+        auto low2 = cache.set_budget(one + 1);
+        check(low2.freed == 2 * one && cache.size() == 1 && conversation_segments_mapped() == m0 + per_map,
+              "lowered again: two more go, oldest first, and their segments are unmapped");
+        const auto m = cache.best(std::vector<int32_t>{40, 41, 42, 43}, {}, true);
+        check(m.tokens == 3, "the newest one is left");
+        {
+            SavedConversation back = cache.take(m.index);
+            std::vector<uint8_t> k(back.kv[0].k.size());
+            check(back.kv[0].k.read(k.data(), 0, k.size()) &&
+                  std::all_of(k.begin(), k.end(), [](uint8_t v) { return v == 4; }), "its mapped K/V reads back intact");
+            ConversationBuffer copy = back.kv[0].k;
+            check(copy == back.kv[0].k && conversation_segments_mapped() == m0 + 2 * per_map, "a copy maps its own segments");
+            check(cache.put(std::move(back)), "parked again");
+        }
+        check(conversation_segments_mapped() == m0 + per_map, "the copy's segments went with it");
+        auto up = cache.set_budget(64 * seg);
+        check(up.freed == 0 && cache.budget() == 64 * seg && cache.budget() == cache.configured(), "the budget raised back");
+        for (int i = 0; i < 3; ++i) check(cache.put(big(100 + 10 * i, 9)), "the raised budget parks again");
+        check(cache.size() == 4 && conversation_segments_mapped() == m0 + 4 * per_map, "four mapped again");
+        auto pin = big(200, 5);
+        pin.checkpoints.push_back(ConversationCheckpoint{});
+        pin.checkpoints.back().ids = {200, 201};
+        pin.checkpoints.back().pinned = true;
+        const size_t pin_b = pin.bytes();
+        check(cache.put(std::move(pin)) && cache.pinned_bytes() == pin_b, "pinned_bytes() counts the pinned conversation");
+        check(cache.set_budget(0).budget == pin_b && cache.size() == 1 && conversation_segments_mapped() == m0 + per_map,
+              "set_budget(0): every unpinned one unmapped, the pinned one stays mapped");
+        cache.clear();
+        check(conversation_segments_mapped() == m0, "clear(): nothing mapped is left");
+        {   // a checkpoint's running state (most of a short conversation's bytes) is on the same allocator
+            ConversationCheckpoint c;
+            c.gdn.resize(2 * (size_t(1) << 20), 6);
+            c.tails.resize(4096, 6);
+            const size_t g = mm ? 2 * (size_t(1) << 20) : 0;
+            check(conversation_segments_mapped() == m0 + g, "a checkpoint's large state is mapped (with the switch), a small one not");
+            ConversationCheckpoint d = c;
+            check(d.gdn == c.gdn && conversation_segments_mapped() == m0 + 2 * g, "a copied checkpoint maps its own");
+            SavedConversation s = image({300, 301, 302});
+            s.checkpoints.push_back(std::move(d));
+            ConversationCache cc(64 * seg, 4);
+            check(cc.put(std::move(s)) && conversation_segments_mapped() == m0 + 2 * g, "parked with it");
+            check(cc.set_budget(1).freed > 2 * (size_t(1) << 20) && cc.size() == 0 && conversation_segments_mapped() == m0 + g,
+                  "its eviction unmaps the checkpoint's state");
+        }
+        check(conversation_segments_mapped() == m0, "nothing mapped is left");
+    }
+#endif
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

@@ -1,6 +1,7 @@
 // metal/tests/arena_budget_test.cpp - the SSD-streaming arena's size rule (src/engine/arena_budget.h), on the sizes of
 // the Macs it was measured on.  No GPU: plain arithmetic.  Exit 0 = every check passed.
 #include "../src/engine/arena_budget.h"
+#include "../src/engine/elastic_driver.h"
 
 #include <cmath>
 #include <cstdio>
@@ -526,6 +527,508 @@ int main() {
             }
             check(ok, "(i) sweep 0-25 GB: cache in [floor, budget], copies within the room, monotone", 0);
         }
+    }
+    // (i) elastic slots, step B (STRATA_METAL_SLOTS_ELASTIC=1, elastic_plan; docs/METAL_ELASTIC_B_SPEC.md 5, 6, 13.2): the
+    // run-time ledger on the live engine's shape of (h): 45.99 GB of Metal buffers and 15.81 GB held before any slot,
+    // Q2_0 wrapped (38.51 GB), 1.987 GB a slot, 8 the cap, keep 20.6 (or the stand-in 42.6), n-gram 0.5, margin 1.0,
+    // A2's floor 2048 MiB, --conversation-cache-mib 16384.  A reading holds what is held: each present slot adds its
+    // bytes to the live Metal bytes and to the footprint, and the cache's held bytes to the footprint.
+    {
+        const double per = 1.987 * kGB, wlv = 38.51 * kGB, fl = 2048.0 * 1048576.0, cmax = 16384.0 * 1048576.0;
+        auto reading = [&](double avail, int present, double budget, double held, int idle) {
+            ElasticIn in;
+            in.m.phys = 137.4 * kGB;
+            in.m.working_set = 128.8 * kGB;
+            in.m.available = avail * kGB;
+            in.m.proc_footprint = 15.81 * kGB + present * per + held * kGB;
+            in.live = 45.99 * kGB + present * per;
+            in.wrapped = wlv;
+            in.per = per;
+            in.present = present;
+            in.range = 8;
+            in.idle = idle;
+            in.cc_budget = budget * kGB;
+            in.cc_held = held * kGB;
+            in.cc_floor = fl;
+            in.cc_max = cmax;
+            return in;
+        };
+        auto near = [](double bytes, double gb, double tol_gb) { return std::fabs(bytes - gb * kGB) <= tol_gb * kGB; };
+        // i1: 5.5 row 1 - after start under the stand-in keep: 4 of 8 made, the cache A2 gave (3.96 GB), nothing held
+        {
+            ElasticIn in = reading(48.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            check(near(p.slack, 0, 0.05) && near(p.room, 1.81, 0.02) && p.addable == 0 && !p.withdraw && !p.deficit && p.retire == 0 &&
+                      p.bind == 0 && near(p.free, 3.96, 0.01),
+                  "(i1) after start, stand-in keep: slack 0, room 1.81, addable 0, no withdraw, no retire", p.room);
+        }
+        // i2: row 2 - the VM stops (+22 GB): 4 can be added; each add leaves the cache its 3.96 GB; after the 4, T = 17.0
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            bool ok = p.addable == 4 && near(p.slack, 22.0, 0.05) && near(p.room, 23.81, 0.02);
+            double avail = 70.06;
+            for (int k = 0; k < 4; ++k) {   // one admission at a time: the add's budget, then the slot is held
+                ElasticIn a = reading(avail, 4 + k, 3.96, 0, 4);
+                a.m.keep_gb = 42.6;
+                const ElasticPlan pa = elastic_plan(a);
+                const ElasticAdd ad = elastic_add(a, pa);
+                ok = ok && pa.addable >= 1 && ad.evict == 0 && near(ad.budget_to, 3.96, 0.001);
+                avail -= per / kGB;
+            }
+            ElasticIn after = reading(avail, 8, 3.96, 0, 8);
+            after.m.keep_gb = 42.6;
+            const ElasticPlan pf = elastic_plan(after);
+            check(ok && pf.addable == 0 && near(pf.grow_to, 17.0, 0.05) && pf.grow_to <= cmax,
+                  "(i2) +22 GB: addable 4, each add keeps the cache's 3.96 GB, then T = 17.0 GB", pf.grow_to);
+        }
+        // i3: row 3 - the real VM beside 8 slots (5 running, 3 idle), the default keep, 7.1 GB available, the cache at
+        // 4.29 GB holding 3.0: withdraw to 3.0; the gate opens on the second reading 1 s later; retire 3, one per plan;
+        // then nothing left at -9.0 and no admission
+        {
+            ElasticIn in = reading(7.1, 8, 4.29, 3.0, 3);
+            ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            bool ok = near(p.free, -15.0, 0.05) && near(p.slack, -16.3, 0.05) && p.withdraw && near(p.budget_to, 3.0, 0.001) &&
+                      near(p.slack_w, -15.0, 0.05) && p.deficit && p.evict == 0 && p.retire == 1 && p.retire_need == 3 &&
+                      p.addable == 0 && !g.feed(p, 0.0) && g.feed(p, 1.0);
+            double avail = 7.1, budget = p.budget_to / kGB;
+            int present = 8, idle = 3, retired = 0;
+            for (int tick = 2; tick < 10 && idle > 0; ++tick) {
+                if (p.retire != 1) { ok = false; break; }
+                --present; --idle; ++retired; avail += per / kGB;   // the retire's memory back (read at the next tick)
+                p = elastic_plan(reading(avail, present, budget, 3.0, idle));
+                ok = ok && !p.withdraw && g.feed(p, (double) tick);
+            }
+            check(ok && retired == 3 && p.nothing_left && p.retire == 0 && near(p.slack, -9.04, 0.05) && p.addable == 0,
+                  "(i3) the VM beside 8: withdraw to 3.0, the gate on the 2nd reading, 3 retired one per plan, then nothing left", p.slack);
+        }
+        // i4: slack -0.5 - the withdraw clears it, the gate stays closed, nothing is retired
+        {
+            ElasticIn in = reading(48.06 - 0.5, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            const ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            check(near(p.slack, -0.5, 0.01) && p.withdraw && near(p.budget_to, 3.46, 0.01) && !p.deficit && p.retire == 0 &&
+                      !g.feed(p, 0) && !g.feed(p, 5),
+                  "(i4) slack -0.5: withdraw only (to 3.46), the gate closed", p.budget_to);
+        }
+        // i5: the gate - a deficit at 0, 0.5 and 1.1 s opens on the third reading; a reading without one resets it
+        {
+            ElasticPlan d;
+            d.deficit = true;
+            ElasticPlan none;
+            ElasticGate g;
+            const bool a = !g.feed(d, 0.0) && !g.feed(d, 0.5) && g.feed(d, 1.1);
+            ElasticGate h;
+            const bool b = !h.feed(d, 0.0) && !h.feed(none, 0.6) && !h.feed(d, 1.2) && !h.feed(d, 2.1) && h.feed(d, 2.3);
+            check(a && b, "(i5) the gate: two deficit readings >= 1 s apart; a reading without one resets the count", 0);
+        }
+        // i6: no flap - after a retire at any deficit that opened the gate, the room is under a slot + 1 GB: addable 0
+        {
+            bool ok = true;
+            for (double D = 1.01; D <= 20.0; D += 0.01) {
+                ElasticIn x = reading(20.61 + 1.5 - D, 6, 0, 0, 2);   // free = -D (the RAM term binds)
+                x.cc_floor = 0;   // no cache: the floor does not hide the room
+                x.cc_max = 0;
+                const ElasticPlan p = elastic_plan(x);
+                if (!(p.deficit && p.retire == 1)) { ok = false; break; }
+                ElasticIn after = x;
+                after.present = 5;
+                after.idle = 1;
+                after.live -= per;
+                after.m.proc_footprint -= per;
+                after.m.available += per;
+                ok = ok && elastic_plan(after).addable == 0;
+            }
+            check(ok, "(i6) after a retire at a deficit of 1.01..20 GB: addable 0 (no flap)", 0);
+        }
+        // i7: WARN with room to spare - addable 0, the gate opens on one reading, an idle slot retires
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 2);
+            in.m.keep_gb = 42.6;
+            in.level = 2;
+            const ElasticPlan p = elastic_plan(in);
+            ElasticGate g;
+            check(p.addable == 0 && p.warn && g.feed(p, 0) && p.retire == 1 && p.retire_need == 2 && !p.withdraw,
+                  "(i7) level 2, ample room: addable 0, the gate open on one reading, the idle slots retire", p.room);
+        }
+        // i8: CRITICAL, cc_mmap - the floor is 0 for the plan: evict to the floor, retire the idle slots, then (none
+        // idle) the floor goes too, down to the pinned bytes
+        {
+            ElasticIn in = reading(7.1 + 3 * 1.987, 5, 3.0, 3.0, 0);
+            in.level = 4;
+            in.cc_mmap = true;
+            ElasticPlan p = elastic_plan(in);
+            const bool a = p.warn && near(p.evict, 3.0 - fl / kGB, 0.001) && p.retire == 0 && near(p.evict_floor, fl / kGB, 0.001) &&
+                           p.nothing_left;
+            in.cc_pinned = 0.5 * kGB;
+            p = elastic_plan(in);
+            const bool b = near(p.evict_floor, fl / kGB - 0.5, 0.001);
+            ElasticIn idle = reading(7.1, 8, 3.0, 3.0, 3);
+            idle.level = 4;
+            idle.cc_mmap = true;
+            p = elastic_plan(idle);
+            const bool c = p.retire == 1 && p.retire_need == 3 && p.evict_floor == 0 && near(p.evict, 3.0 - fl / kGB, 0.001);
+            check(a && b && c, "(i8) level 4: evict to the floor, retire the idle, then the floor to the pinned bytes", fl);
+        }
+        // i9: cc_mmap off and on - off: no eviction, retire at once; on: the eviction first, which may clear the deficit
+        {
+            ElasticIn in = reading(20.61 + 1.5 - 3.0, 6, 6.0, 6.0, 2);   // free -3.0, nothing unfilled
+            const ElasticPlan off = elastic_plan(in);
+            in.cc_mmap = true;
+            const ElasticPlan on = elastic_plan(in);
+            in.m.available -= 5.0 * kGB;   // free -8.0: the eviction (3.85 above the floor) does not clear it
+            const ElasticPlan on2 = elastic_plan(in);
+            check(off.evict == 0 && off.retire == 1 && near(on.evict, 3.0, 0.001) && on.retire == 0 && near(on2.evict, 6.0 - fl / kGB, 0.001) &&
+                      on2.retire == 1 && on2.retire_need == 2,
+                  "(i9) MMAP off: retire at once; on: evict first (3.0 clears it; at -8.0 3.85 does not, then retire)", on2.evict);
+        }
+        // i10: Us - 2 present slots with 10K and 60K cells touched, the rest promised
+        {
+            const double us = elastic_untouched(per, 10000) + elastic_untouched(per, 60000);
+            ElasticIn in = reading(30.0, 2, 0, 0, 0);
+            const ElasticPlan p0 = elastic_plan(in);
+            in.us = us;
+            const ElasticPlan p1 = elastic_plan(in);
+            check(near(us, 2 * 1.987 - (0.2645 + 0.975), 0.002) && near(p0.free_ram - p1.free_ram, us / kGB, 1e-9) &&
+                      near(p0.free_anon - p1.free_anon, us / kGB, 1e-9) && p1.free_res == p0.free_res,
+                  "(i10) Us for 10K and 60K cells: 2 x 1.987 - (0.2645 + 0.975) GB, off the RAM and anonymous terms", us);
+        }
+        // i11: a sweep - available 20..80 GB, held 0..budget, 0..8 present, 0..present idle, levels 1/2/4, mmap off/on
+        {
+            bool ok = true;
+            int cases = 0;
+            for (int level : {1, 2, 4})
+                for (int mm = 0; mm < 2; ++mm)
+                    for (int present = 0; present <= 8; ++present)
+                        for (int idle = 0; idle <= present; idle += std::max(1, present / 3))
+                            for (double budget : {0.0, 2.15, 4.29, 17.18})
+                                for (double held = 0; held <= budget + 1e-9; held += std::max(0.5, budget / 4)) {
+                                    int prev_addable = 1 << 20;
+                                    for (double av = 80.0; av >= 20.0; av -= 0.25) {
+                                        ElasticIn in = reading(av, present, budget, held, idle);
+                                        in.level = level;
+                                        in.cc_mmap = mm == 1;
+                                        in.cc_pinned = held / 3 * kGB;
+                                        const ElasticPlan p = elastic_plan(in);
+                                        const double Fl = std::min(fl, std::max(cmax, budget * kGB)), Fp = level >= 4 ? 0.0 : Fl;
+                                        ++cases;
+                                        ok = ok && p.addable >= 0 && p.addable <= 8 - present && p.retire_need <= idle && p.retire <= 1 &&
+                                             p.addable <= prev_addable && p.grow_to >= Fl - 1 && p.grow_to <= std::max(cmax, budget * kGB) + 1;
+                                        if (budget > 0) ok = ok && p.budget_to <= budget * kGB + 1 && (p.budget_to >= std::min(Fp, budget * kGB) - 1 || held * kGB >= p.budget_to);
+                                        ok = ok && (p.slack_end >= -in.retire_hyst - 1 || p.retire_need == idle || level >= 2);
+                                        ok = ok && p.evict + p.evict_floor <= held * kGB - in.cc_pinned + 1;
+                                        if (level >= 2) ok = ok && p.addable == 0;
+                                        prev_addable = p.addable;
+                                    }
+                                }
+            check(ok, "(i11) sweep: addable <= absent and falls with memory, retires <= idle, budgets in range, the plan clears or no idle is left",
+                  (double) cases);
+        }
+        // the back-off after a real refusal: addable 0 whatever the room
+        {
+            ElasticIn in = reading(70.06, 4, 3.96, 0, 4);
+            in.m.keep_gb = 42.6;
+            in.backoff = true;
+            check(elastic_plan(in).addable == 0, "(i) a refusal's back-off: addable 0 with room for 4", 0);
+        }
+    }
+    // (j) B2: which idle slot a retire takes (METAL_ELASTIC_B_SPEC.md 4.1-4.3, elastic_driver.h)
+    {
+        auto V = [](bool present, bool busy, bool named, int rank, double idle) {
+            ElasticSlotView x;
+            x.present = present; x.busy = busy; x.named = named; x.rank = rank; x.idle_s = idle;
+            return x;
+        };
+        std::vector<ElasticSlotView> v = {V(true, true, false, 1, 99), V(true, false, true, 1, 99), V(true, false, false, 1, 3),
+                                          V(false, false, false, 1, 99), V(true, false, false, 4, 50), V(true, false, false, 2, 20),
+                                          V(true, false, false, 2, 40), V(true, false, false, 4, 90)};
+        check(elastic_pick(v, 5, 4) == 6, "(j1) busy, named, under RETIRE_MIN_IDLE_S and absent are never taken; rank 2 before 4, the longest idle first", elastic_pick(v, 5, 4));
+        check(elastic_retirable(v, 5) == 4, "(j2) the idle slots a pressure retire may take", elastic_retirable(v, 5));
+        check(elastic_pick(v, 5, 4) != 2 && elastic_pick(v, 2, 4) == 2, "(j3) RETIRE_MIN_IDLE_S protects a slot that just ended", elastic_pick(v, 2, 4));
+        ElasticSettings st;
+        st.idle_s = 30; st.retire_min_idle_s = 5;
+        check(elastic_pick_idle(v, st) == 6, "(j4) idleness: rank 2 after IDLE_S (40 s >= 30)", elastic_pick_idle(v, st));
+        st.idle_s = 45;
+        check(elastic_pick_idle(v, st) == -1, "(j5) idleness: ranks 3-4 stay without IDLE_CACHED_S", elastic_pick_idle(v, st));
+        st.idle_cached_s = 60;
+        check(elastic_pick_idle(v, st) == 7, "(j6) IDLE_CACHED_S set: rank 4 after it (90 s)", elastic_pick_idle(v, st));
+        st.keep_present = 7;
+        check(elastic_pick_idle(v, st) == -1, "(j7) KEEP_PRESENT: idleness never goes below it (7 present)", elastic_pick_idle(v, st));
+        std::vector<ElasticSlotView> none = {V(true, true, false, 1, 99), V(false, false, false, 1, 99)};
+        check(elastic_pick(none, 0, 4) == -1 && elastic_retirable(none, 0) == 0, "(j8) every present slot busy: none", 0);
+        // B3 (4.4): rank 3 (moved into sequence 0 first) after ranks 1-2, before 4 even when 4 is idle longer
+        std::vector<ElasticSlotView> r3 = {V(true, false, false, 4, 90), V(true, false, false, 3, 10), V(true, false, false, 2, 6)};
+        check(elastic_pick(r3, 5, 4) == 2, "(j9) rank 2 before 3", elastic_pick(r3, 5, 4));
+        r3[2].present = false;
+        check(elastic_pick(r3, 5, 4) == 1, "(j10) rank 3 before 4 (idle longer)", elastic_pick(r3, 5, 4));
+    }
+    // (k) B3: sequence 0 may take an idle slot's conversation (rank 3) when that loses no newer one (4.4)
+    {
+        ElasticSeq0 x;
+        x.live = true; x.live_used = 200; x.slot_idle_since = 100;   // the live conversation is newer than the slot's
+        check(!elastic_seq0_may_take(x), "(k1) a newer live conversation, held nowhere else, no cache to park it: no", 0);
+        x.cache_parks = true;
+        check(elastic_seq0_may_take(x), "(k2) ... the cache parks it (the move's park): yes", 0);
+        x.cache_parks = false; x.held_by_slot = true;
+        check(elastic_seq0_may_take(x), "(k3) ... another slot holds it: yes", 0);
+        x.held_by_slot = false; x.live_used = 50;
+        check(elastic_seq0_may_take(x), "(k4) the live conversation older than the slot's: yes", 0);
+        x.live_used = 200; x.live = false;
+        check(elastic_seq0_may_take(x), "(k5) nothing live: yes", 0);
+        x.on = false; x.cache_parks = true;
+        check(!elastic_seq0_may_take(x), "(k6) STRATA_METAL_SLOTS_MOVE0=0: never", 0);
+    }
+    // (l) B4 (5.4): the cache's budget grows back to T only after grow_s of T >= B + 256 MiB on every reading, at NORMAL,
+    // and quiet_s after the last withdraw, eviction, retire or an add's cut
+    {
+        const double step = 256.0 * 1048576.0, B = 2.0 * kGB, T = 6.0 * kGB;
+        ElasticGrow g;
+        bool ok = g.feed(100, B, T, 1, 10, 30, step) == 0 && g.feed(105, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(110, B, T, 1, 10, 30, step) == T, "(l1) 10 s of room, nothing cut: grows to T", T);
+        ok = g.feed(111, B, B + step * 0.5, 1, 10, 30, step) == 0;
+        check(ok && g.feed(112, B, T, 1, 10, 30, step) == 0 && g.feed(121, B, T, 1, 10, 30, step) == 0 &&
+              g.feed(122, B, T, 1, 10, 30, step) == T, "(l2) a reading under B + 256 MiB starts the 10 s again", T);
+        g = ElasticGrow{};
+        g.feed(0, B, T, 1, 10, 30, step);
+        ok = g.feed(5, B, T, 2, 10, 30, step) == 0 && g.feed(14, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(24, B, T, 1, 10, 30, step) == T, "(l3) WARN starts it again too", T);
+        g = ElasticGrow{};
+        g.cut(100);
+        ok = g.feed(101, B, T, 1, 10, 30, step) == 0 && g.feed(111, B, T, 1, 10, 30, step) == 0 &&
+             g.feed(129, B, T, 1, 10, 30, step) == 0;
+        check(ok && g.feed(130, B, T, 1, 10, 30, step) == T, "(l4) a cut: 30 s quiet first (10 s of room inside them)", T);
+        g = ElasticGrow{};
+        g.feed(0, B, T, 1, 10, 30, step);
+        g.cut(8);
+        check(g.feed(12, B, T, 1, 10, 30, step) == 0 && g.feed(38, B, T, 1, 10, 30, step) == T,
+              "(l5) a cut resets the run of readings", T);
+        g = ElasticGrow{};
+        check(g.feed(0, T, T, 1, 0, 0, step) == 0 && g.feed(1, B, T, 1, 0, 0, step) == T,
+              "(l6) at T already: nothing; grow_s 0 and quiet_s 0: at once", T);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.cc_grow_s == 10 && st.cc_grow_quiet_s == 30, "(l7) the defaults: STRATA_METAL_CC_GROW_S 10, quiet 30 s", 0);
+    }
+    // (m) B5 (6.2 step 0): swap-outs as pressure.  The rate over an interval of at least 1 s above pps on two intervals
+    // running counts as WARN, until an interval at or below it; a reading sooner than 1 s after the last keeps the
+    // verdict; pps 0 is off; a counter that went down counts as 0
+    {
+        ElasticSwapRate r;
+        bool ok = !r.feed(0, 1000, 1000) && !r.feed(1, 1000 + 500, 1000);
+        check(ok && !r.feed(2, 1500 + 5000, 1000), "(m1) one interval above 1000 pages/s: not yet", 0);
+        check(r.feed(3, 6500 + 2000, 1000) && r.rate == 2000, "(m2) two running: WARN (the rate 2000 pages/s)", 0);
+        check(r.feed(3.5, 8500 + 10, 1000), "(m3) a reading 0.5 s later: the verdict kept", 0);
+        check(!r.feed(4.5, 8510 + 900, 1000), "(m4) the next interval below 1000 pages/s (607): cleared", 0);
+        check(!r.feed(5.5, 9410 + 3000, 1000) && r.feed(6.5, 12410 + 3000, 1000), "(m5) two more above: WARN again", 0);
+        ElasticSwapRate z;
+        check(!z.feed(0, 0, 0) && !z.feed(1, 1000000, 0) && !z.feed(2, 2000000, 0), "(m6) pps 0: off", 0);
+        ElasticSwapRate d;
+        ok = !d.feed(0, 5000, 100) && !d.feed(1, 10, 100) && !d.feed(2, 20, 100);
+        check(ok && d.rate == 10, "(m7) the counter went down: that interval counts 0", 0);
+        ElasticSwapRate g;   // a long gap between readings (the idle wait's tick is 1 s; a solo decode's TICK_MS)
+        ok = !g.feed(0, 0, 1000) && !g.feed(10, 5000, 1000) && !g.feed(20, 10000, 1000);
+        check(ok && g.rate == 500, "(m8) 5000 pages over 10 s: 500 pages/s, below", 0);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.swapout_pps == 1000, "(m9) the default: STRATA_METAL_SLOTS_SWAPOUT_PPS 1000", st.swapout_pps);
+    }
+    // (n) The memory reading's swing (METAL_ELASTIC_B_SPEC.md 20.1).  The wrapped pack (--mmap-experts: the GGUF mapped
+    // and wrapped as one Metal buffer) is wired while the GPU uses it - out of every paging queue - and released some
+    // seconds after its last command buffer, back onto the queues as file-backed pages, which arena_avail counts as
+    // cache macOS can drop.  The rows are host_statistics64 recorded once a second (agent-sdk-mvp
+    // logs/strata/rounds/elastic-b5-probe/vm_stat_1s.log, t - 1792172525 s): a wave of agents ran until about 607
+    // (busy: a window committed just before each reading), Metal released 2.35M pages (38.5 GB, the 38.51 GB wrapped)
+    // at 614, the engine idle and alive to 627.  arena_avail read 29.0 GB running and 67.7 GB idle.  OwnFileCache takes
+    // the engine's own pages out of both queues at every reading: what the file-backed and the inactive + speculative
+    // counts rose by since the last busy reading (the first at most the pack's bytes, the second at most the first)
+    {
+        struct Row {
+            double t, free, spec, inact, purg, file;
+            bool busy;
+        };
+        const Row rec[] = {
+            {596, 707759, 67069, 2122266, 123849, 940927, true},
+            {597, 710541, 67069, 2122802, 131509, 940934, true},
+            {598, 707951, 67069, 2122494, 123838, 940936, true},
+            {599, 700562, 67069, 2121923, 131500, 940936, true},
+            {600, 696615, 67069, 2120935, 123814, 940936, true},
+            {601, 702381, 67069, 2126813, 139189, 940937, true},
+            {602, 701269, 67069, 2126624, 129991, 940937, true},
+            {603, 704311, 67069, 2125898, 136651, 940938, true},
+            {604, 702905, 67069, 2125590, 127929, 940938, true},
+            {605, 706757, 67069, 2125299, 134719, 940938, true},
+            {606, 702213, 67069, 2125301, 126524, 941091, true},
+            {607, 722616, 67070, 2123973, 133689, 940878, false},
+            {608, 743785, 67074, 2139310, 126003, 886551, false},
+            {609, 747155, 67074, 2167300, 133206, 886554, false},
+            {610, 746081, 67074, 2169478, 123863, 886554, false},
+            {611, 748741, 67074, 2183971, 131551, 886554, false},
+            {612, 746106, 67074, 2183649, 123861, 886554, false},
+            {613, 762969, 67074, 2180603, 131525, 886482, false},
+            {614, 764711, 66839, 3293161, 130818, 3236267, false},
+            {615, 758064, 66535, 3330652, 137326, 3235417, false},
+            {616, 759647, 66535, 3365324, 136462, 3235433, false},
+            {617, 764663, 66535, 3395797, 141590, 3235459, false},
+            {618, 762540, 66537, 3397844, 132364, 3235495, false},
+            {619, 766721, 66537, 3428797, 138515, 3235519, false},
+            {620, 765819, 66537, 3431604, 129277, 3235547, false},
+            {621, 769504, 66537, 3454089, 135957, 3235573, false},
+            {622, 767290, 66537, 3453959, 127743, 3235596, false},
+            {623, 772203, 66537, 3453819, 133825, 3235628, false},
+            {624, 770010, 66537, 3453811, 125654, 3235656, false},
+            {625, 774894, 66537, 3453131, 131807, 3235680, false},
+            {626, 758140, 66537, 3452578, 123975, 3235657, false},
+            {627, 756083, 66524, 3452818, 143944, 3232335, false},
+        };
+        const int nrec = (int) (sizeof rec / sizeof rec[0]);
+        const double pg = 16384.0, W = 38.51 * kGB;   // the page; the wrapped pack (GGUF 37.6 GB + the MTP layer)
+        // the run: the recorded rows, then the busy ones again (the next requests: the pack wired once more)
+        std::vector<Row> run(rec, rec + nrec);
+        for (int i = 0; i < 11; ++i) {
+            Row r = rec[i];
+            r.t += 32;
+            run.push_back(r);
+        }
+        auto old_avail = [&](const Row& r) { return arena_avail(r.free * pg, r.purg * pg, r.inact * pg, r.spec * pg, r.file * pg); };
+        OwnFileCache oc;
+        std::vector<double> a_old, a_new;
+        double lo_old = 1e300, hi_old = 0, lo_new = 1e300, hi_new = 0, own_max = 0;
+        for (const Row& r : run) {
+            a_old.push_back(old_avail(r));
+            a_new.push_back(oc.avail(r.free * pg, r.purg * pg, r.inact * pg, r.spec * pg, r.file * pg, W, r.busy));
+            own_max = std::max(own_max, oc.own_file);
+            lo_old = std::min(lo_old, a_old.back()), hi_old = std::max(hi_old, a_old.back());
+            lo_new = std::min(lo_new, a_new.back()), hi_new = std::max(hi_new, a_new.back());
+        }
+        // the cache term alone (available less free and purgeable): the free count itself rose 1.2 GB as the wave ended
+        double clo_old = 1e300, chi_old = 0, clo_new = 1e300, chi_new = 0;
+        for (size_t i = 0; i < run.size(); ++i) {
+            const double fp = (run[i].free + run[i].purg) * pg;
+            clo_old = std::min(clo_old, a_old[i] - fp), chi_old = std::max(chi_old, a_old[i] - fp);
+            clo_new = std::min(clo_new, a_new[i] - fp), chi_new = std::max(chi_new, a_new[i] - fp);
+        }
+        check(hi_old - lo_old > 38 * kGB && chi_old - clo_old > 38 * kGB,
+              "(n1) the recorded run: arena_avail swings 38.7 GB (29.0 running, 67.7 idle)", hi_old - lo_old);
+        check(chi_new - clo_new < 1.0 * kGB && hi_new - lo_new < 1.5 * kGB,
+              "(n2) the engine's own pages out: the cache term within 0.9 GB (a file wired at 608), available 1.4", hi_new - lo_new);
+        check(std::fabs(own_max - 2295176 * pg) < 1e6, "(n3) the most taken out: the file-backed rise from 606 to 614 (37.6 GB)", own_max);
+        bool same_busy = true;
+        for (size_t i = 0; i < run.size(); ++i) same_busy = same_busy && (!run[i].busy || a_new[i] == a_old[i]);
+        check(same_busy, "(n4) a busy reading (the pack wired) is arena_avail's, unchanged", 0);
+        // the ledger over the run: the M5 Max with the live engine's numbers (elastic13-on: 44.83 GB allocated, 12.91 GB
+        // held by the process, 38.51 wrapped), 8 slots of 1.055 GB present, 3 answering and 5 idle, the cache 4096 MiB
+        // with 1500 held and its floor 2048.  The keep set at an idle reading for 4 GB of room (13.3 part 1's step);
+        // then the requests run again.  Read with arena_avail the run opens the gate and retires for nothing
+        auto plan_at = [&](double avail, double keep) {
+            ElasticIn in;
+            in.m.phys = 137438953472.0;
+            in.m.working_set = 128.8 * kGB;
+            in.m.proc_footprint = 25.0 * kGB;
+            in.m.available = avail;
+            in.m.keep_gb = keep / kGB;
+            in.live = 44.83 * kGB + 8 * 1.055 * kGB;
+            in.wrapped = W;
+            in.per = 1.055 * kGB;
+            in.present = 8;
+            in.range = 8;
+            in.idle = 5;
+            in.cc_budget = 4096.0 * 1048576;
+            in.cc_held = 1500.0 * 1048576;
+            in.cc_floor = 2048.0 * 1048576;
+            in.cc_max = 4096.0 * 1048576;
+            return elastic_plan(in);
+        };
+        const int i_keep = 24;   // t = 620: idle, released
+        auto keep_for = [&](double avail, double room) {   // room = A - K - P - M - (Fl - Hc), the RAM term binding
+            return avail - 0.5 * kGB - 1.0 * kGB - (2048.0 - 1500.0) * 1048576 - room;
+        };
+        auto replay = [&](const std::vector<double>& a, double keep, int from, double raise_at_t, int& retire_i, int& deficits,
+                          bool& normal_all) {
+            ElasticGate gate;
+            retire_i = -1;
+            deficits = 0;
+            normal_all = true;
+            for (int i = from; i < (int) run.size(); ++i) {
+                const double k = run[i].t >= raise_at_t ? keep + 17.0 * kGB : keep;
+                const ElasticPlan p = plan_at(a[(size_t) i], k);
+                deficits += p.deficit;
+                normal_all = normal_all && p.normal && p.bind == 0;
+                if (gate.feed(p, run[i].t) && p.retire > 0 && retire_i < 0) retire_i = i;
+            }
+        };
+        int ri = 0, nd = 0;
+        bool nall = false;
+        const double k_old = keep_for(a_old[i_keep], 4.0 * kGB), k_new = keep_for(a_new[i_keep], 4.0 * kGB);
+        replay(a_old, k_old, i_keep, 1e300, ri, nd, nall);
+        check(ri >= 0 && nd > 0 && run[(size_t) ri].busy,
+              "(n5) arena_avail, keep set idle for 4 GB of room: the requests' readings retire a slot for nothing", a_old[(size_t) ri]);
+        replay(a_new, k_new, i_keep, 1e300, ri, nd, nall);
+        check(ri < 0 && nd == 0 && nall, "(n6) the engine's own pages out: no deficit, no retire, NORMAL on every reading", k_new);
+        // a real shortfall still retires within the gate's time: the sim file's keep raised by 17 GB (the VM) at 622
+        replay(a_new, k_new, i_keep, 622, ri, nd, nall);
+        check(ri >= 0 && run[(size_t) ri].t == 623, "(n7) the keep raised by 17 GB at 622 (idle): the gate's second reading retires (623)",
+              ri >= 0 ? run[(size_t) ri].t : -1);
+        replay(a_new, k_new, i_keep, 628, ri, nd, nall);   // the busy rows again start at 628
+        check(ri >= 0 && run[(size_t) ri].busy && run[(size_t) ri].t == 629,
+              "(n8) the keep raised while the requests run (628 on): retired at the second reading", ri >= 0 ? run[(size_t) ri].t : -1);
+        // edges
+        OwnFileCache e;
+        const double a0 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, false);
+        check(a0 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB) && e.own_file == 0,
+              "(n9) no busy reading yet: nothing taken out (arena_avail)", a0);
+        e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 15 * kGB, W, true);
+        const double a1 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB, W, false);
+        check(e.own_file == 0 && a1 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB),
+              "(n10) the file-backed count below the base (others' cache dropped): nothing taken out, the drop counts", a1);
+        const double a2 = e.avail(10 * kGB, 2 * kGB, 90 * kGB, 1 * kGB, 70 * kGB, W, false);
+        check(std::fabs(e.own_file - W) < 1e6 && std::fabs(a2 - (12 * kGB + (70 * kGB - W))) < 1e6,
+              "(n11) a rise beyond the pack's bytes: the pack's 38.51 GB out, the rest counts", a2);
+        OwnFileCache s;
+        s.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 15 * kGB, 0, true);
+        const double a3 = s.avail(10 * kGB, 2 * kGB, 60 * kGB, 1 * kGB, 50 * kGB, 0, false);
+        check(s.own_file == 0 && a3 == arena_avail(10 * kGB, 2 * kGB, 60 * kGB, 1 * kGB, 50 * kGB),
+              "(n12) nothing wrapped (a streamed engine): nothing taken out", a3);
+        // the inactive term too: others' inactive pages fewer than others' file pages (the inactive term binds), the
+        // pack released into the inactive queue.  Taking it out of the file term alone would read 11 GB high
+        OwnFileCache q;
+        const double qb = q.avail(10 * kGB, 2 * kGB, 8 * kGB, 1 * kGB, 20 * kGB, W, true);
+        const double qi = q.avail(10 * kGB, 2 * kGB, 8 * kGB + W, 1 * kGB, 20 * kGB + W, W, false);
+        check(std::fabs(qi - qb) < 1e6 && std::fabs(qb - 21 * kGB) < 1e6,
+              "(n13) released into the inactive queue, the inactive term binding: the busy reading (21 GB), not 32", qi);
+        const double qa = q.avail(10 * kGB, 2 * kGB, 8 * kGB + 5 * kGB, 1 * kGB, 20 * kGB + W, W, false);
+        check(std::fabs(qa - qb) < 1e6, "(n14) released mostly onto the active queue (5 GB inactive): still the busy reading", qa);
+        const ElasticSettings st = ElasticSettings::from_env();
+        check(st.own_file, "(n15) the default: STRATA_METAL_SLOTS_OWN_FILE on (0 reads arena_avail as before)", 0);
+    }
+    // (o) B3's move after a skipped park (20.2).  park_current returns true when it skipped the park as well (make_room,
+    // the RAM admission or floor, bad_alloc): the copy into sequence 0 may go ahead only when it loses no newer
+    // conversation - nothing was live, the live one is older than the slot's, another slot holds it, or the cache now
+    // holds it (its best match all of it but at most the last token, the reuse rule)
+    {
+        ElasticSeq0 x;
+        x.on = true;
+        x.live = true;
+        x.live_used = 200;         // a request's DONE after the slot's turn ended
+        x.slot_idle_since = 100;
+        x.cache_parks = true;      // what made it rank 3
+        check(elastic_seq0_move_keeps_live(x, 1500, 1499) && elastic_seq0_move_keeps_live(x, 1500, 1500),
+              "(o1) live newer, the park stored it (1499 or 1500 of 1500): the move goes ahead", 0);
+        check(!elastic_seq0_move_keeps_live(x, 1500, 0), "(o2) live newer, the park skipped (nothing cached): no move, rank 4", 0);
+        check(!elastic_seq0_move_keeps_live(x, 1500, 1200), "(o3) live newer, only an older shorter entry (1200): no move", 0);
+        ElasticSeq0 y = x;
+        y.live = false;
+        check(elastic_seq0_move_keeps_live(y, 0, 0), "(o4) nothing live: the move loses nothing", 0);
+        y = x;
+        y.live_used = 50;
+        check(elastic_seq0_move_keeps_live(y, 1500, 0), "(o5) the live one older than the slot's: the move goes ahead", 0);
+        y = x;
+        y.held_by_slot = true;
+        check(elastic_seq0_move_keeps_live(y, 1500, 0), "(o6) another slot holds the live one: the move goes ahead", 0);
+        y = x;
+        y.on = false;
+        check(!elastic_seq0_move_keeps_live(y, 1500, 1500), "(o7) STRATA_METAL_SLOTS_MOVE0=0: never", 0);
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

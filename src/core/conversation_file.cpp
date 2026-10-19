@@ -643,7 +643,12 @@ struct Out {
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
+#if defined(STRATA_GPU_METAL)
+    // B4: a checkpoint's state is ConversationBytes, with its own allocator (conversation_buffer.hpp)
+    template<class T, class A> void vec(const std::vector<T, A>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
+#else
     template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
+#endif
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
@@ -735,7 +740,11 @@ struct In {
         if (n > (uint64_t) std::numeric_limits<size_t>::max() / (elem ? elem : 1)) return fail("element count too large");
         return true;
     }
+#if defined(STRATA_GPU_METAL)
+    template<class T, class A> bool vec(std::vector<T, A>& v, uint64_t limit = UINT64_MAX) {   // B4: any allocator
+#else
     template<class T> bool vec(std::vector<T>& v, uint64_t limit = UINT64_MAX) {
+#endif
         uint64_t n = 0;
         if (!count(n, sizeof(T), limit)) return false;
         v.resize((size_t) n);
