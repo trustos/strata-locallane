@@ -1702,3 +1702,42 @@ were busy ones (`busy=1`), and the gap is the hysteresis, not the reading.
   - B6's touch;
   - §5.3's add eviction, the CRITICAL floor eviction and an eviction at site (c) not run on the real weights;
   - the VM's 17 GB is still the sim file's.
+
+### 20.6 The start's reading without the pack's own pages (2026-10-19, d7b4992)
+
+20.5's "before the first window there is no base" showed on the live Mac: the same Mac read 26 to 82 GB at a start, as
+the pack's pages (IQ3_S, 55.71 GB wrapped) sat in the file cache or not, so the start made 8 slots on one restart and
+0 on the next. With the VM up the honest figure was about 22-25 GB.
+
+- **The rule.** Before the first busy reading (`init_slots` under `STRATA_METAL_SLOTS_ELASTIC=1`, and the driver's
+  readings until a window runs) the whole wrapped pack comes out of both the file-backed and the inactive + speculative
+  terms (`arena_avail_own_out`; `OwnFileCache::start_whole`). Which queue its pages sit on is unknown, so the reading
+  errs low (by the pack's pages that are active or not resident), never high; the first busy reading gives 20.1's base.
+- **The setting.** `STRATA_METAL_SLOTS_OWN_START` (default 1; 0: as 20.1, nothing taken out before the base).
+- **Checks.** `arena_budget_test` n9a-n9e. The live start at 10:45: available 79.7 -> 24.0 GB, 4 slots, a fifth added
+  at the first agent.
+- **The cost.** A start can make few slots, even 0; slots are then added at admission once the first agents arrive
+  (seconds, 7 ms an add).
+
+### 20.7 The start's reading while the GPU still holds the pack wired (2026-10-19, db37817 + b60c6dd)
+
+One live start read 12.6 GB where about 24 GB were (0 slots; the first admission's room was 11.0 GB).
+
+- **The cause.** The GPU's wiring of the last command buffer lasts a few seconds (stream.cpp), and the load's own GPU
+  work comes just before `init_slots`. A wired pack is in neither the file-backed nor the inactive count: measured
+  with the engine idle, `vm_stat` read 65.4 GB wired and 13.4 GB file-backed, while `mincore` found all 54.82 GB of the
+  shard resident. 20.6 took the whole pack out of a 14 GB file cache that held none of it.
+- **The rule.** macOS's wired count at least the pack's bytes means the pack is still wired: nothing comes out
+  (`arena_pack_wired`). Unwired, this Mac's wired count is 6.2-6.5 GB (about 22 GB with the VM up); wired, 61-65 GB,
+  so the two sides lie far apart. That reading is then the base, as a busy one is (20.7b: `OwnFileCache` takes its
+  file-backed and queue counts; `init_slots` sets them), so the readings after it take the rise as 20.1 when the pack
+  unwires a few seconds later. Without 20.7b the first start read right (43.1 GB, 8 slots) and then dipped 11 GB low
+  (room -1.4 GB, then 0.08 GB) once the pack unwired, until the first request.
+- **The setting.** `STRATA_METAL_SLOTS_OWN_WIRED` (default 1; 0: 20.6 even with the pack wired).
+- **Measured and dropped:** `mincore` on the pack: it works across processes but takes 0.8 s a pass over 54.8 GB, and
+  it reports wired pages as resident, so it cannot tell the two cases apart.
+- **Checks.** `arena_budget_test` n9f-n9k; batch_e2e's slot stages 22 of 22 (twice) and the self-test 62 of 62; four
+  back-to-back starts at keep 11 with the VM off: 42.6-42.8 GB, 8 slots, room 11.6-12.0 GB before the first request
+  and about 10.6 GB after it, no retire. Live since 13:10 (pinned worktree daily-b60c6dd).
+- **Left.** A start that comes after the pack unwired still takes 20.6's path and can read low until the first
+  request (live 13:10: room 1.8 GB at the start, 8.6 GB after the first requests). It never reads high.
