@@ -176,7 +176,7 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
         else {
             std::vector<double> sz;
             for (const gguf::Tensor* x : mx8_cand_) sz.push_back((double) mx8::mx8_bytes(x->type, (int) x->shape[1], (int) x->shape[0]));
-            const double room = cc_yield ? cy.room : slot_room(f, stream_, made);
+            const double room = cc_yield ? cy.room : strata::metal_engine::slot_room(f, stream_, made);
             const double fl = cc_yield ? cy.floor : f.reserve, bud = cc_yield ? cy.budget : f.reserve;
             const Mx8Fit mf = mx8_fit(room, fl, bud, sz);
             for (int i : mf.picked) mx8_pick.push_back(mx8_cand_[(size_t) i]);
