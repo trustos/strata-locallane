@@ -111,8 +111,22 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
                              "%.2f GB allocated)\n", pb_.C, ((double) cx_->allocated() - a0) / gb, (double) cx_->allocated() / gb);
     }
     // 2. read memory, 3. the rule (arena_budget.h)
-    const ArenaMem am = mem_reading();
+    ArenaMem am = mem_reading();
     const double wrapped = stream_ ? 0.0 : (double) W_.bytes + (double) Wm_.bytes;
+    // 20.6 (elastic only, STRATA_METAL_SLOTS_OWN_FILE and STRATA_METAL_SLOTS_OWN_START not 0): the start's reading takes
+    // the wrapped pack out of the file cache (arena_avail_own_out), as the driver's readings do from the first window on
+    if (env_is("STRATA_METAL_SLOTS_ELASTIC", "1") && !env_is("STRATA_METAL_SLOTS_OWN_FILE", "0") &&
+        !env_is("STRATA_METAL_SLOTS_OWN_START", "0") && wrapped > 0 && am.available > 0) {
+        vm_statistics64_data_t vs;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
+            const double pg = (double) vm_page_size, was = am.available;
+            am.available = arena_avail_own_out(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
+                                               vs.speculative_count * pg, vs.external_page_count * pg, wrapped);
+            std::fprintf(stderr, "strata metal: batch slots: the start's reading takes the wrapped pack (%.2f GB) out of the file "
+                                 "cache (20.6): available %.1f -> %.1f GB\n", wrapped / gb, was / gb, am.available / gb);
+        }
+    }
     const bool forced = env_is("STRATA_METAL_SLOTS_FORCE", "1");
     // A2 (opt-in): the conversation cache gives way to the slots - the rule runs with the cache at its floor
     // (STRATA_METAL_CC_FLOOR_MIB, default 2048), and the cache gets what is left beside the slots made (slots_fit_cc)
@@ -511,6 +525,8 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
         static const mach_port_t host = mach_host_self();   // once: each call takes a send right
         if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
+            static const bool start_whole = !env_is("STRATA_METAL_SLOTS_OWN_START", "0");
+            own_cache_.start_whole = start_whole;
             const bool first = own_cache_.file_base < 0;
             in.file = (double) vs.external_page_count * pg;
             in.m.available = own_cache_.avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,

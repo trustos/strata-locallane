@@ -975,9 +975,30 @@ int main() {
               "(n8) the keep raised while the requests run (628 on): retired at the second reading", ri >= 0 ? run[(size_t) ri].t : -1);
         // edges
         OwnFileCache e;
+        e.start_whole = false;
         const double a0 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, false);
         check(a0 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB) && e.own_file == 0,
-              "(n9) no busy reading yet: nothing taken out (arena_avail)", a0);
+              "(n9) no busy reading yet, STRATA_METAL_SLOTS_OWN_START=0: nothing taken out (arena_avail)", a0);
+        {   // 20.6: no busy reading yet (the default): the whole pack out of both terms, never above arena_avail
+            OwnFileCache z;
+            const double i1 = 30 * kGB + W, f1 = 50 * kGB + W;   // the pack idle on the inactive queue: 12 + min(31, 50) = 43
+            const double b1 = z.avail(10 * kGB, 2 * kGB, i1, 1 * kGB, f1, W, false);
+            check(std::fabs(b1 - 43 * kGB) < 1e6 && std::fabs(z.own_file - W) < 1e6 && std::fabs(z.own_queue - W) < 1e6 &&
+                      std::fabs(b1 - arena_avail_own_out(10 * kGB, 2 * kGB, i1, 1 * kGB, f1, W)) < 1e6,
+                  "(n9a) no busy reading yet: the pack idle on the inactive queue comes out whole (43 GB, not 81.5)", b1);
+            const double b2 = arena_avail_own_out(10 * kGB, 2 * kGB, 20 * kGB, 1 * kGB, 50 * kGB + W, W);   // the pack active
+            check(std::fabs(b2 - 12 * kGB) < 1e6 && b2 <= arena_avail(10 * kGB, 2 * kGB, 20 * kGB, 1 * kGB, 50 * kGB + W),
+                  "(n9b) the pack active (not on the inactive queue): the reading errs low (12 GB), never high", b2);
+            const double b3 = arena_avail_own_out(10 * kGB, 2 * kGB, 5 * kGB, 0, 3 * kGB, W);   // fewer pages than the pack
+            check(b3 == 12 * kGB, "(n9c) less file cache than the pack: free + purgeable only", b3);
+            // the live Mac, 2026-10-19 09:25 (vm_stat): free 11.6, inactive 65.4, file-backed 68.2 GB, pack 55.7 GB
+            const double b4 = arena_avail_own_out(11.6 * kGB, 1.1 * kGB, 65.4 * kGB, 0, 68.2 * kGB, 55.7 * kGB);
+            check(std::fabs(b4 - 22.4 * kGB) < 1e7, "(n9d) the live Mac with the VM up: 22.4 GB, not 78.1", b4);
+            z.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, true);   // the first busy reading: the base as before
+            const double b5 = z.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, false);
+            check(b5 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB) && z.own_file == 0,
+                  "(n9e) after the first busy reading: the base rule (20.1) as before", b5);
+        }
         e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 15 * kGB, W, true);
         const double a1 = e.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB, W, false);
         check(e.own_file == 0 && a1 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 12 * kGB),

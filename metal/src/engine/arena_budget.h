@@ -130,6 +130,8 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
 struct OwnFileCache {
     double file_base = -1, queue_base = -1;   // the file-backed and inactive + speculative bytes at the last busy reading
     double own_file = 0, own_queue = 0;       // the last reading's: the engine's bytes taken out of each
+    bool start_whole = true;                  // 20.6 (STRATA_METAL_SLOTS_OWN_START, default 1): before any busy reading
+                                              // the whole pack comes out of the file-backed count (0: nothing, as 20.1)
     double avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b, double wrapped,
                  bool busy) {
         const double queue = inactive_b + speculative_b;
@@ -138,13 +140,29 @@ struct OwnFileCache {
             queue_base = queue;
         }
         own_file = own_queue = 0;
-        if (file_base >= 0 && wrapped > 0) {
+        if (file_base < 0 && wrapped > 0 && start_whole) {
+            own_file = std::min(wrapped, file_b);   // 20.6: before the first busy reading the GPU has not wired the pack:
+            own_queue = std::min(queue, own_file);  // its resident pages are all file-backed, so all of it comes out of both
+                                                    // terms (which queue they sit on is unknown: the reading errs low)
+        } else if (file_base >= 0 && wrapped > 0) {
             own_file = std::clamp(file_b - file_base, 0.0, wrapped);
             own_queue = std::clamp(queue - queue_base, 0.0, own_file);
         }
         return free_b + purgeable_b + std::min(queue - own_queue, file_b - own_file);
     }
 };
+
+/// 20.6: the start's reading for elastic slots (init_slots, before any window): arena_avail with the wrapped pack's
+/// bytes out of the file-backed count.  The GPU has not wired the pack yet, so its resident pages are all file-backed
+/// (active or inactive); arena_avail counted up to all of them as cache macOS could drop (26 to 82 GB on the same Mac,
+/// 2026-10-19, as the pack's pages sat active or inactive).  Which queue they sit on is unknown, so the pack comes out of
+/// both terms: the reading errs low (by the pack's pages not resident or active), never high; the driver's first busy
+/// reading (OwnFileCache) then gives the exact base, and slots are added at admission.
+inline double arena_avail_own_out(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b,
+                                  double wrapped) {
+    const double queue = inactive_b + speculative_b;
+    return free_b + purgeable_b + std::min(queue - std::min(wrapped, queue), file_b - std::min(wrapped, file_b));
+}
 
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
