@@ -653,6 +653,30 @@ class Server:
         if not ok_answer(r):
             raise RuntimeError(f"[{self.name}] the throwaway request failed: {brief(r)}")
 
+    def fill_slots(self, n: int = 8, timeout: float = 60.0) -> int:
+        """Elastic slots (20.6): the start's reading errs low, so an engine may start with fewer than `n` slots and add the
+        others at admission.  Send `n` short requests at once until /health shows `n` present (at most 3 rounds), as the
+        first agents of a day would; returns the present count.  A no-op when `n` are present already."""
+        def present() -> int:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                c.request("GET", "/health")
+                return int(json.loads(c.getresponse().read()).get("slots", {}).get("present", 0))
+            except Exception:
+                return -1
+        k = present()
+        for r in range(3):
+            if k >= n:
+                break
+            reqs = [Req(self.url, [{"role": "user", "content": f"Zulu fill {r}-{i}. Say hello."}], 8, f"fill{r}-{i}").start()
+                    for i in range(n)]
+            for q in reqs:
+                q.wait(timeout)
+            self.idle(20.0)
+            k = present()
+        say(f"  [{self.name}] fill_slots: {k} of {n} present")
+        return k
+
     def idle(self, timeout: float = 20.0) -> bool:
         """Wait until the server has no request in flight (GET /v1/status), at most `timeout` s.  A server stopped while
         its request threads still stream can abort at exit (Python cannot take stdout's lock at interpreter shutdown
@@ -2003,6 +2027,7 @@ def stage_elastic(run: Run) -> None:
         hl = HealthLog(srv)
         try:
             srv.throwaway()
+            srv.fill_slots(8)
             hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
             s0 = hl.last()
             run.check(st, "start: /health says elastic, 8 of 8 present, D1's keys kept, room and pressure shown",
@@ -2579,6 +2604,7 @@ def stage_elastic5(run: Run) -> None:
         hl = HealthLog(srv)
         try:
             srv.throwaway()
+            srv.fill_slots(8)
             t_up = now()
             hl.wait(lambda s: s.get("elastic") is True and s.get("room_mib") is not None, 15)
             watched = [x for x in srv.elog.since(0) if "memory-pressure events watched" in x]

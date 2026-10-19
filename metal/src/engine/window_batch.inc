@@ -2085,14 +2085,18 @@ int Window::selftest() {
             bool g = read_room((int) idle_q.size(), in0, p0);
             line("the real reading", in0, p0);
             g = g && plan_eq(p0, elastic_plan(in0)) && in0.live == (double) cx_->live() && in0.present == n && in0.range == n_slots() &&
-                in0.per == (double) per && in0.m.keep_gb < 0;
+                in0.per == (double) per && (std::getenv("STRATA_METAL_KEEP_FREE_GB") ? in0.m.keep_gb >= 0 : in0.m.keep_gb < 0);
             // the keep that puts the RAM term 1 GB + 1.5 slots under 0 for a reading taken just before (2 retires asked):
             // pinned again before the gate's second reading, because macOS's available moves by GBs within a second
             // (the first run of this test: 44.6 to 72.5 GB around this step)
             double keep_x = 0;
             char body[64] = "";
             auto pin = [&]() {
-                const ArenaMem m = mem_reading();
+                // the reading slot_room takes (20.6: the pack out of the file cache before a busy reading), not mem_reading's
+                ElasticIn ri;
+                ElasticPlan rp;
+                read_room((int) idle_q.size(), ri, rp);
+                const ArenaMem& m = ri.m;
                 const double us = present(n) ? elastic_untouched((double) per, 0) : 0.0;
                 keep_x = m.available - arena_ple_reserve(m) - 1.0 * kGB - us + 1.0 * kGB + 1.5 * (double) per;
                 std::snprintf(body, sizeof body, "keep_gb %.6f\n", keep_x / gb);
