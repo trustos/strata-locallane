@@ -1943,6 +1943,18 @@ def room_gb(sl: dict) -> float | None:
     return None if m is None else m * 2 ** 20 / GB
 
 
+def keep_default(run: "Run", phys: float) -> float:
+    """The engine's keep when the sim file sets none: STRATA_METAL_KEEP_FREE_GB from the config's env (or this
+    process's), else arena_keep's default max(7 GB, 15% of the RAM)."""
+    e = (run.cfg.get("env") or {}).get("STRATA_METAL_KEEP_FREE_GB", os.environ.get("STRATA_METAL_KEEP_FREE_GB"))
+    try:
+        if e is not None and float(e) >= 0:
+            return float(e)
+    except ValueError:
+        pass
+    return max(7.0, 0.15 * phys)
+
+
 def el_converge(srv: Server, sim: SimFile, target: float, k0: float, tries: int = 6) -> float | None:
     """The sim file's keep set so /health's room is `target` GB (within 0.4): the memory other programs took before the
     VM.  /health's room comes from the engine's SLOTS lines (one at each move of 256 MiB, at most one a second)."""
@@ -1970,7 +1982,7 @@ def stage_elastic(run: Run) -> None:
     p = run.prompts
     per = seq_bytes(run.max_context) / GB
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)                                # arena_keep's default
+    k0 = keep_default(run, phys)   # the engine's keep: the config's, else arena_keep's default
     target = EL_VM_GB - (1.0 + (EL_RETIRE - 0.5) * per)       # the room before the VM: after it the deficit asks for 4
     A = [(f"a{i}", p.user(300 + 120 * i, 700 + i, OPENERS[i]), 256) for i in range(8)]
     L = [(f"l{i}", p.user(600, 720 + i, OPENERS[8 + i], EL_LONG_ASK), 2048) for i in range(3)]
@@ -2187,7 +2199,7 @@ def stage_elastic0(run: Run) -> None:
     Y = [(f"y{i}", p.user(400 + 150 * i, 790 + i, OPENERS[i + 12]), 256) for i in range(3)]
     refs = run.ensure_refs(st, Z + Y)
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     sim = SimFile(run.out / "elastic0-sim.txt")
     env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
            "STRATA_METAL_SLOTS_SIM": str(sim.path)}
@@ -2322,7 +2334,7 @@ def stage_elastic3(run: Run) -> None:
     convs = [("c", CC_CONVS[0]), ("d", CC_CONVS[1])]
     refs = two_turn_alone(run, st, convs, mt)
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     data: dict = {}
 
     def one(name: str, move: bool, retire: bool = True) -> dict:
@@ -2449,7 +2461,7 @@ def stage_elastic4(run: Run) -> None:
     p = run.prompts
     mt = EL4_TOKENS
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     names = [f"c{i}" for i in range(len(EL4_CONVS))]
     m0 = {n: cc_messages(p, c, 0, []) for n, c in zip(names, EL4_CONVS)}
     m1: dict = {}
@@ -2727,7 +2739,7 @@ def stage_elastic13(run: Run) -> None:
     p = run.prompts
     per = seq_bytes(run.max_context) / GB
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     C = [(f"e13c{i}", p.user(400 + 100 * i, 860 + i, OPENERS[i + 2]), 128) for i in range(3)]
     P = [(f"e13p{i}", p.user(300 + 80 * i, 870 + i, OPENERS[i + 6]), 160) for i in range(8)]
     S = [("e13s0", p.user(600, 880, OPENERS[16], EL_LONG_ASK), 768), ("e13s1", p.user(400, 881, OPENERS[17]), 128)]
@@ -2846,7 +2858,7 @@ def el8_run(run: Run, name: str, own: bool) -> dict:
     p = run.prompts
     per = seq_bytes(run.max_context) / GB
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     target = EL_VM_GB - (1.0 + (EL_RETIRE - 0.5) * per)       # elastic's: the VM's keep then asks for 4 retires
     W = [(f"e8w{i}", p.user(300 + 60 * i, 900 + i, OPENERS[i]), 192) for i in range(8)]
     A = [(f"e8a{i}", p.user(320 + 60 * i, 910 + i, OPENERS[8 + i]), 256) for i in range(8)]
@@ -2979,7 +2991,7 @@ def stage_elastic3s(run: Run) -> None:
     p = run.prompts
     slots_m = [(f"s{c}t0", cc_messages(p, c, 0, []), mt) for c in (13, 15)]
     phys = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / GB
-    k0 = max(7.0, 0.15 * phys)
+    k0 = keep_default(run, phys)
     sim = SimFile(run.out / "elastic3s-sim.txt")
     env = {"STRATA_METAL_CC_YIELD": "1", "STRATA_METAL_SLOTS_IDLE_S": "3600", "STRATA_METAL_SLOTS_ELASTIC": "1",
            "STRATA_METAL_SLOTS_SIM": str(sim.path)}
