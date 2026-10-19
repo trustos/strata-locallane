@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <vector>
 
 namespace strata::metal_engine {
 
@@ -236,6 +237,25 @@ inline SlotCacheFit slots_fit_cc(const ArenaMem& m, bool streamed, double wrappe
     r.made = forced ? std::max(want, 0) : (r.f.n < 2 ? 0 : r.f.n);
     r.room = slot_room(r.f, streamed, r.made, &r.bind);
     r.cache = std::min(r.budget, std::max(r.floor, r.room));
+    return r;
+}
+
+/// The int8 path's copies (STRATA_METAL_MX8; window_batch.inc init_slots) come after the slots: they never cost a
+/// slot.  `room` is what the slot rule's terms leave beside the slots made (slot_room, the cache not counted); the
+/// copies get what is left of it beside the cache's floor, each copy whole, in the order given, one that does not fit
+/// skipped; the cache then gets the rest of the room, clamped to [floor, budget].  Without A2 the cache is fixed:
+/// floor == budget == the cache's budget, and the copies get the room beside the whole of it.
+struct Mx8Fit {
+    std::vector<int> picked;   // indices into `sizes`, in order
+    double bytes = 0;          // their sum
+    double cache = 0;          // the cache's budget once they are in
+};
+inline Mx8Fit mx8_fit(double room, double floor, double budget, const std::vector<double>& sizes) {
+    Mx8Fit r;
+    double left = room - floor;
+    for (int i = 0; i < (int) sizes.size(); ++i)
+        if (sizes[i] <= left) { r.picked.push_back(i); r.bytes += sizes[i]; left -= sizes[i]; }
+    r.cache = std::min(budget, std::max(floor, room - r.bytes));
     return r;
 }
 

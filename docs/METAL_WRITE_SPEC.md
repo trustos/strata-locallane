@@ -668,3 +668,21 @@ whose sub-scale is per 16 rather than per 32, so its kernel chunk (TK) is 16.
   rounding of exact), but bitwise batch-against-single parity (`strata_parity.py` at 8) no longer holds with the
   flag on. The canaries judge the answers, not the bits.
 - Memory: ~3.3 GB of copies.
+
+## The int8 copies after the slots (2026-10-19 09:10)
+
+On the night of 2026-10-19 (IQ3_S, 133 copies, 3.51 GB) the copies were made in `Window::init`, before the slot
+rule read memory, so they came off its RAM term: 3 of 5 live starts made 7 of 8 slots, and the conversation cache
+got 2.1-3.9 GiB (5.0-6.2 without them). They act only from `STRATA_METAL_MX8_MIN` rows, which only batch slots
+reach, so they now wait for the slots: `Window::init` lists the candidates (biggest first, ties by name), and
+`init_slots`, once the slots are decided, gives them what the slot rule's terms leave beside the slots made and the
+cache's floor (A2) or its whole budget (no A2) (`arena_budget.h` `mx8_fit`: each copy whole, in order, one that does
+not fit skipped); the cache gets the rest, clamped to [floor, budget]. Fewer slots made than `STRATA_METAL_MX8_MIN`:
+no copies. Each start logs the pick ("the int8 copies after the slots: N of M tensors, X of Y GB, from Z GB left
+beside n slots and the cache's floor"). A tensor without a copy runs the lane path, as before. With the flag off
+nothing changes, the log included. Tests: `arena_budget_test` (i).
+
+First starts (strata_parity, a pause): calm, 81.9 GB available: 8 slots, 133 of 133 copies, cache 11,234 MiB.
+Back to back, 28-29 GB available: 2 slots, no copies (the rule's reading counts the engine's own wrapped weights
+when macOS has them inactive: the same engine read 81.9 and 29.0 GB within minutes, and a 2-minute wait did not
+change the second; a test engine's reading, not the live one's 39.7-45.2).

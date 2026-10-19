@@ -162,8 +162,34 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
                          "%.2f GB, wrapped %.2f GB, RAM %.1f GB, GPU working set %.1f GB, available %.1f GB]\n",
                  made, want, per / gb, (long long) max_cells_, note.c_str(), terms.c_str(), stream_ ? "streamed" : "wrapped",
                  am.allocated / gb, am.proc_footprint / gb, wrapped / gb, am.phys / gb, am.working_set / gb, am.available / gb);
+    // the int8 path (STRATA_METAL_MX8): its copies come after the slots (arena_budget.h mx8_fit), from what the terms
+    // leave beside the slots made and the cache's floor (A2) or its whole budget (no A2); none when fewer slots are made
+    // than the rows it starts from
+    std::vector<const gguf::Tensor*> mx8_pick;
+    double mx8_got = 0, cc_after = cc_yield ? cy.cache : 0;
+    if (mx8_asked_ && !stream_) {
+        const char* why = nullptr;
+        if (made < mx8_min_) why = "fewer slots made than the rows it starts from";
+        else {
+            std::vector<double> sz;
+            for (const gguf::Tensor* x : mx8_cand_) sz.push_back((double) mx8::mx8_bytes(x->type, (int) x->shape[1], (int) x->shape[0]));
+            const double room = cc_yield ? cy.room : slot_room(f, stream_, made);
+            const double fl = cc_yield ? cy.floor : f.reserve, bud = cc_yield ? cy.budget : f.reserve;
+            const Mx8Fit mf = mx8_fit(room, fl, bud, sz);
+            for (int i : mf.picked) mx8_pick.push_back(mx8_cand_[(size_t) i]);
+            mx8_got = mf.bytes;
+            if (cc_yield) cc_after = mf.cache;
+            double all = 0;
+            for (double b : sz) all += b;
+            std::fprintf(stderr, "strata metal: batch slots: the int8 copies after the slots (STRATA_METAL_MX8): %zu of %zu tensors, "
+                                 "%.2f of %.2f GB, from %.2f GB left beside %d slots and the cache's %s %.2f GB\n",
+                         mx8_pick.size(), mx8_cand_.size(), mf.bytes / gb, all / gb, (room - fl) / gb, made,
+                         cc_yield ? "floor" : "budget", fl / gb);
+        }
+        if (why) std::fprintf(stderr, "strata metal: batch slots: no int8 copies (STRATA_METAL_MX8): %s (%d < %d)\n", why, made, mx8_min_);
+    }
     if (cc_yield) {   // A2: the cache's budget, in whole MiB; the arena (streamed, planned next) and the driver take it from here
-        const int64_t asked_mib = (int64_t) (cy.budget / 1048576.0 + 0.5), given_mib = std::min(asked_mib, (int64_t) (cy.cache / 1048576.0));
+        const int64_t asked_mib = (int64_t) (cy.budget / 1048576.0 + 0.5), given_mib = std::min(asked_mib, (int64_t) (cc_after / 1048576.0));
         g_cc_budget_mib = given_mib;
         g_host_reserve = (double) given_mib * 1048576.0;
         const char* term = cy.bind == 0 ? "the RAM term (available - keep)" : cy.bind == 1 ? "the anonymous cap" : "the resident cap";
@@ -174,7 +200,13 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
         else if (cy.made == want) why = std::string("all ") + std::to_string(want) + " slots fit beside the floor; " + room;
         else if (cy.made >= 2) why = "slot " + std::to_string(cy.made + 1) + " does not fit beside the floor; " + room;
         else why = std::string("fewer than 2 slots fit beside the floor (the rule allows ") + std::to_string(cy.f.n) + "): none; " + room;
-        why += cy.room >= cy.budget ? ", the whole cache fits" : cy.room < cy.floor ? ", under the floor: the cache keeps its floor" : ", all of it to the cache";
+        if (mx8_got > 0) {
+            char m8[96];
+            std::snprintf(m8, sizeof m8, ", %.2f GB of it to the int8 copies", mx8_got / gb);
+            why += m8;
+        }
+        why += cy.room - mx8_got >= cy.budget ? ", the whole cache fits" : cy.room - mx8_got < cy.floor ? ", under the floor: the cache keeps its floor"
+                                                                  : mx8_got > 0 ? ", the rest to the cache" : ", all of it to the cache";
         std::fprintf(stderr, "strata metal: batch slots: the conversation cache gives way (STRATA_METAL_CC_YIELD=1): %d slots made, conversation "
                              "cache %lld of %lld MiB (floor %lld MiB); why: %s\n", fit < 2 ? 0 : fit, (long long) given_mib,
                      (long long) asked_mib, (long long) (cy.floor / 1048576.0 + 0.5), why.c_str());
@@ -239,6 +271,7 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     }
     std::fprintf(stderr, "strata metal: batch slots: %d sequences made (%.2f GB, %.2f GB allocated now) in %.0f ms\n", (int) seqs_.size(),
                  ((double) cx_->allocated() - a0) / gb, (double) cx_->allocated() / gb, now_ms() - t0);
+    if (!mx8_pick.empty()) mx8_build(mx8_pick);
     if (selftest_on) {
         const int rc = selftest();
         std::fflush(nullptr);

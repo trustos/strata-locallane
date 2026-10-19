@@ -469,6 +469,64 @@ int main() {
             check(y.made == 0 && y.bind == 2 && y.cache == fl, "(h) a 50 GB mapped n-gram table: the resident cap binds, no slot, the floor", y.room);
         }
     }
+    // (i) the int8 copies after the slots (STRATA_METAL_MX8, mx8_fit).  IQ3_S's 133 candidates come to 3.51 GB (the
+    // biggest output.weight, 0.64 GB); the night of 2026-10-19 the copies were made before the slot rule and took 3.5
+    // GB off `available`: 7 of 8 slots on 3 of 5 starts.  After the slots they never cost one.  Sizes here: the biggest
+    // first, as Window::init sorts them (0.64, then 0.12 x 20, then 0.0235 x 20 = 3.51 GB).
+    {
+        std::vector<double> sz{0.64 * kGB};
+        for (int i = 0; i < 20; ++i) sz.push_back(0.12 * kGB);
+        for (int i = 0; i < 20; ++i) sz.push_back(0.0235 * kGB);
+        double all = 0;
+        for (double b : sz) all += b;
+        const double fl = 2048.0 * 1048576.0, cc16 = 16384.0 * 1048576.0;
+        // a calm start (6.50 GB left beside 8 slots, the 07:00 start's reading): every copy, the cache 2.99 GB
+        {
+            const Mx8Fit r = mx8_fit(6.50 * kGB, fl, cc16, sz);
+            check(r.picked.size() == sz.size() && std::fabs(r.bytes - all) < 1e6 && std::fabs(r.cache - (6.50 * kGB - all)) < 1e6,
+                  "(i) 6.50 GB beside 8 slots: all 3.51 GB of copies, the cache the 2.99 GB left", r.cache);
+        }
+        // a tight start (4.00 GB left): 1.85 GB beside the floor; the copies that fit, biggest first, the cache at
+        // least its floor and the two together within the room
+        {
+            const Mx8Fit r = mx8_fit(4.00 * kGB, fl, cc16, sz);
+            check(r.bytes <= 4.00 * kGB - fl + 1 && r.bytes > 4.00 * kGB - fl - 0.0235 * kGB - 1 && r.picked.front() == 0 &&
+                      r.cache >= fl && r.cache + r.bytes <= 4.00 * kGB + 1,
+                  "(i) 4.00 GB beside 8 slots: copies up to the floor (1.85 GB), output.weight first", r.bytes);
+        }
+        // nothing beside the floor (under it, the 2.25 GB start of 06:06 without the copies): none, the cache its floor
+        for (double room : {2.0, 2.147, 0.5}) {
+            const Mx8Fit r = mx8_fit(room * kGB, fl, cc16, sz);
+            check(r.picked.empty() && r.bytes == 0 && r.cache == fl, "(i) no room beside the floor: no copies, the cache at its floor", room * kGB);
+        }
+        // the copy that does not fit is skipped and the smaller ones still go in (0.70 GB beside the floor: not
+        // output.weight's 0.64 + a 0.12, so 0.64 + two 0.0235 ... up to the room)
+        {
+            const Mx8Fit r = mx8_fit(fl + 0.70 * kGB, fl, cc16, sz);
+            check(r.picked.front() == 0 && r.picked.size() > 1 && r.bytes <= 0.70 * kGB + 1 && r.bytes > 0.68 * kGB,
+                  "(i) 0.70 GB beside the floor: output.weight and the small ones that fit after it", r.bytes);
+        }
+        // without A2 the cache is fixed (floor == budget == 4 GiB): the copies get the room beside the whole of it
+        {
+            const double c4 = 4096.0 * 1048576.0;
+            const Mx8Fit r = mx8_fit(c4 + 2.0 * kGB, c4, c4, sz);
+            check(r.cache == c4 && r.bytes <= 2.0 * kGB + 1 && r.bytes > 2.0 * kGB - 0.0235 * kGB - 1,
+                  "(i) no A2, a fixed 4 GiB cache: the copies get the 2.0 GB beside it, the cache stays 4 GiB", r.bytes);
+        }
+        // a sweep: the cache never under its floor nor over its budget, copies + cache within the room when the room
+        // is over the floor, and more room never fewer copies
+        {
+            bool ok = true;
+            double last = -1;
+            for (double room = 0.0; room <= 25.0; room += 0.13) {
+                const Mx8Fit r = mx8_fit(room * kGB, fl, cc16, sz);
+                ok = ok && r.cache >= fl && r.cache <= cc16 && r.bytes <= std::max(0.0, room * kGB - fl) + 1 &&
+                     (room * kGB < fl || r.bytes + r.cache <= std::max(room * kGB, fl) + 1) && r.bytes >= last - 1;
+                last = r.bytes;
+            }
+            check(ok, "(i) sweep 0-25 GB: cache in [floor, budget], copies within the room, monotone", 0);
+        }
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

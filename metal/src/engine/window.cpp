@@ -323,7 +323,10 @@ private:
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     // the int8 path (STRATA_METAL_MX8): one buffer of per-tensor int8 arrays, the shared 16-row half tile, and the
     // per-tensor offsets inside MX8_ (mx8row_ holds the arrays' offsets inside it, rebuilt from the offset at dispatch)
-    bool mx8_on_ = false;
+    bool mx8_on_ = false;     // the copies are made (init_slots); until then every dispatch is the lane's
+    bool mx8_asked_ = false;  // STRATA_METAL_MX8=1
+    std::vector<const gguf::Tensor*> mx8_cand_;   // the tensors it can copy, biggest first (Window::init)
+    void mx8_build(const std::vector<const gguf::Tensor*>& ts);
     int mx8_min_ = 5;
     int lib_mx8_ = -1;
     mtl::Buffer MX8_, A8_;
@@ -757,14 +760,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (mx8_min_ < 1) mx8_min_ = 1;
     }
     if (mx8_on_) {
-        const double tq = now_ms();
         // the dense decode projections Window::gemv runs, in the formats mx8_convert.h can write.  The small gemvs
         // (GDN alpha/beta 48 rows, the indexer's q/k 512/128, the router's gate 512, the shared expert's gate/up 640)
         // stay on the lane path: the prep runs 8 x n_in threads whatever n_out is, so at a few hundred rows it costs
         // more than it saves.  The routed experts never reach Window::gemv (the moe_* kernels read them from the arena).
+        // Only listed here: the copies are made by init_slots once the slots are decided (they act from mx8_min_ rows,
+        // which only batch slots reach), from what the slots and the cache's floor leave (arena_budget.h mx8_fit), so
+        // they never cost a slot; until then mx8_on_ is false and every dispatch is the lane's.
         static const char* suffixes[] = {"attn_qkv.weight", "attn_gate.weight", "attn_q.weight", "ssm_out.weight",
                                         "attn_output.weight", "output.weight"};
-        std::vector<const gguf::Tensor*> ts;
         for (const auto& kv : f_.tensors) {
             const gguf::Tensor& x = kv.second;
             bool hit = false;
@@ -775,35 +779,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             if (!hit || !mx8::mx8_supported(x.type)) continue;
             const int n_in = (int) x.shape[0], n_out = x.shape.size() > 1 ? (int) x.shape[1] : 1;
             if (n_in % 256 || n_out % 32) continue;                     // the kernel's TK and TN
-            ts.push_back(&x);
+            mx8_cand_.push_back(&x);
         }
-        size_t tot = 0;
-        for (const gguf::Tensor* x : ts) tot += mx8::mx8_bytes(x->type, (int) x->shape[1], (int) x->shape[0]);
-        MX8_ = cx_->alloc((tot + 4095) / 4096 * 4096 + 4096);
-        size_t o = 0;
-        for (const gguf::Tensor* x : ts) {
-            const int n_in = (int) x->shape[0], n_out = (int) x->shape[1];
-            mx8off_[x->name] = o;
-            mx8row_[x->name] = mx8::mx8_layout(MX8_.as<uint8_t>() + o, x->type, n_out, n_in);
-            o += mx8::mx8_bytes(x->type, n_out, n_in);
-        }
-        lib_mx8_ = cx_->compile({"mx8.metal"}, "#define NO_GGML_COMMON 1\n");
-        size_t maxn = 0;
-        for (const gguf::Tensor* x : ts) maxn = std::max(maxn, (size_t) x->shape[0]);
-        A8_ = cx_->alloc((size_t) 16 * maxn * 2 + 4096);
-        std::vector<std::thread> th;
-        const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-        for (unsigned k = 0; k < nth; ++k)
-            th.emplace_back([&, k] {
-                for (size_t i = k; i < ts.size(); i += nth) {
-                    const gguf::Tensor& x = *ts[i];
-                    mx8::mx8_convert_row(x.type, (const uint8_t*) W_.ptr + x.offset, ref::row_bytes(x.type, (int) x.shape[0]),
-                                        mx8row_[x.name], 0, (int) x.shape[1], (int) x.shape[0]);
-                }
-            });
-        for (auto& x : th) x.join();
-        std::fprintf(stderr, "strata metal: int8 dense copies (STRATA_METAL_MX8, from %d rows): %zu tensors, %.2f GB, made in %.0f ms\n",
-                     mx8_min_, ts.size(), tot / 1e9, now_ms() - tq);
+        // the biggest first: the room beside the slots is spent on the largest projections (output.weight, then the
+        // attention and GDN projections); ties by name, so the pick is the same on every start
+        std::sort(mx8_cand_.begin(), mx8_cand_.end(), [](const gguf::Tensor* a, const gguf::Tensor* b) {
+            const size_t sa = mx8::mx8_bytes(a->type, (int) a->shape[1], (int) a->shape[0]);
+            const size_t sb = mx8::mx8_bytes(b->type, (int) b->shape[1], (int) b->shape[0]);
+            return sa != sb ? sa > sb : a->name < b->name;
+        });
+        mx8_asked_ = true;
+        mx8_on_ = false;
     }
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     if (ple_on_ && T("blk.1.ple_conv1d.weight").type == ref::F32) {
@@ -821,6 +807,39 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
                  f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
     return true;
+}
+
+// The int8 copies of `ts` (init_slots picks them; see Window::init), into one buffer, on up to 16 threads.
+void Window::mx8_build(const std::vector<const gguf::Tensor*>& ts) {
+    const double tq = now_ms();
+    size_t tot = 0;
+    for (const gguf::Tensor* x : ts) tot += mx8::mx8_bytes(x->type, (int) x->shape[1], (int) x->shape[0]);
+    MX8_ = cx_->alloc((tot + 4095) / 4096 * 4096 + 4096);
+    size_t o = 0;
+    for (const gguf::Tensor* x : ts) {
+        const int n_in = (int) x->shape[0], n_out = (int) x->shape[1];
+        mx8off_[x->name] = o;
+        mx8row_[x->name] = mx8::mx8_layout(MX8_.as<uint8_t>() + o, x->type, n_out, n_in);
+        o += mx8::mx8_bytes(x->type, n_out, n_in);
+    }
+    lib_mx8_ = cx_->compile({"mx8.metal"}, "#define NO_GGML_COMMON 1\n");
+    size_t maxn = 0;
+    for (const gguf::Tensor* x : ts) maxn = std::max(maxn, (size_t) x->shape[0]);
+    A8_ = cx_->alloc((size_t) 16 * maxn * 2 + 4096);
+    std::vector<std::thread> th;
+    const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (unsigned k = 0; k < nth; ++k)
+        th.emplace_back([&, k] {
+            for (size_t i = k; i < ts.size(); i += nth) {
+                const gguf::Tensor& x = *ts[i];
+                mx8::mx8_convert_row(x.type, (const uint8_t*) W_.ptr + x.offset, ref::row_bytes(x.type, (int) x.shape[0]),
+                                    mx8row_[x.name], 0, (int) x.shape[1], (int) x.shape[0]);
+            }
+        });
+    for (auto& x : th) x.join();
+    mx8_on_ = true;
+    std::fprintf(stderr, "strata metal: int8 dense copies (STRATA_METAL_MX8, from %d rows): %zu of %zu tensors, %.2f GB, made in %.0f ms\n",
+                 mx8_min_, ts.size(), mx8_cand_.size(), tot / 1e9, now_ms() - tq);
 }
 
 void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y,
