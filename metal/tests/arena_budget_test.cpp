@@ -999,8 +999,14 @@ int main() {
                 const double P = 55.7 * kGB;
                 OwnFileCache y;
                 const double c1 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);
-                check(std::fabs(c1 - 26.8 * kGB) < 1e7 && y.own_file == 0 && y.own_queue == 0 && y.last_wired,
-                      "(n9f) the pack wired at the start: nothing out of the file cache (26.8 GB, not 12.6)", c1);
+                check(std::fabs(c1 - 26.8 * kGB) < 1e7 && y.own_file == 0 && y.own_queue == 0 && y.last_wired &&
+                          y.file_base == 14.2 * kGB && y.queue_base == 27.0 * kGB,
+                      "(n9f) the pack wired at the start: nothing out of the file cache (26.8 GB, not 12.6), the base", c1);
+                // a few seconds later the pack unwired: its 55.7 GB back in the file-backed count, 40 of them inactive
+                const double c1b = y.avail(11.5 * kGB, 1.1 * kGB, 67.0 * kGB, 0, 69.9 * kGB, P, false, 6.5 * kGB);
+                check(std::fabs(c1b - 26.8 * kGB) < 1e7 && std::fabs(y.own_file - P) < 1e6 && std::fabs(y.own_queue - 40 * kGB) < 1e6,
+                      "(n9f2) the pack unwired after it: the rise out (26.8 GB, not 12.6 by the whole pack nor 79.5)", c1b);
+                y = OwnFileCache{};
                 const double c2 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 6.5 * kGB);
                 check(c2 == arena_avail_own_out(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P) && !y.last_wired,
                       "(n9g) the pack unwired (6.5 GB wired): the whole pack out as 20.6", c2);
@@ -1008,7 +1014,7 @@ int main() {
                 check(c3 == c2, "(n9h) no wired count given: 20.6 as before", c3);
                 y.start_wired = false;
                 const double c4 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);
-                check(c4 == c2, "(n9i) STRATA_METAL_SLOTS_OWN_WIRED=0: 20.6 even with the pack wired", c4);
+                check(c4 == c2 && y.file_base < 0, "(n9i) STRATA_METAL_SLOTS_OWN_WIRED=0: 20.6 even with the pack wired, no base", c4);
                 y.start_wired = true;
                 y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, true, 65.4 * kGB);   // a busy reading: the base
                 const double c5 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);

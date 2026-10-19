@@ -145,16 +145,16 @@ struct OwnFileCache {
     double avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b, double wrapped,
                  bool busy, double wired_b = -1) {
         const double queue = inactive_b + speculative_b;
-        if (busy) {
+        // 20.7: before any busy reading, a reading with the pack still wired (the GPU's wiring of the last command buffer
+        // lasts a few seconds, stream.cpp) is one: the pack in neither term, so it is the base, and the readings after it
+        // take the rise as 20.1 (the pack unwired a few seconds later, its pages back in the file-backed count)
+        last_wired = file_base < 0 && wrapped > 0 && start_whole && start_wired && arena_pack_wired(wired_b, wrapped);
+        if (busy || last_wired) {
             file_base = file_b;
             queue_base = queue;
         }
         own_file = own_queue = 0;
-        last_wired = file_base < 0 && wrapped > 0 && start_whole && start_wired && arena_pack_wired(wired_b, wrapped);
-        if (last_wired) {
-            // 20.7: the GPU's wiring of the last command buffer lasts a few seconds (stream.cpp): the wired pack is in
-            // neither term, so nothing comes out (the reading as arena_avail's)
-        } else if (file_base < 0 && wrapped > 0 && start_whole) {
+        if (file_base < 0 && wrapped > 0 && start_whole) {
             own_file = std::min(wrapped, file_b);   // 20.6: before the first busy reading the GPU has not wired the pack:
             own_queue = std::min(queue, own_file);  // its resident pages are all file-backed, so all of it comes out of both
                                                     // terms (which queue they sit on is unknown: the reading errs low)

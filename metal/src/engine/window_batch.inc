@@ -122,9 +122,13 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size, was = am.available, wired = (double) vs.wire_count * pg;
             if (!env_is("STRATA_METAL_SLOTS_OWN_WIRED", "0") && arena_pack_wired(wired, wrapped)) {
+                // the base for the driver's readings (OwnFileCache, 20.1): the pack wired, as at a busy reading
+                own_cache_.file_base = (double) vs.external_page_count * pg;
+                own_cache_.queue_base = (double) (vs.inactive_count + vs.speculative_count) * pg;
                 std::fprintf(stderr, "strata metal: batch slots: the start's reading leaves the file cache as it is: the GPU still "
-                                     "holds the wrapped pack (%.2f GB) wired (%.1f GB wired) (20.7): available %.1f GB\n",
-                             wrapped / gb, wired / gb, am.available / gb);
+                                     "holds the wrapped pack (%.2f GB) wired (%.1f GB wired) (20.7): available %.1f GB; the base "
+                                     "for the readings after it: file-backed %.2f GB, inactive + speculative %.2f GB\n",
+                             wrapped / gb, wired / gb, am.available / gb, own_cache_.file_base / gb, own_cache_.queue_base / gb);
             } else {
                 am.available = arena_avail_own_out(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
                                                    vs.speculative_count * pg, vs.external_page_count * pg, wrapped);
