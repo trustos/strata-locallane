@@ -120,11 +120,18 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
         vm_statistics64_data_t vs;
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
-            const double pg = (double) vm_page_size, was = am.available;
-            am.available = arena_avail_own_out(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
-                                               vs.speculative_count * pg, vs.external_page_count * pg, wrapped);
-            std::fprintf(stderr, "strata metal: batch slots: the start's reading takes the wrapped pack (%.2f GB) out of the file "
-                                 "cache (20.6): available %.1f -> %.1f GB\n", wrapped / gb, was / gb, am.available / gb);
+            const double pg = (double) vm_page_size, was = am.available, wired = (double) vs.wire_count * pg;
+            if (!env_is("STRATA_METAL_SLOTS_OWN_WIRED", "0") && arena_pack_wired(wired, wrapped)) {
+                std::fprintf(stderr, "strata metal: batch slots: the start's reading leaves the file cache as it is: the GPU still "
+                                     "holds the wrapped pack (%.2f GB) wired (%.1f GB wired) (20.7): available %.1f GB\n",
+                             wrapped / gb, wired / gb, am.available / gb);
+            } else {
+                am.available = arena_avail_own_out(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
+                                                   vs.speculative_count * pg, vs.external_page_count * pg, wrapped);
+                std::fprintf(stderr, "strata metal: batch slots: the start's reading takes the wrapped pack (%.2f GB) out of the file "
+                                     "cache (20.6): available %.1f -> %.1f GB (%.1f GB wired)\n", wrapped / gb, was / gb,
+                             am.available / gb, wired / gb);
+            }
         }
     }
     const bool forced = env_is("STRATA_METAL_SLOTS_FORCE", "1");
@@ -526,11 +533,14 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
         if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
             static const bool start_whole = !env_is("STRATA_METAL_SLOTS_OWN_START", "0");
+            static const bool start_wired = !env_is("STRATA_METAL_SLOTS_OWN_WIRED", "0");
             own_cache_.start_whole = start_whole;
+            own_cache_.start_wired = start_wired;
             const bool first = own_cache_.file_base < 0;
             in.file = (double) vs.external_page_count * pg;
             in.m.available = own_cache_.avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
-                                              vs.speculative_count * pg, in.file, in.wrapped, in.gpu_busy);
+                                              vs.speculative_count * pg, in.file, in.wrapped, in.gpu_busy,
+                                              (double) vs.wire_count * pg);
             in.own = own_cache_.own_file;
             if (first && own_cache_.file_base >= 0)
                 std::fprintf(stderr, "strata metal: elastic: the reading's base (a window just ran, the pack wired): file-backed "

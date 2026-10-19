@@ -994,6 +994,29 @@ int main() {
             // the live Mac, 2026-10-19 09:25 (vm_stat): free 11.6, inactive 65.4, file-backed 68.2 GB, pack 55.7 GB
             const double b4 = arena_avail_own_out(11.6 * kGB, 1.1 * kGB, 65.4 * kGB, 0, 68.2 * kGB, 55.7 * kGB);
             check(std::fabs(b4 - 22.4 * kGB) < 1e7, "(n9d) the live Mac with the VM up: 22.4 GB, not 78.1", b4);
+            {   // 20.7: the live Mac's low start, 2026-10-19 10:57: free + purgeable 12.6, inactive 27.0, file-backed 14.2 GB,
+                // the pack 55.7 GB still wired by the GPU (65.4 GB wired); 24 GB were there (the first admission's room)
+                const double P = 55.7 * kGB;
+                OwnFileCache y;
+                const double c1 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);
+                check(std::fabs(c1 - 26.8 * kGB) < 1e7 && y.own_file == 0 && y.own_queue == 0 && y.last_wired,
+                      "(n9f) the pack wired at the start: nothing out of the file cache (26.8 GB, not 12.6)", c1);
+                const double c2 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 6.5 * kGB);
+                check(c2 == arena_avail_own_out(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P) && !y.last_wired,
+                      "(n9g) the pack unwired (6.5 GB wired): the whole pack out as 20.6", c2);
+                const double c3 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false);
+                check(c3 == c2, "(n9h) no wired count given: 20.6 as before", c3);
+                y.start_wired = false;
+                const double c4 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);
+                check(c4 == c2, "(n9i) STRATA_METAL_SLOTS_OWN_WIRED=0: 20.6 even with the pack wired", c4);
+                y.start_wired = true;
+                y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, true, 65.4 * kGB);   // a busy reading: the base
+                const double c5 = y.avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB, P, false, 65.4 * kGB);
+                check(c5 == arena_avail(11.5 * kGB, 1.1 * kGB, 27.0 * kGB, 0, 14.2 * kGB) && !y.last_wired,
+                      "(n9j) after a busy reading: the base rule (20.1), the wired count unused", c5);
+                check(!arena_pack_wired(-1, P) && !arena_pack_wired(22 * kGB, P) && arena_pack_wired(78 * kGB, P) &&
+                          !arena_pack_wired(78 * kGB, 0), "(n9k) wired: at least the pack's bytes (22 GB with the VM up: no)", 0);
+            }
             z.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, true);   // the first busy reading: the base as before
             const double b5 = z.avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB, W, false);
             check(b5 == arena_avail(10 * kGB, 2 * kGB, 30 * kGB, 1 * kGB, 50 * kGB) && z.own_file == 0,

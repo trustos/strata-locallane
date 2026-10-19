@@ -112,6 +112,13 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
 }
 
+/// 20.7: the pack still wired by the GPU (the wiring lasts a few seconds after the last command buffer, stream.cpp):
+/// macOS's wired count is at least the pack's bytes.  Unwired, the Mac's wired count is a few GB (6.5 GB, 22 GB with the
+/// VM up, 2026-10-19); wired with the pack, the pack's 55.7 GB more (65.4 GB): the two sides lie far apart.  The wired
+/// pages are in neither the file-backed nor the inactive count, so the start's reading leaves them as they are: 20.6
+/// took the whole pack out of a 14 GB file cache that held none of it (12.6 GB read where 24 GB were, 2026-10-19 10:57).
+inline bool arena_pack_wired(double wired_b, double wrapped) { return wired_b >= 0 && wrapped > 0 && wired_b >= wrapped; }
+
 /// Elastic slots' run-time reading (docs/METAL_ELASTIC_B_SPEC.md 20.1): arena_avail with the engine's own wrapped pack
 /// taken out of the file cache at every reading.  A wrapped pack (--mmap-experts: the GGUF mapped and wrapped as one
 /// Metal buffer, 38.51 GB with the MTP layer) is wired while the GPU uses it, so its pages sit in no paging queue and in
@@ -132,15 +139,22 @@ struct OwnFileCache {
     double own_file = 0, own_queue = 0;       // the last reading's: the engine's bytes taken out of each
     bool start_whole = true;                  // 20.6 (STRATA_METAL_SLOTS_OWN_START, default 1): before any busy reading
                                               // the whole pack comes out of the file-backed count (0: nothing, as 20.1)
+    bool start_wired = true;                  // 20.7 (STRATA_METAL_SLOTS_OWN_WIRED, default 1): not while the GPU still
+                                              // holds the pack wired (macOS's wired count at least the pack's bytes)
+    bool last_wired = false;                  // the last reading's: the pack seen wired before any busy reading
     double avail(double free_b, double purgeable_b, double inactive_b, double speculative_b, double file_b, double wrapped,
-                 bool busy) {
+                 bool busy, double wired_b = -1) {
         const double queue = inactive_b + speculative_b;
         if (busy) {
             file_base = file_b;
             queue_base = queue;
         }
         own_file = own_queue = 0;
-        if (file_base < 0 && wrapped > 0 && start_whole) {
+        last_wired = file_base < 0 && wrapped > 0 && start_whole && start_wired && arena_pack_wired(wired_b, wrapped);
+        if (last_wired) {
+            // 20.7: the GPU's wiring of the last command buffer lasts a few seconds (stream.cpp): the wired pack is in
+            // neither term, so nothing comes out (the reading as arena_avail's)
+        } else if (file_base < 0 && wrapped > 0 && start_whole) {
             own_file = std::min(wrapped, file_b);   // 20.6: before the first busy reading the GPU has not wired the pack:
             own_queue = std::min(queue, own_file);  // its resident pages are all file-backed, so all of it comes out of both
                                                     // terms (which queue they sit on is unknown: the reading errs low)
