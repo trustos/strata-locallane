@@ -11,7 +11,10 @@
 #include <vector>
 #if defined(STRATA_GPU_METAL)
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <atomic>
+#include <string>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -32,6 +35,18 @@ inline bool conversation_segments_mmap() {
     }();
     return on;
 }
+// IP9 (STRATA_METAL_CC_FILE=<dir>, with STRATA_METAL_CC_MMAP=1): the mapped segments are backed by an unlinked file
+// in <dir> (MAP_SHARED) instead of anonymous memory, so under memory pressure macOS writes a parked conversation to the
+// SSD and reads it back on its next turn, where the cache would otherwise drop it and the prompt be read again.  The
+// pages are file-backed, not the process's anonymous footprint.  Read once, like the switch above; a file that cannot
+// be made falls back to MAP_ANON.  Unset (the default): nothing changes.
+inline const char* conversation_segments_file_dir() {
+    static const std::string dir = [] {
+        const char* v = std::getenv("STRATA_METAL_CC_FILE");
+        return std::string(v && v[0] && conversation_segments_mmap() ? v : "");
+    }();
+    return dir.empty() ? nullptr : dir.c_str();
+}
 inline std::atomic<size_t>& conversation_segments_mapped_bytes() {
     static std::atomic<size_t> n{0};
     return n;
@@ -49,7 +64,18 @@ template<class T> struct ConversationSegmentAlloc {
         if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
         const size_t bytes = n * sizeof(T);
         if (!conversation_segments_mmap() || bytes < mmap_min) return std::allocator<T>{}.allocate(n);
-        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        void* p = MAP_FAILED;
+        if (const char* dir = conversation_segments_file_dir()) {
+            std::string path = std::string(dir) + "/strata-cc-XXXXXX";
+            const int fd = ::mkstemp(path.data());
+            if (fd >= 0) {
+                ::unlink(path.c_str());   // gone with the last mapping
+                if (::ftruncate(fd, (off_t) bytes) == 0)
+                    p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                ::close(fd);
+            }
+        }
+        if (p == MAP_FAILED) p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (p == MAP_FAILED) throw std::bad_alloc();
         conversation_segments_mapped_bytes().fetch_add(bytes, std::memory_order_relaxed);
         return static_cast<T*>(p);

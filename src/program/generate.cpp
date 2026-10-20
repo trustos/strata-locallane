@@ -8436,10 +8436,17 @@ int main(int argc, char** argv) {
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
 #endif
-                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+                // IP9 (STRATA_METAL_CC_FILE): the snapshot goes to file-backed pages that macOS can write out, so it
+                // needs no physical RAM beside the floor; the cache's own budget (make_room above) still bounds it
+#if defined(STRATA_GPU_METAL)
+                const bool filed = strata::core::conversation_segments_file_dir() != nullptr;
+#else
+                const bool filed = false;
+#endif
+                while (!filed && !admit() && conversations.size() > 0 && evicted < conversations.slots() &&
                        conversations.evict_oldest())
                     ++evicted;
-                if (!admit()) {
+                if (!filed && !admit()) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
@@ -10199,6 +10206,7 @@ int main(int argc, char** argv) {
         // conversations go, so the last one may take the held bytes a little below the target
         auto el_evict = [&](double bytes, const char* why, const me::ElasticIn& in) -> bool {
             if (!el_cc_mmap || !conversations.enabled() || bytes <= 0) return false;
+            if (strata::core::conversation_segments_file_dir()) return false;   // IP9: macOS pages them out instead
             const size_t held = conversations.bytes(), n0 = conversations.size(), b0 = conversations.budget();
             const size_t mapped0 = strata::core::conversation_segments_mapped();
             const auto sb = conversations.set_budget((size_t) std::max(0.0, (double) held - bytes));
