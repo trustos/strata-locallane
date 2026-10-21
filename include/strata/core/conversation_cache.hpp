@@ -289,9 +289,16 @@ public:
     // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    //
+    // STRATA_CC_EVICT_SAVED=W (W > 0, set_evict_saved): Marconi's eviction (MLSys'25, arXiv 2411.19379) in place of
+    // the oldest: the victim is the unpinned entry with the lowest recency (0 = least recently active .. 1 = most) +
+    // W x its tokens per byte over the best one's.  An entry's fixed part (the recurrent state and its checkpoints,
+    // ~0.35 GB here) buys a short conversation few tokens of reading, so long agent conversations stay and short ones
+    // go first.  0 (the default) is the oldest, as before.
     bool evict_oldest() {
         auto victim = std::find_if(entries_.begin(), entries_.end(), [](const SavedConversation& e) { return !e.pinned(); });
         if (victim == entries_.end()) return false;
+        if (evict_saved_ > 0.0) victim = entries_.begin() + (std::ptrdiff_t) saved_victim();
         bytes_ -= victim->bytes();
         entries_.erase(victim);
         ++evictions_;
@@ -307,6 +314,9 @@ public:
         reuse_ = {};
         return n;
     }
+
+    void set_evict_saved(double w) { evict_saved_ = w > 0.0 ? w : 0.0; }
+    double evict_saved() const { return evict_saved_; }
 
     // The slot count, so a caller that evicts in a loop has a bound it did not invent.
     size_t slots() const { return slots_; }
@@ -386,6 +396,25 @@ public:
 private:
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    double evict_saved_ = 0.0;   // STRATA_CC_EVICT_SAVED: the weight of tokens per byte in eviction (0 = the oldest)
+
+    // evict_oldest()'s victim under STRATA_CC_EVICT_SAVED: an unpinned entry exists (the caller checked)
+    size_t saved_victim() const {
+        double best_rate = 0.0;
+        for (const auto& e : entries_)
+            if (!e.pinned()) best_rate = std::max(best_rate, (double) e.live.ids.size() / (double) std::max<size_t>(e.bytes(), 1));
+        const double last = entries_.size() > 1 ? (double) (entries_.size() - 1) : 1.0;
+        size_t victim = entries_.size();
+        double low = 0.0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (e.pinned()) continue;
+            const double rate = (double) e.live.ids.size() / (double) std::max<size_t>(e.bytes(), 1);
+            const double u = (double) i / last + evict_saved_ * (best_rate > 0.0 ? rate / best_rate : 0.0);
+            if (victim == entries_.size() || u < low) { victim = i; low = u; }
+        }
+        return victim;
+    }
     std::deque<SavedConversation> entries_; // least recently active first
     ConversationKvReuse reuse_;
 #if defined(STRATA_GPU_METAL)

@@ -500,5 +500,28 @@ int main() {
         check(conversation_segments_mapped() == m0, "nothing mapped is left");
     }
 #endif
+    {
+        // STRATA_CC_EVICT_SAVED: a long conversation parked first outlives a short one parked after it; the default
+        // (0) still evicts the oldest
+        auto make = [](int32_t first, size_t tokens) {
+            SavedConversation s;
+            for (size_t i = 0; i < tokens; ++i) s.live.ids.push_back(first + (int32_t) i);
+            s.live.gdn.resize(4000, 1);   // the fixed state every entry pays whatever its length
+            return s;
+        };
+        for (double w : {0.0, 1.0}) {
+            ConversationCache cc(size_t(1) << 30, 8);
+            cc.set_evict_saved(w);
+            check(cc.put(make(1000, 2000)) && cc.put(make(5000, 10)) && cc.put(make(6000, 10)), "three parked");
+            check(cc.evict_oldest() && cc.size() == 2, "one evicted");
+            std::vector<int32_t> lp(2001); for (int i = 0; i < 2001; ++i) lp[i] = 1000 + i;
+            const bool long_kept = cc.best(lp, {}, true).tokens == 2000;
+            check(w > 0.0 ? long_kept : !long_kept, w > 0.0 ? "saved-reading eviction keeps the long conversation"
+                                                            : "the default evicts the oldest (the long one)");
+        }
+        ConversationCache off(size_t(1) << 30, 8);
+        off.set_evict_saved(-2.0);
+        check(off.evict_saved() == 0.0, "a negative weight is off");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
