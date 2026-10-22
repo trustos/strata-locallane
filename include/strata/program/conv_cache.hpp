@@ -77,4 +77,43 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
     return v;
 }
 
+/// STRATA_CKPT_SPREAD=1 (opt-in): the chain keeps its points spread over the conversation instead of the newest
+/// ones.  Least recent use keeps the last `cap` turn checkpoints, which after a few turns all sit in the last few
+/// thousand tokens: a prompt that differs further back (an agent gateway that clears an old tool output at ~80K of a
+/// 92K conversation, 2026-10-22) then finds no checkpoint before the difference and reads everything from token 0.
+/// Here the victim is the item whose removal leaves the smallest gap between its neighbours by length (ties: the
+/// least recently used), so the chain thins where it is dense - the turn checkpoints near the end - and the
+/// periodic ones further back stay.  Never the root (index 0), the deepest item, the newest item or a pinned one;
+/// the tail rule is as above.  With nothing left to choose this is the policy above.
+inline size_t eviction_victim_spread(const int64_t* lens, const uint64_t* stamps, size_t n, int64_t cap, const bool* tail,
+                                     const bool* pinned) {
+    if (lens == nullptr || cap < 3 || n < 4) return eviction_victim(stamps, n, cap, tail, pinned);
+    size_t newest = 0, deepest = 0;
+    for (size_t i = 1; i < n; ++i) {
+        if (stamps[i] > stamps[newest]) newest = i;
+        if (lens[i] > lens[deepest]) deepest = i;
+    }
+    if (tail != nullptr)
+        for (size_t i = 1; i < n; ++i)
+            if (tail[i] && (pinned == nullptr || !pinned[i]) && i != newest) return i;
+    size_t v = n;
+    int64_t v_gap = 0;
+    for (size_t i = 1; i < n; ++i) {
+        if (i == newest || i == deepest || (pinned != nullptr && pinned[i])) continue;
+        int64_t below = -1, above = -1;   // the neighbours' lengths: the longest shorter item, the shortest longer one
+        for (size_t j = 0; j < n; ++j) {
+            if (j == i) continue;
+            if (lens[j] <= lens[i] && lens[j] > below) below = lens[j];
+            if (lens[j] >= lens[i] && (above < 0 || lens[j] < above)) above = lens[j];
+        }
+        if (below < 0 || above < 0) continue;   // the shortest or the longest: an end of the chain stays
+        const int64_t gap = above - below;
+        if (v == n || gap < v_gap || (gap == v_gap && stamps[i] < stamps[v])) {
+            v = i;
+            v_gap = gap;
+        }
+    }
+    return v != n ? v : eviction_victim(stamps, n, cap, tail, pinned);
+}
+
 }  // namespace strata::program::conv_cache

@@ -87,6 +87,38 @@ int main() {
         check(eviction_victim(s4.data(), s4.size(), 4, nullptr, all) == 2, "everything pinned: the oldest pin leaves, never the root");
         check(eviction_victim(s4.data(), s4.size(), 1, nullptr, all) == 0, "a one-slot budget keeps no pin: the oldest leaves");
     }
+    {   // STRATA_CKPT_SPREAD: a 100K conversation - the root, periodic points at 16K steps, then turns near the end
+        using strata::program::conv_cache::eviction_victim_spread;
+        const std::vector<int64_t> lens = {2682, 16384, 32768, 49152, 65536, 81920, 92000, 94000, 96000};
+        const std::vector<uint64_t> st = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const size_t v = eviction_victim_spread(lens.data(), st.data(), lens.size(), 6, nullptr, nullptr);
+        check(v == 7, "spread: the densest point (a turn between two turns) leaves, not 16K");
+        check(eviction_victim(st.data(), st.size(), 6) == 1, "the plain policy would drop the 16K point");
+        std::vector<int64_t> l = lens;
+        std::vector<uint64_t> s = st;
+        uint64_t now = 10;
+        for (int64_t t = 98000; t <= 110000; t += 2000) {   // seven more turns, one checkpoint each, cap 6
+            l.push_back(t);
+            s.push_back(now++);
+            while (l.size() > 6) {
+                const size_t k = eviction_victim_spread(l.data(), s.data(), l.size(), 6, nullptr, nullptr);
+                l.erase(l.begin() + (std::ptrdiff_t) k);
+                s.erase(s.begin() + (std::ptrdiff_t) k);
+            }
+        }
+        bool before_80k = false, root = false, newest = false;
+        for (int64_t x : l) {
+            before_80k = before_80k || (x > 2682 && x <= 81920);
+            root = root || x == 2682;
+            newest = newest || x == 110000;
+        }
+        check(root && newest && before_80k, "spread: after many turns the root, the newest and a point before 80K stay");
+        const bool pin[9] = {false, false, false, false, false, false, false, true, false};
+        check(eviction_victim_spread(lens.data(), st.data(), lens.size(), 6, nullptr, pin) == 6,
+              "spread: a pinned item is never the victim");
+        check(eviction_victim_spread(lens.data(), st.data(), 3, 6, nullptr, nullptr) == eviction_victim(st.data(), 3, 6),
+              "spread: a short chain falls back to the plain policy");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

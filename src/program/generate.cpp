@@ -8619,8 +8619,18 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
                         break;
                     }
-                const size_t victim = strata::program::conv_cache::eviction_victim(
-                    stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), pin_flags.get());
+                static const bool spread = [] {
+                    const char* e = std::getenv("STRATA_CKPT_SPREAD");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                std::vector<int64_t> lens;
+                if (spread)
+                    for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
+                const size_t victim = spread
+                    ? strata::program::conv_cache::eviction_victim_spread(lens.data(), stamps.data(), stamps.size(),
+                                                                          o.prompt_cache, tail_flags.get(), pin_flags.get())
+                    : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
+                                                                   tail_flags.get(), pin_flags.get());
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
             return true;
