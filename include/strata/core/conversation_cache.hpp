@@ -244,6 +244,15 @@ public:
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
                entries_.size() < slots_ && bytes() <= budget_ - held - incoming;
     }
+    /// Every conversation held - its live state (true), then its checkpoints (false) - least recently active first.
+    /// For STRATA_CC_WHY's log line only.
+    template<class F>
+    void each_held(F&& f) const {
+        for (const auto& e : entries_) {
+            f(e.live, true);
+            for (const auto& c : e.checkpoints) f(c, false);
+        }
+    }
 
     template<class Token>
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
