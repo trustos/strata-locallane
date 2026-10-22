@@ -94,7 +94,16 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
     const bool selftest_on = std::getenv("STRATA_METAL_BATCH_SELFTEST") && !env_is("STRATA_METAL_BATCH_SELFTEST", "0");
     const double gb = 1e9;
     const int want = (int) std::min<size_t>(slots.size(), (size_t) MAXT);
-    const uint64_t per = seq_bytes_at(max_cells_);
+    if (const char* g = std::getenv("STRATA_METAL_SLOTS_GROW"); g && std::atoll(g) > 0) {
+        grow_ = std::min(max_cells_, (std::atoll(g) + 1023) / 1024 * 1024);   // whole pages of K/V, pooled rows whole
+        const char* pl = std::getenv("STRATA_METAL_SLOTS_GROW_PLAN");
+        grow_plan_ = std::clamp<int64_t>(pl ? std::atoll(pl) : 65536, grow_, max_cells_);
+        std::fprintf(stderr, "strata metal: batch slots: grow (STRATA_METAL_SLOTS_GROW=%lld): a slot's K/V starts at %lld cells "
+                             "(%.3f GB) and grows in %lld-cell steps up to %lld (%.3f GB); the slot rules count %lld cells (%.3f GB)\n",
+                     (long long) grow_, (long long) grow_, seq_bytes_at(grow_) / gb, (long long) grow_, (long long) max_cells_,
+                     seq_bytes_at(max_cells_) / gb, (long long) grow_plan_, seq_bytes_at(grow_plan_) / gb);
+    }
+    const uint64_t per = plan_bytes();
     // 1. the prompt buffers first (wrapped): made once at the full chunk, so the measurement counts them and no later
     // prompt grows them (pc_setup re-allocates without freeing when it grows).  Streamed, they live in the arena.
     if (!stream_ && !env_is("STRATA_METAL_PROMPT", "window")) {
@@ -297,7 +306,8 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
 // refused - or the refuse_k-th, the sim file's test refusal - stops the fill (the rest stay empty).  false: a buffer
 // is missing (the caller frees the ones made).
 bool Window::fill_seq(Seq& s, bool run_time, int refuse_k) {
-    const size_t MAXC = (size_t) max_cells_, MB = MAXC / 4 + 2;
+    if (s.cap <= 0) s.cap = grow_ > 0 ? std::min(grow_, max_cells_) : max_cells_;
+    const size_t MAXC = (size_t) s.cap, MB = MAXC / 4 + 2;
     bool ok = true;
     int k = 0;
     auto A = [&](size_t bytes) {
@@ -395,10 +405,67 @@ void Window::warm_join(int q) {
 
 double Window::warm_us() const {
     double us = 0;
-    const double per = (double) seq_bytes_at(max_cells_);
     for (int k = 0; k < MAXT; ++k)
-        if (warm_[(size_t) k] && warm_[(size_t) k]->left.load() > 0) us += std::max(0.0, per - kSlotStateBytes);
+        if (warm_[(size_t) k] && warm_[(size_t) k]->left.load() > 0)
+            us += std::max(0.0, (double) seq_bytes_at(seqs_[(size_t) k]->cap) - kSlotStateBytes);
     return us;
+}
+
+uint64_t Window::plan_bytes() const { return seq_bytes_at(grow_ > 0 ? grow_plan_ : max_cells_); }
+
+// STRATA_METAL_SLOTS_GROW: slot q's K/V, scale and pooled buffers made to hold at least `cells` cells (whole G-cell steps,
+// at most max_cells_).  keep: the cells it holds are copied into the new buffers (a slot growing under its conversation);
+// otherwise its K/V is about to be overwritten (seq_copy into it from 0) - nothing is copied, and a slot two steps or more
+// bigger than it needs is made smaller.  Every new buffer is made before an old one is freed, so a refusal (false, err
+// set) leaves the slot as it was.  Off, or sequence 0: true (the callers check max_cells_ themselves).
+bool Window::seq_fit(int q, int64_t cells, bool keep, std::string& err) {
+    if (grow_ <= 0 || q < 1 || !present(q)) return true;
+    Seq& s = *seqs_[(size_t) q - 1];
+    const int64_t want = std::min(max_cells_, std::max<int64_t>(grow_, (cells + grow_ - 1) / grow_ * grow_));
+    if (want == s.cap || (want < s.cap && (keep || s.cap - want < 2 * grow_))) return true;
+    warm_join(q);
+    const double t0 = now_ms(), gb = 1e9;
+    const uint64_t live0 = cx_->live();
+    const size_t C = (size_t) want, MB = C / 4 + 2;
+    std::vector<mtl::Buffer> nb;
+    nb.reserve(s.kq.size() * 5);
+    for (size_t j = 0; j < s.kq.size(); ++j)
+        for (size_t bytes : {C * kCellKV, C * kCellKV, C * kCellSc, C * kCellSc, MB * kPooledRow}) {
+            nb.push_back(cx_->try_alloc(bytes, false));
+            if (nb.back().handle == nullptr) {
+                for (auto& b : nb) if (b.handle) cx_->free(b);
+                refused_ms_ = now_ms();
+                err = "metal window: slot " + std::to_string(q - 1) + "'s K/V for " + std::to_string(want) + " cells: Metal has no memory";
+                std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d): Metal refused K/V for %lld cells (%lld held)\n",
+                             q - 1, q, (long long) want, (long long) s.cap);
+                return false;
+            }
+        }
+    const size_t kc = keep ? (size_t) std::min(s.cap, want) : 0, kr = std::min((size_t) s.cap / 4 + 2, MB);
+    CopyJobs cj;
+    if (kc > 0)
+        for (size_t j = 0; j < s.kq.size(); ++j) {
+            cj.add(nb[j * 5 + 0], s.kq[j], kc * kCellKV);
+            cj.add(nb[j * 5 + 1], s.vq[j], kc * kCellKV);
+            cj.add(nb[j * 5 + 2], s.ksc[j], kc * kCellSc);
+            cj.add(nb[j * 5 + 3], s.vsc[j], kc * kCellSc);
+            cj.add(nb[j * 5 + 4], s.pooled[j], kr * kPooledRow);
+        }
+    cj.run();
+    for (size_t j = 0; j < s.kq.size(); ++j) {
+        mtl::Buffer* old[5] = {&s.kq[j], &s.vq[j], &s.ksc[j], &s.vsc[j], &s.pooled[j]};
+        for (int i = 0; i < 5; ++i) {
+            cx_->purge(*old[i]);
+            cx_->free(*old[i]);
+            *old[i] = nb[j * 5 + (size_t) i];
+        }
+    }
+    std::fprintf(stderr, "strata metal: batch slots: slot %d (sequence %d) K/V %lld -> %lld cells (%+.3f GB, %s) in %.1f ms; live %.2f GB\n",
+                 q - 1, q, (long long) s.cap, (long long) want, ((double) cx_->live() - (double) live0) / gb,
+                 keep ? ("its " + std::to_string(kc) + " cells copied").c_str() : "nothing copied: it is overwritten next",
+                 now_ms() - t0, (double) cx_->live() / gb);
+    s.cap = want;
+    return true;
 }
 
 // ---- elastic slots (STRATA_METAL_SLOTS_ELASTIC=1; docs/METAL_ELASTIC_B_SPEC.md 3.3, 4.5, 5.1)
@@ -477,7 +544,7 @@ int Window::slot_add(int q, std::string& err) {
     const int refuse = sim_.refuse_alloc;
     sim_.refuse_alloc = 0;   // once
     const double gb = 1e9, t0 = now_ms();
-    const uint64_t live0 = cx_->live(), per = seq_bytes_at(max_cells_);
+    const uint64_t live0 = cx_->live(), per = plan_bytes();
     auto s = std::make_unique<Seq>();
     if (!fill_seq(*s, true, refuse)) {
         free_seq(*s);
@@ -553,7 +620,7 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
                              own_cache_.queue_base / kGB, in.wrapped / kGB);
         }
     }
-    in.per = (double) seq_bytes_at(max_cells_);
+    in.per = (double) plan_bytes();
     in.present = slots_present();
     in.range = n_slots();
     in.us += warm_us();   // a slot whose pages are being touched: promised, not all of it in the reading yet
@@ -594,6 +661,9 @@ bool Window::seq_copy(int from, int to, int64_t upto, bool state, std::string& e
         return false;
     }
     if (upto < 0 || upto >= max_cells_) { err = "metal window: seq_copy: " + std::to_string(upto) + " cells is out of range"; return false; }
+    if (upto > seq_cap(from)) { err = "metal window: seq_copy: " + std::to_string(upto) + " cells from a slot that holds " + std::to_string(seq_cap(from)); return false; }
+    // STRATA_METAL_SLOTS_GROW: room for the cells and a quarter step of decoding (state=false keeps the K/V past them)
+    if (!seq_fit(to, upto + grow_ / 4, !state, err)) return false;
     warm_join(from);
     warm_join(to);
     if (from == 0 || (to == 0 && !state)) flush_fold();   // the state the copy reads (or keeps) is the folded one
@@ -700,7 +770,6 @@ const strata::core::QsaState* g_mtp_kv = nullptr;
 
 int Window::kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err) {
     if (st == nullptr) return 0;
-    const size_t MB = (size_t) max_cells_ / 4 + 2;
     if (st == g_mtp_kv) {
         if (bpending_) { err = kBatchPending; return -1; }
         if (!mtp_on_ || mkq_.empty()) { err = "metal window: the draft layer is not loaded"; return -1; }
@@ -718,8 +787,8 @@ int Window::kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& 
         if (k >= v.kq->size()) { err = "metal window: QSA state " + std::to_string(k) + " is past the window's layers"; return -1; }
         if (bpending_) { err = kBatchPending; return -1; }
         warm_join(q);
-        out = WindowKv{(*v.kq)[k].ptr, (*v.vq)[k].ptr, (*v.ksc)[k].ptr, (*v.vsc)[k].ptr, (*v.pooled)[k].ptr, max_cells_,
-                       (int64_t) MB};
+        out = WindowKv{(*v.kq)[k].ptr, (*v.vq)[k].ptr, (*v.ksc)[k].ptr, (*v.vsc)[k].ptr, (*v.pooled)[k].ptr, seq_cap(q),
+                       seq_cap(q) / 4 + 2};
         return 1;
     }
     return 0;
@@ -1019,6 +1088,7 @@ bool Window::run_batch(const int* seqs, int S, const int32_t* tokens, const int6
         }
         if (tk[s] < 0 || tk[s] >= n_embd_rows) { err = "metal window: batch row " + std::to_string(s) + ": token out of range"; return false; }
         if (q == 0 && mrope_on()) { err = "metal window: sequence 0 reads pictures (M-RoPE): not batched"; return false; }
+        if (ps[s] + 2 >= seq_cap(q) && !seq_fit(q, ps[s] + 3, true, err)) return false;   // STRATA_METAL_SLOTS_GROW
     }
     for (int s = 0; s < S; ++s) warm_join(sq[s]);   // B6: a slot just added, its pages touched before the GPU binds them
     if (rb_[0].gst.size() != 36 || rb_[MAXT - 1].pooled.size() != 12) {   // sized once by init_slots, never resized
@@ -1381,7 +1451,7 @@ int Window::selftest() {
         for (int h = 0; h < 2; ++h) for (const auto& b : s.ghist[h]) sum += b.bytes;
         for (const auto* v : {&s.gst, &s.kq, &s.vq, &s.ksc, &s.vsc, &s.tail, &s.dead, &s.pooled})
             for (const auto& b : *v) sum += b.bytes;
-        ok(sum == window_seq_bytes(cells_in_) && sum == seq_bytes_at(max_cells_) && window_cells(cells_in_) == max_cells_ &&
+        ok(sum == seq_bytes_at(s.cap) && (grow_ > 0 || sum == window_seq_bytes(cells_in_)) && window_cells(cells_in_) == max_cells_ &&
                s.gst.size() == 36 && s.kq.size() == 12,
            "a slot holds window_seq_bytes(" + std::to_string(cells_in_) + ") = seq_bytes_at(" + std::to_string(max_cells_) + ") = " +
                std::to_string(sum) + " B (36 GDN, 12 QSA layers)");
@@ -2005,7 +2075,7 @@ int Window::selftest() {
             if (r == 1) {
                 warm_join(q);   // the helpers write the pages the 0xFF fill writes
                 Seq& sq = *seqs_[(size_t) q - 1];
-                const size_t MAXC = (size_t) max_cells_, MB = MAXC / 4 + 2;
+                const size_t MAXC = (size_t) sq.cap, MB = MAXC / 4 + 2;
                 for (size_t j = 0; j < sq.kq.size(); ++j) {
                     std::memset(sq.kq[j].ptr, 0xFF, MAXC * kCellKV);
                     std::memset(sq.vq[j].ptr, 0xFF, MAXC * kCellKV);

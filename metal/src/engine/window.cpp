@@ -222,6 +222,7 @@ public:
     int n_slots() const { return (int) seqs_.size(); }
     int seq_of(const strata::core::SessionState* ss) const;
     bool seq_copy(int from, int to, int64_t upto, bool state, std::string& err);   // state=false: K/V only
+    bool seq_fit(int q, int64_t cells, bool keep, std::string& err);   // STRATA_METAL_SLOTS_GROW: slot q holds `cells` cells
     bool seq_reset(int q, std::string& err);
     bool seq_checkpoint_save(int q, strata::core::ConversationCheckpoint& c, std::string& err);
     bool seq_checkpoint_restore(int q, const strata::core::ConversationCheckpoint& c, std::string& err);
@@ -391,6 +392,7 @@ private:
         mtl::Buffer pleHist;                                             // 4*9*10240 B
         int hp = 0;                                                      // its conv-history parity (ghist[hp] is current)
         strata::core::SessionState* owner = nullptr;                     // the slot's SessionState (ple_prev lives there)
+        int64_t cap = 0;   // the cells its K/V, scale and pooled buffers hold: max_cells_, or fewer with STRATA_METAL_SLOTS_GROW
     };
     struct SeqView {   // uniform access to sequence 0 (member addresses) and to the slots
         std::vector<mtl::Buffer>* gst;
@@ -418,6 +420,14 @@ private:
         int64_t size = -1, mtime_ns = -1;
     } sim_;
     double refused_ms_ = -1;   // now_ms() of Metal's last refusal of a slot's memory (< 0: none)
+    // STRATA_METAL_SLOTS_GROW=G (cells; 0 or unset: off, every slot holds max_cells_): a slot's K/V starts at G cells and
+    // grows in G-cell steps as its conversation does (seq_fit) - the GPU wires a buffer's every page on its first use, so
+    // a slot made for the whole context costs the whole context however short its conversation.  grow_plan_
+    // (STRATA_METAL_SLOTS_GROW_PLAN, default 65536): the cells the slot rules count a slot at (admission, retire, the
+    // start's rule); the readings see what the slots really hold.
+    int64_t grow_ = 0, grow_plan_ = 0;
+    int64_t seq_cap(int q) const { return q == 0 ? max_cells_ : seqs_[(size_t) q - 1]->cap; }
+    uint64_t plan_bytes() const;   // one slot's bytes as the slot rules count it
     OwnFileCache own_cache_;   // 20.1: the run-time reading's base (slot_room, with the driver's own_out)
     bool refusing_ = false;    // the refusal is logged once per streak
     void sim_read();
