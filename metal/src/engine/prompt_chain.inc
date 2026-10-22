@@ -91,7 +91,7 @@ bool Window::pc_setup(int C) {
         b.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal",
                               "gemv.metal", "prompt.metal"});
         b.lgdn = cx_->compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
-        b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+        b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, qsa_defines());
         b.k4 = coop_k4();
     }
     const mtl::Buffer kvh_k = b.kvh_k, kvh_v = b.kvh_v;   // R9's scratch does not depend on the chunk: kept
@@ -584,11 +584,12 @@ void Window::pc_hash(int nT, int64_t pos0) {
     const size_t rows = (size_t) nT * HC * N * 4;
     const uint64_t hr = pc_hash_bytes(b.R.as<uint8_t>(), rows, 1), hx = pc_hash_bytes(b.xn.as<uint8_t>(), rows, 2);
     uint64_t hk = 3, hg = 4;
+    const KvCell kv = kv_cell();
     for (size_t q = 0; q < kq_.size(); ++q) {
-        hk = pc_hash_bytes(kq_[q].as<uint8_t>() + (size_t) pos0 * 512, (size_t) nT * 512, hk);
-        hk = pc_hash_bytes(vq_[q].as<uint8_t>() + (size_t) pos0 * 512, (size_t) nT * 512, hk);
-        hk = pc_hash_bytes(ksc_[q].as<uint8_t>() + (size_t) pos0 * 16, (size_t) nT * 16, hk);
-        hk = pc_hash_bytes(vsc_[q].as<uint8_t>() + (size_t) pos0 * 16, (size_t) nT * 16, hk);
+        hk = pc_hash_bytes(kq_[q].as<uint8_t>() + (size_t) pos0 * kv.k, (size_t) nT * kv.k, hk);
+        hk = pc_hash_bytes(vq_[q].as<uint8_t>() + (size_t) pos0 * kv.v, (size_t) nT * kv.v, hk);
+        hk = pc_hash_bytes(ksc_[q].as<uint8_t>() + (size_t) pos0 * kv.ks, (size_t) nT * kv.ks, hk);
+        hk = pc_hash_bytes(vsc_[q].as<uint8_t>() + (size_t) pos0 * kv.vs, (size_t) nT * kv.vs, hk);
         hk = pc_hash_bytes(pooled_[q].as<uint8_t>() + (size_t) (pos0 / 4) * 512, (size_t) (nT / 4) * 512, hk);
     }
     for (size_t g = 0; g < gst_.size(); ++g) hg = pc_hash_bytes(gst_[g].as<uint8_t>(), gst_[g].bytes, hg);

@@ -28,7 +28,8 @@ struct Layout {
 // buffers as an unrotated, unstreamed INT8 state in `out` (a fresh QsaState); layout, pools and valid then read that
 // description, so every K/V snapshot function moves the window's bytes.  Its cells: the state's own, at most the
 // window's.  1: `out` describes the window's K/V; 0: not a window state (the window not up, or a state it does not
-// hold: the state's own buffers, as on CUDA); -1: the window refuses (error set).
+// hold: the state's own buffers, as on CUDA); -1: the window refuses (error set).  With STRATA_METAL_KV4 the window's
+// 4-bit sides are rotated q4_0 rows (window_batch.h window_kv4): described as a Q4_0 or a K8V4 state instead.
 int window_state(const QsaState& st, QsaState& out, std::string& error) {
     strata::metal_engine::WindowKv w;
     const int m = strata::metal_engine::window_kv_of(&st, w, error);
@@ -38,11 +39,24 @@ int window_state(const QsaState& st, QsaState& out, std::string& error) {
         return -1;
     }
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
-    out.kv_int8 = true;
-    out.k_q = static_cast<int8_t*>(w.k);
-    out.v_q = static_cast<int8_t*>(w.v);
-    out.k_scale = static_cast<uint16_t*>(w.k_scale);
-    out.v_scale = static_cast<uint16_t*>(w.v_scale);
+    const int kv4 = strata::metal_engine::window_kv4();   // STRATA_METAL_KV4: the CUDA Q4_0 (1) or K8V4 (2) bytes
+    if (kv4 == 1) {
+        out.kv_q4 = true;
+        out.kv_rot = true;
+        out.k_q4 = static_cast<uint8_t*>(w.k);
+        out.v_q4 = static_cast<uint8_t*>(w.v);
+    } else if (kv4 == 2) {
+        out.kv_hybrid = true;
+        out.k_q = static_cast<int8_t*>(w.k);
+        out.k_scale = static_cast<uint16_t*>(w.k_scale);
+        out.v_q4 = static_cast<uint8_t*>(w.v);
+    } else {
+        out.kv_int8 = true;
+        out.k_q = static_cast<int8_t*>(w.k);
+        out.v_q = static_cast<int8_t*>(w.v);
+        out.k_scale = static_cast<uint16_t*>(w.k_scale);
+        out.v_scale = static_cast<uint16_t*>(w.v_scale);
+    }
     out.idx_pooled = static_cast<float*>(w.pooled);
     out.idx_pooled_rows = w.pooled_rows;
     out.n_pages = w.cells / page;

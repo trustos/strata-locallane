@@ -53,6 +53,79 @@ struct QsaArgs {
 //   kq/vq [cell][kv head][256] int8, ks/vs [cell][kv head][4] half
 //   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
 
+#if defined(QSA_K4) || defined(QSA_V4)
+// 4-bit K/V (STRATA_METAL_KV4: the library compiled with QSA_K4 and QSA_V4 = the CUDA `--kv q4_0`, or QSA_V4 alone =
+// `--kv k8v4`; include/strata/kernels/kv_q4.hpp): a 4-bit side's row (cell * QKV + kv head) is the orthonormal
+// 256-point Walsh-Hadamard rotation of the values, as 8 ggml q4_0 blocks of 18 B (an fp16 scale d = the value of
+// largest |x| / -8, then 16 bytes: element j in the low nibble of byte j, j + 16 in the high one, x = (code - 8) d);
+// its scale buffer is not used.  QSA_K4: the queries are rotated too (<Hq, Hk> = <q, k>); QSA_V4: the attention
+// output is rotated back in the merge (H is its own inverse).
+#define Q4ROW 144
+#ifdef QSA_K4
+#define QSA_K4_ON true
+#else
+#define QSA_K4_ON false
+#endif
+#ifdef QSA_V4
+#define QSA_V4_ON true
+#else
+#define QSA_V4_ON false
+#endif
+
+// H x / 16 of a 256-value row, thread tid holding element tid; every thread of the (256-thread) threadgroup calls it.
+// buf: 256 floats of threadgroup memory, free again on return.
+static inline float fwht256(float x, threadgroup float* buf, ushort tid, ushort lane) {
+    x *= 0.0625f;
+    for (ushort h = 1; h < 32; h <<= 1) {
+        const float y = simd_shuffle_xor(x, h);
+        x = (lane & h) ? y - x : x + y;
+    }
+    for (ushort h = 32; h < 256; h <<= 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[tid] = x;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float y = buf[tid ^ h];
+        x = (tid & h) ? y - x : x + y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return x;
+}
+
+// one q4_0 block from the 32 values of a simdgroup (lane = element), as kv_q4.cu's q4_group: ties in |x| go to the
+// larger value in every lane, code = clamp(trunc(x / d + 8.5), 0, 15)
+static inline void q4_put(float x, ushort lane, device uchar* blk) {
+    float amax = fabs(x), mval = x;
+    for (ushort o = 16; o > 0; o >>= 1) {
+        const float a = simd_shuffle_xor(amax, o), v = simd_shuffle_xor(mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const uint q = uint(clamp(int(x * id + 8.5f), 0, 15));
+    const uint qhi = simd_shuffle_down(q, ushort(16));
+    if (lane == 0) *(device half*)blk = half(d);
+    if (lane < 16) blk[2 + lane] = uchar(q | (qhi << 4));
+}
+
+// element d of a q4_0 row, scaled
+static inline float q4_at(device const uchar* row, int d) {
+    device const uchar* blk = row + (d >> 5) * 18;
+    const int j = d & 31;
+    const uint b = blk[2 + (j & 15)];
+    return float(int((j < 16 ? b : b >> 4) & 15u) - 8) * float(*(device const half*)blk);
+}
+
+// elements d .. d + 3 of a q4_0 row (d % 4 == 0), unscaled; sc = their block's scale
+static inline float4 q4_at4(device const uchar* row, int d, thread float& sc) {
+    device const uchar* blk = row + (d >> 5) * 18;
+    const int j = d & 31;
+    sc = float(*(device const half*)blk);
+    device const uchar* p = blk + 2 + (j & 15);
+    const uint4 b = uint4(p[0], p[1], p[2], p[3]);
+    return float4(int4((j < 16 ? b : b >> 4) & 15u) - 8);
+}
+#endif
+
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
     if (lane == 0) part[sg] = v;
@@ -131,12 +204,23 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     if (r < QH) {
         const float x = qfull[(t * QH + r) * 2 * QD + tid];
         const float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab);
+#ifdef QSA_K4
+        qcur[(t * QH + r) * QD + tid] = fwht256(o, row, tid, lane);   // against the rotated keys
+#else
         qcur[(t * QH + r) * QD + tid] = o;
+#endif
     } else if (r < QH + 2 * QKV) {
         const bool isv = r >= QH + QKV;
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab);
+#if defined(QSA_K4) || defined(QSA_V4)
+        if (isv ? QSA_V4_ON : QSA_K4_ON) {   // rotated q4_0: block sg = this simdgroup's 32 values
+            x = fwht256(x, row, tid, lane);
+            q4_put(x, lane, (device uchar*)(isv ? vq : kq) + (cell * QKV + uint(h)) * Q4ROW + sg * 18);
+            return;
+        }
+#endif
         // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
         float m = simd_max(fabs(x));
         if (lane == 0) amax[sg] = m;
@@ -304,10 +388,19 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
+#ifdef QSA_K4
+        float kv[8], scl;
+        {
+            device const uchar* kr = (device const uchar*)kq + rowi * Q4ROW;
+            const float4 k0 = q4_at4(kr, lane * 8, scl), k1 = q4_at4(kr, lane * 8 + 4, scl);
+            for (int i = 0; i < 4; ++i) { kv[i] = k0[i] * scl; kv[4 + i] = k1[i] * scl; }
+        }
+#else
         device const char* kr = kq + rowi * QD;
         float kv[8];
         const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
         for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8 + i]) * scl;
+#endif
         for (int h = 0; h < HPG; ++h) {
             float d = 0.0f;
             for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
@@ -337,7 +430,11 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     for (int c = 0; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
+#ifdef QSA_V4
+        const float v = q4_at((device const uchar*)vq + rowi * Q4ROW, tid);
+#else
         const float v = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+#endif
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
@@ -368,6 +465,9 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
         o = fma(q[tid], e, o);
     }
     o = o / L;
+#ifdef QSA_V4
+    o = fwht256(o, msum, tid, tid & 31);   // the values were stored rotated
+#endif
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     // prepared planes (xprep layout) of the n = QH * QD vector

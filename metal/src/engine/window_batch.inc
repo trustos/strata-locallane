@@ -17,18 +17,21 @@ constexpr const char* kWindowNotUp = "metal window: not up";
 
 // The state Window::init allocates per sequence at maxc cells (window_cells of the max_cells asked): 36 GDN layers
 // (gst_, ghist_[0..1]); 12 QSA layers (kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_); pleHist_.  The one formula behind
-// window_seq_bytes, the slot rule and the self-test's check against the buffers a slot holds.
-constexpr uint64_t seq_bytes_at(int64_t maxc) {
+// window_seq_bytes, the slot rule and the self-test's check against the buffers a slot holds.  kv: a cell's K/V bytes
+// (kv_cell: int8 by default, STRATA_METAL_KV4 4-bit).
+constexpr uint64_t seq_bytes_kv(int64_t maxc, KvCell kv) {
     const uint64_t c = (uint64_t) maxc, mb = c / 4 + 2;
     return 36ull * (4ull * 128 * 48 * 128 + 2ull * 4 * 10240 * 3) +
-           12ull * (2 * c * 512 + 2 * c * 16 + 4ull * 4 * 128 + 4ull * 128 + 4 * mb * 128) + 4ull * 9 * 10240;
+           12ull * (c * (kv.k + kv.v) + kv_sc_bytes(c, kv.ks) + kv_sc_bytes(c, kv.vs) + 4ull * 4 * 128 + 4ull * 128 + 4 * mb * 128) +
+           4ull * 9 * 10240;
 }
-static_assert(seq_bytes_at(window_cells(65536)) == 1055459328ull, "window_batch.h: 1,055,459,328 B per slot at 65,536 cells");
+static_assert(seq_bytes_kv(window_cells(65536), KvCell{512, 512, 16, 16}) == 1055459328ull, "window_batch.h: 1,055,459,328 B per slot at 65,536 cells");
+uint64_t seq_bytes_at(int64_t maxc) { return seq_bytes_kv(maxc, kv_cell()); }
 static_assert(kBatchMaxRows == MAXT, "window_batch.h: kBatchMaxRows is the window's MAXT");
 
 // the per-sequence buffer sizes (Window::init)
 constexpr size_t kGst = 4 * 128 * 48 * 128, kHist = 4 * 10240 * 3, kTail = 4 * 4 * 128, kDead = 4 * 128,
-                 kPleHist = 4 * 9 * 10240, kCellKV = 2 * 256, kCellSc = 2 * 2 * 4, kPooledRow = 4 * 128;
+                 kPleHist = 4 * 9 * 10240, kPooledRow = 4 * 128;   // K/V: kv_cell (window.cpp)
 
 // A2 (STRATA_METAL_CC_YIELD=1): the conversation cache's budget init_slots gave it, in MiB (window_cc_budget_mib); -1
 // when init_slots did not decide it (the switch off, no cache, or init_slots not run): the budget asked stands.
@@ -308,6 +311,7 @@ int Window::init_slots(const std::vector<strata::core::SessionState*>& slots, st
 bool Window::fill_seq(Seq& s, bool run_time, int refuse_k) {
     if (s.cap <= 0) s.cap = grow_ > 0 ? std::min(grow_, max_cells_) : max_cells_;
     const size_t MAXC = (size_t) s.cap, MB = MAXC / 4 + 2;
+    const KvCell kv = kv_cell();
     bool ok = true;
     int k = 0;
     auto A = [&](size_t bytes) {
@@ -328,10 +332,10 @@ bool Window::fill_seq(Seq& s, bool run_time, int refuse_k) {
             s.ghist[0].push_back(A(kHist));
             s.ghist[1].push_back(A(kHist));
         } else {
-            s.kq.push_back(A(MAXC * kCellKV));
-            s.vq.push_back(A(MAXC * kCellKV));
-            s.ksc.push_back(A(MAXC * kCellSc));
-            s.vsc.push_back(A(MAXC * kCellSc));
+            s.kq.push_back(A(MAXC * kv.k));
+            s.vq.push_back(A(MAXC * kv.v));
+            s.ksc.push_back(A(kv_sc_bytes(MAXC, kv.ks)));
+            s.vsc.push_back(A(kv_sc_bytes(MAXC, kv.vs)));
             s.tail.push_back(A(kTail));
             s.dead.push_back(A(kDead));
             s.pooled.push_back(A(MB * kPooledRow));
@@ -427,10 +431,11 @@ bool Window::seq_fit(int q, int64_t cells, bool keep, std::string& err) {
     const double t0 = now_ms(), gb = 1e9;
     const uint64_t live0 = cx_->live();
     const size_t C = (size_t) want, MB = C / 4 + 2;
+    const KvCell kv = kv_cell();
     std::vector<mtl::Buffer> nb;
     nb.reserve(s.kq.size() * 5);
     for (size_t j = 0; j < s.kq.size(); ++j)
-        for (size_t bytes : {C * kCellKV, C * kCellKV, C * kCellSc, C * kCellSc, MB * kPooledRow}) {
+        for (size_t bytes : {C * kv.k, C * kv.v, kv_sc_bytes(C, kv.ks), kv_sc_bytes(C, kv.vs), MB * kPooledRow}) {
             nb.push_back(cx_->try_alloc(bytes, false));
             if (nb.back().handle == nullptr) {
                 for (auto& b : nb) if (b.handle) cx_->free(b);
@@ -445,10 +450,10 @@ bool Window::seq_fit(int q, int64_t cells, bool keep, std::string& err) {
     CopyJobs cj;
     if (kc > 0)
         for (size_t j = 0; j < s.kq.size(); ++j) {
-            cj.add(nb[j * 5 + 0], s.kq[j], kc * kCellKV);
-            cj.add(nb[j * 5 + 1], s.vq[j], kc * kCellKV);
-            cj.add(nb[j * 5 + 2], s.ksc[j], kc * kCellSc);
-            cj.add(nb[j * 5 + 3], s.vsc[j], kc * kCellSc);
+            cj.add(nb[j * 5 + 0], s.kq[j], kc * kv.k);
+            cj.add(nb[j * 5 + 1], s.vq[j], kc * kv.v);
+            cj.add(nb[j * 5 + 2], s.ksc[j], kc * kv.ks);
+            cj.add(nb[j * 5 + 3], s.vsc[j], kc * kv.vs);
             cj.add(nb[j * 5 + 4], s.pooled[j], kr * kPooledRow);
         }
     cj.run();
@@ -671,12 +676,13 @@ bool Window::seq_copy(int from, int to, int64_t upto, bool state, std::string& e
     const SeqView a = view(from), b = view(to);
     const size_t cells = (size_t) upto, MB = (size_t) max_cells_ / 4 + 2;
     const size_t prow = std::min(MB, cells / 4 + 1);
+    const KvCell kv = kv_cell();
     CopyJobs cj;
     for (size_t j = 0; j < a.kq->size(); ++j) {
-        cj.add((*b.kq)[j], (*a.kq)[j], cells * kCellKV);
-        cj.add((*b.vq)[j], (*a.vq)[j], cells * kCellKV);
-        cj.add((*b.ksc)[j], (*a.ksc)[j], cells * kCellSc);
-        cj.add((*b.vsc)[j], (*a.vsc)[j], cells * kCellSc);
+        cj.add((*b.kq)[j], (*a.kq)[j], cells * kv.k);
+        cj.add((*b.vq)[j], (*a.vq)[j], cells * kv.v);
+        cj.add((*b.ksc)[j], (*a.ksc)[j], cells * kv.ks);
+        cj.add((*b.vsc)[j], (*a.vsc)[j], cells * kv.vs);
         cj.add((*b.pooled)[j], (*a.pooled)[j], prow * kPooledRow);
     }
     if (state) {
@@ -1393,11 +1399,12 @@ int Window::selftest() {
     auto diff = [&](int qa, int qb, int64_t upto, bool state, bool ckpt = false) -> std::string {
         const SeqView a = view(qa), b = view(qb);
         const size_t cells = (size_t) upto, prow = std::min((size_t) max_cells_ / 4 + 2, cells / 4 + 1);
+        const KvCell kv = kv_cell();
         for (size_t j = 0; j < a.kq->size(); ++j) {
-            if (std::memcmp((*a.kq)[j].ptr, (*b.kq)[j].ptr, cells * kCellKV)) return "kq " + std::to_string(j);
-            if (std::memcmp((*a.vq)[j].ptr, (*b.vq)[j].ptr, cells * kCellKV)) return "vq " + std::to_string(j);
-            if (std::memcmp((*a.ksc)[j].ptr, (*b.ksc)[j].ptr, cells * kCellSc)) return "ksc " + std::to_string(j);
-            if (std::memcmp((*a.vsc)[j].ptr, (*b.vsc)[j].ptr, cells * kCellSc)) return "vsc " + std::to_string(j);
+            if (std::memcmp((*a.kq)[j].ptr, (*b.kq)[j].ptr, cells * kv.k)) return "kq " + std::to_string(j);
+            if (std::memcmp((*a.vq)[j].ptr, (*b.vq)[j].ptr, cells * kv.v)) return "vq " + std::to_string(j);
+            if (std::memcmp((*a.ksc)[j].ptr, (*b.ksc)[j].ptr, cells * kv.ks)) return "ksc " + std::to_string(j);
+            if (std::memcmp((*a.vsc)[j].ptr, (*b.vsc)[j].ptr, cells * kv.vs)) return "vsc " + std::to_string(j);
             if (std::memcmp((*a.pooled)[j].ptr, (*b.pooled)[j].ptr, prow * kPooledRow)) return "pooled " + std::to_string(j);
         }
         if (!state) return "";
@@ -2076,11 +2083,12 @@ int Window::selftest() {
                 warm_join(q);   // the helpers write the pages the 0xFF fill writes
                 Seq& sq = *seqs_[(size_t) q - 1];
                 const size_t MAXC = (size_t) sq.cap, MB = MAXC / 4 + 2;
+                const KvCell kv = kv_cell();
                 for (size_t j = 0; j < sq.kq.size(); ++j) {
-                    std::memset(sq.kq[j].ptr, 0xFF, MAXC * kCellKV);
-                    std::memset(sq.vq[j].ptr, 0xFF, MAXC * kCellKV);
-                    std::memset(sq.ksc[j].ptr, 0xFF, MAXC * kCellSc);
-                    std::memset(sq.vsc[j].ptr, 0xFF, MAXC * kCellSc);
+                    std::memset(sq.kq[j].ptr, 0xFF, MAXC * kv.k);
+                    std::memset(sq.vq[j].ptr, 0xFF, MAXC * kv.v);
+                    std::memset(sq.ksc[j].ptr, 0xFF, kv_sc_bytes(MAXC, kv.ks));
+                    std::memset(sq.vsc[j].ptr, 0xFF, kv_sc_bytes(MAXC, kv.vs));
                     std::memset(sq.pooled[j].ptr, 0xFF, MB * kPooledRow);
                 }
             }
