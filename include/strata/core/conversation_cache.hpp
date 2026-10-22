@@ -33,6 +33,10 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // STRATA_CKPT_ANCHORS (opt-in, generate.cpp): 1 = the end of the conversation's first message, 2 = the point where its
+    // prompt split from one seen before.  The chain's trim and the thinning of a slot's or a parked image's checkpoints
+    // keep it.  A run-time mark only, like `pinned`.
+    uint8_t anchor = 0;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;

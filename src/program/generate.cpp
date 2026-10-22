@@ -1521,14 +1521,31 @@ static int slot_checks() {
     return k;
 }
 
-// The `keep` of these checkpoints (pointers into a chain) that stay: the deepest, and the rest spread over the
-// conversation (conv_cache::thin_victim).  Sorted by length.
+// STRATA_CKPT_ANCHORS=1 (opt-in): two checkpoints of a conversation are anchors that its chain, its batch slot and its
+// parked image keep (ConversationCheckpoint::anchor).  The end of its first message: an agent gateway clears the oldest
+// tool outputs first, so every clearing differs a little after it - and with spread points only, the first clearing
+// at ~80K resumed from 50K or 66K (2026-10-22, 45K of the 54K read again).  And a split point: where this prompt went
+// on differently from one seen before, the next one of its kind - another agent with the same tools, or this
+// conversation's next clearing further on - resumes there instead of far back.
+static bool ckpt_anchors() {
+    static const bool on = env_count("STRATA_CKPT_ANCHORS", 0) != 0;
+    return on;
+}
+
+// The `keep` of these checkpoints (pointers into a chain) that stay: the deepest, the anchors, and the rest spread over
+// the conversation (conv_cache::thin_victim).  Sorted by length.
 static std::vector<const ConvCheckpoint*> spread_checks(std::vector<const ConvCheckpoint*> all, int keep) {
     std::sort(all.begin(), all.end(), [](const ConvCheckpoint* a, const ConvCheckpoint* b) { return a->ids.size() < b->ids.size(); });
     while ((int) all.size() > std::max(keep, 1)) {
         std::vector<int64_t> lens;
-        for (const ConvCheckpoint* c : all) lens.push_back((int64_t) c->ids.size());
-        all.erase(all.begin() + (std::ptrdiff_t) strata::program::conv_cache::thin_victim(lens.data(), lens.size()));
+        std::unique_ptr<bool[]> anchored(new bool[all.size()]);
+        for (size_t i = 0; i < all.size(); ++i) {
+            lens.push_back((int64_t) all[i]->ids.size());
+            anchored[i] = ckpt_anchors() && all[i]->anchor != 0;
+        }
+        const size_t v = strata::program::conv_cache::thin_victim(lens.data(), lens.size(), ckpt_anchors() ? anchored.get() : nullptr);
+        if (v >= all.size()) break;   // only anchors and the deepest are left
+        all.erase(all.begin() + (std::ptrdiff_t) v);
     }
     return all;
 }
@@ -8661,12 +8678,14 @@ int main(int argc, char** argv) {
                 // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
+                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without), nor
+                // a STRATA_CKPT_ANCHORS anchor
                 std::unique_ptr<bool[]> pin_flags;
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (k.pinned || (ckpt_anchors() && k.anchor != 0)) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i)
+                            pin_flags[i] = checks[i].pinned || (ckpt_anchors() && checks[i].anchor != 0);
                         break;
                     }
                 static const bool spread = [] {
@@ -11726,91 +11745,106 @@ int main(int argc, char** argv) {
             // shares with anything held (the live session and its checkpoints, the slots, the parked conversations)
             // and with the prompts seen lately tells a new conversation, a normal resume (ok), one whose earlier part
             // changed (diverged: the token ids at the first difference) and one that was let go (lost).
-            if (const char* why_env = std::getenv("STRATA_CC_WHY"); why_env != nullptr && why_env[0] == '1') {
+            // STRATA_CKPT_ANCHORS: the longest start this prompt shares with a prompt seen lately that went on differently
+            // (not an earlier turn of this same conversation, which it extends): where the read below cuts for a split
+            // checkpoint.  The prompts seen are kept for this and for STRATA_CC_WHY.
+            int64_t split_seen = -1;
+            static const bool cc_why = [] {
+                const char* e = std::getenv("STRATA_CC_WHY");
+                return e != nullptr && e[0] == '1';
+            }();
+            if (cc_why || ckpt_anchors()) {
                 static std::deque<std::pair<std::vector<int32_t>, Clock::time_point>> seen;   // newest last
-                const int64_t planned = incoming ? parked.tokens
-                                                 : std::max(resume, slot_source >= 0 ? slot_tokens : (int64_t) 0);
-                const char* planned_src = incoming ? "parked" : slot_source >= 0 ? "slot"
-                                        : resume > 0 ? (from_live ? "live" : "checkpoint") : "none";
                 auto lcp = [&](const auto& held) {
                     const size_t m = std::min(held.size(), ids.size());
                     size_t i = 0;
                     while (i < m && (int64_t) held[i] == ids[i]) ++i;
                     return (int64_t) i;
                 };
-                int64_t best = 0, best_len = 0, ck = 0;
-                std::string best_src = "-", ck_src = "-";
-                std::vector<int64_t> best_next;   // the held state's tokens at the first difference
-                auto hold = [&](const auto& held, const std::string& src) {
-                    const int64_t l = lcp(held);
-                    // a checkpoint the whole of which starts the prompt: a point a resume could start from
-                    if (src.find("checkpoint") != std::string::npos && l == (int64_t) held.size() && l > ck) {
-                        ck = l;
-                        ck_src = src;
+                if (ckpt_anchors())
+                    for (const auto& s : seen) {
+                        const int64_t l = lcp(s.first);
+                        if (l < (int64_t) s.first.size() && l > split_seen) split_seen = l;
                     }
-                    if (l <= best) return;
-                    best = l;
-                    best_len = (int64_t) held.size();
-                    best_src = src;
-                    best_next.clear();
-                    for (int64_t k = l; k < std::min<int64_t>(l + 8, best_len); ++k) best_next.push_back(held[(size_t) k]);
-                };
-                if (live_ok) hold(live, "live");
-                for (const ConvCheckpoint& c : checks) hold(c.ids, "live-checkpoint");
-                for (int b = 0; b < (int) bs.size(); ++b) {
-                    const BSlot& sl = bs[(size_t) b];
-                    const std::string tag = "slot" + std::to_string(b) + (sl.active ? "-busy" : sl.cached ? "" : "-stale");
-                    hold(sl.ids, tag);
-                    for (const ConvCheckpoint& c : sl.checks) hold(c.ids, tag + "-checkpoint");
-                }
-                conversations.each_held([&](const auto& c, bool whole) { hold(c.ids, whole ? "parked" : "parked-checkpoint"); });
-                if (incoming) {   // taken out of the cache above
-                    hold(incoming->live.ids, "parked");
-                    for (const auto& c : incoming->checkpoints) hold(c.ids, "parked-checkpoint");
-                }
-                int64_t seen_best = 0, seen_len = 0;
-                double seen_age = -1;
-                std::vector<int64_t> seen_next;
-                bool again = false;
-                for (const auto& s : seen) {
-                    const int64_t l = lcp(s.first);
-                    if ((int64_t) s.first.size() == n && l == n) { again = true; continue; }   // this same prompt again (a read that gave way)
-                    if (l <= seen_best) continue;
-                    seen_best = l;
-                    seen_len = (int64_t) s.first.size();
-                    seen_age = std::chrono::duration<double>(Clock::now() - s.second).count();
-                    seen_next.assign(s.first.begin() + l, s.first.begin() + std::min<int64_t>(l + 8, seen_len));
-                }
-                constexpr int64_t T = 1024;   // shares under this many tokens: nothing worth resuming from
-                const int64_t top = std::max(best, seen_best);
-                const char* why = "ok";
-                int64_t at = -1;
-                const std::vector<int64_t>* other = nullptr;
-                if (top < T) {
-                    why = "new";
-                } else if (planned + T < top) {
-                    if (best + T >= seen_best && best > planned + T) {
-                        at = best;
-                        other = &best_next;
-                        why = best < best_len ? "diverged" : best_src.find("busy") != std::string::npos ? "busy" : "unusable";
-                    } else {
-                        at = seen_best;
-                        other = &seen_next;
-                        why = seen_best < seen_len ? "diverged-lost" : "lost";
+                if (cc_why) {
+                    const int64_t planned = incoming ? parked.tokens
+                                                     : std::max(resume, slot_source >= 0 ? slot_tokens : (int64_t) 0);
+                    const char* planned_src = incoming ? "parked" : slot_source >= 0 ? "slot"
+                                            : resume > 0 ? (from_live ? "live" : "checkpoint") : "none";
+                    int64_t best = 0, best_len = 0, ck = 0;
+                    std::string best_src = "-", ck_src = "-";
+                    std::vector<int64_t> best_next;   // the held state's tokens at the first difference
+                    auto hold = [&](const auto& held, const std::string& src) {
+                        const int64_t l = lcp(held);
+                        // a checkpoint the whole of which starts the prompt: a point a resume could start from
+                        if (src.find("checkpoint") != std::string::npos && l == (int64_t) held.size() && l > ck) {
+                            ck = l;
+                            ck_src = src;
+                        }
+                        if (l <= best) return;
+                        best = l;
+                        best_len = (int64_t) held.size();
+                        best_src = src;
+                        best_next.clear();
+                        for (int64_t k = l; k < std::min<int64_t>(l + 8, best_len); ++k) best_next.push_back(held[(size_t) k]);
+                    };
+                    if (live_ok) hold(live, "live");
+                    for (const ConvCheckpoint& c : checks) hold(c.ids, "live-checkpoint");
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        const BSlot& sl = bs[(size_t) b];
+                        const std::string tag = "slot" + std::to_string(b) + (sl.active ? "-busy" : sl.cached ? "" : "-stale");
+                        hold(sl.ids, tag);
+                        for (const ConvCheckpoint& c : sl.checks) hold(c.ids, tag + "-checkpoint");
                     }
+                    conversations.each_held([&](const auto& c, bool whole) { hold(c.ids, whole ? "parked" : "parked-checkpoint"); });
+                    if (incoming) {   // taken out of the cache above
+                        hold(incoming->live.ids, "parked");
+                        for (const auto& c : incoming->checkpoints) hold(c.ids, "parked-checkpoint");
+                    }
+                    int64_t seen_best = 0, seen_len = 0;
+                    double seen_age = -1;
+                    std::vector<int64_t> seen_next;
+                    bool again = false;
+                    for (const auto& s : seen) {
+                        const int64_t l = lcp(s.first);
+                        if ((int64_t) s.first.size() == n && l == n) { again = true; continue; }   // this same prompt again (a read that gave way)
+                        if (l <= seen_best) continue;
+                        seen_best = l;
+                        seen_len = (int64_t) s.first.size();
+                        seen_age = std::chrono::duration<double>(Clock::now() - s.second).count();
+                        seen_next.assign(s.first.begin() + l, s.first.begin() + std::min<int64_t>(l + 8, seen_len));
+                    }
+                    constexpr int64_t T = 1024;   // shares under this many tokens: nothing worth resuming from
+                    const int64_t top = std::max(best, seen_best);
+                    const char* why = "ok";
+                    int64_t at = -1;
+                    const std::vector<int64_t>* other = nullptr;
+                    if (top < T) {
+                        why = "new";
+                    } else if (planned + T < top) {
+                        if (best + T >= seen_best && best > planned + T) {
+                            at = best;
+                            other = &best_next;
+                            why = best < best_len ? "diverged" : best_src.find("busy") != std::string::npos ? "busy" : "unusable";
+                        } else {
+                            at = seen_best;
+                            other = &seen_next;
+                            why = seen_best < seen_len ? "diverged-lost" : "lost";
+                        }
+                    }
+                    std::string diff;
+                    if (at >= 0 && at < n && other != nullptr && !other->empty()) {
+                        diff = "; first difference at " + std::to_string(at) + ": prompt";
+                        for (int64_t k = at; k < std::min<int64_t>(at + 8, n); ++k) diff += " " + std::to_string(ids[(size_t) k]);
+                        diff += " | before";
+                        for (int64_t t : *other) diff += " " + std::to_string(t);
+                    }
+                    std::fprintf(stderr, "strata serve: cache why: %s%s; prompt %lld, resumes at %lld (%s), reads %lld; held "
+                                         "shares %lld of %lld (%s); seen shares %lld of %lld (%.0f s ago); best checkpoint %lld (%s)%s\n",
+                                 again ? "again " : "", why, (long long) n, (long long) planned, planned_src, (long long) (n - planned),
+                                 (long long) best, (long long) best_len, best_src.c_str(), (long long) seen_best,
+                                 (long long) seen_len, seen_age, (long long) ck, ck_src.c_str(), diff.c_str());
                 }
-                std::string diff;
-                if (at >= 0 && at < n && other != nullptr && !other->empty()) {
-                    diff = "; first difference at " + std::to_string(at) + ": prompt";
-                    for (int64_t k = at; k < std::min<int64_t>(at + 8, n); ++k) diff += " " + std::to_string(ids[(size_t) k]);
-                    diff += " | before";
-                    for (int64_t t : *other) diff += " " + std::to_string(t);
-                }
-                std::fprintf(stderr, "strata serve: cache why: %s%s; prompt %lld, resumes at %lld (%s), reads %lld; held "
-                                     "shares %lld of %lld (%s); seen shares %lld of %lld (%.0f s ago); best checkpoint %lld (%s)%s\n",
-                             again ? "again " : "", why, (long long) n, (long long) planned, planned_src, (long long) (n - planned),
-                             (long long) best, (long long) best_len, best_src.c_str(), (long long) seen_best,
-                             (long long) seen_len, seen_age, (long long) ck, ck_src.c_str(), diff.c_str());
                 // remember this prompt; an older prompt it extends is the same conversation's earlier turn
                 std::vector<int32_t> mine(ids.begin(), ids.end());
                 seen.erase(std::remove_if(seen.begin(), seen.end(), [&](const auto& s) {
@@ -12632,15 +12666,33 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
+            // STRATA_CKPT_ANCHORS: a cut where this prompt split from one seen before (split_seen above), when that is
+            // well past where this read starts - a resume already near it needs none - and before the new turn's header
+            const int64_t split_at = ckpt_anchors() && req_ckpt && o.prompt_cache > 0 && split_seen > read_from + 1024 &&
+                                     split_seen < (turn_at > 0 ? turn_at : n - 1) ? split_seen : -1;
+            // ... and the turn checkpoint of a prompt with no reply in it yet (two turn headers before it at most: the
+            // system's and the user's) is the end of the first message
+            bool first_turn = false;
+            if (ckpt_anchors() && turn_at > 0) {
+                int heads = 0;
+                for (int64_t i = 0; i < turn_at && heads <= 2; ++i) heads += ids[(size_t) i] == o.turn_token;
+                first_turn = heads <= 2;
+            }
+            auto mark_anchor = [&](int64_t L, uint8_t kind) {   // one split anchor at a time: the newest
+                for (ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() == L) c.anchor = kind;
+                    else if (kind == 2 && c.anchor == 2) c.anchor = 0;
+            };
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
+            if (pin_at >= 0 || split_at >= 0) {
+                if (pin_at >= 0) cuts.push_back(pin_at);
+                if (split_at >= 0) cuts.push_back(split_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
 #if defined(STRATA_GPU_METAL)
             {   // R2a (STRATA_METAL_MTP_PREFILL_WINDOW; else only stored): the checkpoints this read saves at its cuts and
                 // its first periodic one, so the draft layer keeps the rows a request resuming there drafts over
-                const int64_t keep[4] = {root_at, message_at, turn_at, pin_at};
+                const int64_t keep[4] = {root_at, message_at, turn_at, pin_at >= 0 ? pin_at : split_at};
                 strata::metal_engine::window_mtp_keep(n, keep, 4);
                 strata::metal_engine::window_mtp_next_check(n, o.prompt_cache_tail ? 0 : pp_next_check);
             }
@@ -12689,11 +12741,14 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == split_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                                    to != split_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
+                if (to == split_at) mark_anchor(to, 2);
+                if (to == turn_at && first_turn) mark_anchor(to, 1);
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)

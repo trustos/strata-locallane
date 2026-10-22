@@ -130,6 +130,26 @@ int main() {
         const std::vector<int64_t> two = {500, 92000};
         check(thin_victim(two.data(), two.size()) == 0, "thin: of two, the shallower leaves");
     }
+    {   // STRATA_CKPT_ANCHORS: the end of the first message (79,062) and a split point (81,920) stay, spread points go
+        using strata::program::conv_cache::thin_victim;
+        std::vector<int64_t> l = {2682, 16384, 32768, 49152, 65536, 79062, 81920, 92000};
+        std::vector<char> anchor = {0, 0, 0, 0, 0, 1, 1, 0};
+        while (l.size() > 3) {
+            const size_t v = thin_victim(l.data(), l.size(), reinterpret_cast<const bool*>(anchor.data()));
+            if (v >= l.size()) break;
+            l.erase(l.begin() + (std::ptrdiff_t) v);
+            anchor.erase(anchor.begin() + (std::ptrdiff_t) v);
+        }
+        check(l == std::vector<int64_t>({79062, 81920, 92000}), "anchors: both anchors and the deepest are what stays");
+        const std::vector<int64_t> three = {79062, 81920, 92000};
+        const bool all[3] = {true, true, false};
+        check(thin_victim(three.data(), three.size(), all) == 3, "anchors: nothing but anchors and the deepest left: none (n)");
+        const bool none[3] = {false, false, false};
+        check(thin_victim(three.data(), three.size(), none) == thin_victim(three.data(), three.size()),
+              "anchors: no item flagged is the plain policy");
+        const int64_t one[1] = {92000};
+        check(thin_victim(one, 1, none) == 1, "anchors: a single item (the deepest) is never the victim");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
