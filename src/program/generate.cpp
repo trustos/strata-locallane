@@ -11678,11 +11678,16 @@ int main(int argc, char** argv) {
                     while (i < m && (int64_t) held[i] == ids[i]) ++i;
                     return (int64_t) i;
                 };
-                int64_t best = 0, best_len = 0;
-                std::string best_src = "-";
+                int64_t best = 0, best_len = 0, ck = 0;
+                std::string best_src = "-", ck_src = "-";
                 std::vector<int64_t> best_next;   // the held state's tokens at the first difference
                 auto hold = [&](const auto& held, const std::string& src) {
                     const int64_t l = lcp(held);
+                    // a checkpoint the whole of which starts the prompt: a point a resume could start from
+                    if (src.find("checkpoint") != std::string::npos && l == (int64_t) held.size() && l > ck) {
+                        ck = l;
+                        ck_src = src;
+                    }
                     if (l <= best) return;
                     best = l;
                     best_len = (int64_t) held.size();
@@ -11706,9 +11711,10 @@ int main(int argc, char** argv) {
                 int64_t seen_best = 0, seen_len = 0;
                 double seen_age = -1;
                 std::vector<int64_t> seen_next;
+                bool again = false;
                 for (const auto& s : seen) {
                     const int64_t l = lcp(s.first);
-                    if ((int64_t) s.first.size() == n && l == n) continue;   // this same request again (a read that gave way)
+                    if ((int64_t) s.first.size() == n && l == n) { again = true; continue; }   // this same prompt again (a read that gave way)
                     if (l <= seen_best) continue;
                     seen_best = l;
                     seen_len = (int64_t) s.first.size();
@@ -11740,11 +11746,11 @@ int main(int argc, char** argv) {
                     diff += " | before";
                     for (int64_t t : *other) diff += " " + std::to_string(t);
                 }
-                std::fprintf(stderr, "strata serve: cache why: %s; prompt %lld, resumes at %lld (%s), reads %lld; held "
-                                     "shares %lld of %lld (%s); seen shares %lld of %lld (%.0f s ago)%s\n",
-                             why, (long long) n, (long long) planned, planned_src, (long long) (n - planned),
+                std::fprintf(stderr, "strata serve: cache why: %s%s; prompt %lld, resumes at %lld (%s), reads %lld; held "
+                                     "shares %lld of %lld (%s); seen shares %lld of %lld (%.0f s ago); best checkpoint %lld (%s)%s\n",
+                             again ? "again " : "", why, (long long) n, (long long) planned, planned_src, (long long) (n - planned),
                              (long long) best, (long long) best_len, best_src.c_str(), (long long) seen_best,
-                             (long long) seen_len, seen_age, diff.c_str());
+                             (long long) seen_len, seen_age, (long long) ck, ck_src.c_str(), diff.c_str());
                 // remember this prompt; an older prompt it extends is the same conversation's earlier turn
                 std::vector<int32_t> mine(ids.begin(), ids.end());
                 seen.erase(std::remove_if(seen.begin(), seen.end(), [&](const auto& s) {
