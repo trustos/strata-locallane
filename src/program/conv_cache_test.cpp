@@ -119,6 +119,17 @@ int main() {
         check(eviction_victim_spread(lens.data(), st.data(), 3, 6, nullptr, nullptr) == eviction_victim(st.data(), 3, 6),
               "spread: a short chain falls back to the plain policy");
     }
+    {   // STRATA_SLOT_CHECKS / STRATA_PARK_CHECKS: thin a 92K chain down to 3, the deepest always stays
+        using strata::program::conv_cache::thin_victim;
+        std::vector<int64_t> l = {2682, 16384, 32768, 49152, 65536, 79062, 81920, 92000};
+        check(thin_victim(l.data(), l.size()) == 6, "thin: the densest point leaves first (81920 between 79062 and 92000)");
+        while (l.size() > 3) l.erase(l.begin() + (std::ptrdiff_t) thin_victim(l.data(), l.size()));
+        check(l.back() == 92000, "thin: the deepest stays");
+        check(l.size() == 3 && l[1] >= 49152 && l[1] < 92000 && l[0] < l[1],
+              "thin: what stays is spread - a point between half way and the end");
+        const std::vector<int64_t> two = {500, 92000};
+        check(thin_victim(two.data(), two.size()) == 0, "thin: of two, the shallower leaves");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

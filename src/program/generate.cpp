@@ -1505,6 +1505,34 @@ private:
 using ImgKey = strata::core::ConversationImageKey;
 using ConvCheckpoint = strata::core::ConversationCheckpoint;
 
+// An opt-in count from the environment (unset or empty: `dflt`).
+static int env_count(const char* name, int dflt) {
+    const char* e = std::getenv(name);
+    return e != nullptr && *e != '\0' ? std::atoi(e) : dflt;
+}
+
+// STRATA_SLOT_CHECKS=K (opt-in, default 1): a batch slot keeps K of its conversation's checkpoints, spread over it
+// (conv_cache::thin_victim), and gives them all back with the conversation - not only the deepest.  With one, a
+// request that differs further back than the last turn finds no checkpoint before the difference and reads from
+// token 0: an agent gateway clearing an old tool output at ~80K of a 92K conversation re-read all 88K (2026-10-22).
+// Each checkpoint is ~118 MB of host memory per slot.
+static int slot_checks() {
+    static const int k = std::max(1, env_count("STRATA_SLOT_CHECKS", 1));
+    return k;
+}
+
+// The `keep` of these checkpoints (pointers into a chain) that stay: the deepest, and the rest spread over the
+// conversation (conv_cache::thin_victim).  Sorted by length.
+static std::vector<const ConvCheckpoint*> spread_checks(std::vector<const ConvCheckpoint*> all, int keep) {
+    std::sort(all.begin(), all.end(), [](const ConvCheckpoint* a, const ConvCheckpoint* b) { return a->ids.size() < b->ids.size(); });
+    while ((int) all.size() > std::max(keep, 1)) {
+        std::vector<int64_t> lens;
+        for (const ConvCheckpoint* c : all) lens.push_back((int64_t) c->ids.size());
+        all.erase(all.begin() + (std::ptrdiff_t) strata::program::conv_cache::thin_victim(lens.data(), lens.size()));
+    }
+    return all;
+}
+
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* p = (const uint8_t*) data;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
@@ -8337,6 +8365,28 @@ int main(int argc, char** argv) {
                 strata::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
+            // STRATA_PARK_CHECKS=K (opt-in): the parked image keeps K of the chain's checkpoints - the deepest and the rest
+            // spread over the conversation (conv_cache::thin_victim) - not all of them.  Each is ~118 MB: a 7.9K-token
+            // conversation parked at 474 MB of which 112 MB was its K/V, and a 90K one at ~2.1 GB was skipped beside a VM's
+            // ~2 GB cache budget (2026-10-22).  The others are set aside for the capture and put back after it, in place:
+            // the live chain is unchanged.  Single-GPU only, and not with a pinned prefix (a parked pin stays whole).
+            struct Aside {
+                std::vector<ConvCheckpoint>& checks;
+                std::vector<std::pair<size_t, ConvCheckpoint>> out;   // (index in the chain, the checkpoint), ascending
+                ~Aside() { for (auto& p : out) checks.insert(checks.begin() + (std::ptrdiff_t) p.first, std::move(p.second)); }
+            } aside{checks, {}};
+            static const int park_checks = env_count("STRATA_PARK_CHECKS", 0);
+            if (park_checks > 0 && n_st == 0 && (int) checks.size() > park_checks &&
+                std::none_of(checks.begin(), checks.end(), [](const ConvCheckpoint& c) { return c.pinned; })) {
+                std::vector<const ConvCheckpoint*> all;
+                for (const ConvCheckpoint& c : checks) all.push_back(&c);
+                const std::vector<const ConvCheckpoint*> keep = spread_checks(std::move(all), park_checks);
+                for (size_t i = checks.size(); i-- > 0;)   // from the back: the indexes before stay valid
+                    if (std::find(keep.begin(), keep.end(), &checks[i]) == keep.end()) {
+                        aside.out.emplace(aside.out.begin(), i, std::move(checks[i]));
+                        checks.erase(checks.begin() + (std::ptrdiff_t) i);
+                    }
+            }
             const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
             auto reuse = conversations.take_reuse();
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
@@ -11809,6 +11859,14 @@ int main(int argc, char** argv) {
                         resumed_from0 = bs[(size_t) slot_source].partial_from0;
                         for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks) checks.push_back(c);
                         bs[(size_t) slot_source].partial = false;
+                    } else if (slot_checks() > 1) {
+                        // STRATA_SLOT_CHECKS: the slot's shallower checkpoints that start this prompt come back too, so
+                        // the chain keeps its earlier points for the next request that differs further back
+                        for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks)
+                            if (&c != slot_ck && (int64_t) c.ids.size() < slot_tokens && starts_with(c.ids, c.imgs)) {
+                                checks.push_back(c);
+                                checks.back().used = ++check_clock;
+                            }
                     }
                     if (slot_ck != nullptr) {
                         live = slot_ck->ids;
@@ -13801,11 +13859,15 @@ int main(int argc, char** argv) {
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     const ConvCheckpoint* best = nullptr;
+                    std::vector<const ConvCheckpoint*> prefixes;
                     for (const ConvCheckpoint& c : checks)
-                        if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
-                            std::equal(c.ids.begin(), c.ids.end(), live.begin()))
-                            best = &c;
-                    if (best != nullptr && !sl.img) sl.checks.push_back(*best);
+                        if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                            prefixes.push_back(&c);
+                            if (best == nullptr || c.ids.size() > best->ids.size()) best = &c;
+                        }
+                    if (slot_checks() > 1 && !sl.img)   // STRATA_SLOT_CHECKS: the deepest and K-1 more, spread
+                        for (const ConvCheckpoint* c : spread_checks(std::move(prefixes), slot_checks())) sl.checks.push_back(*c);
+                    else if (best != nullptr && !sl.img) sl.checks.push_back(*best);
                     std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
                 }

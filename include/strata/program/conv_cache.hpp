@@ -77,6 +77,25 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
     return v;
 }
 
+/// STRATA_SLOT_CHECKS / STRATA_PARK_CHECKS: of checkpoints sorted by length (`lens` ascending), the one to drop to
+/// keep fewer: never the deepest (the point the conversation's next turn continues from); otherwise the one whose
+/// removal leaves the smallest gap between its neighbours, token 0 counting as the first one's lower neighbour - so
+/// what stays is spread over the conversation, and a later prompt that differs anywhere finds a point not far
+/// before the difference.  Ties: the shallower one.
+inline size_t thin_victim(const int64_t* lens, size_t n) {
+    if (n < 2) return 0;
+    size_t v = 0;
+    int64_t v_gap = -1;
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const int64_t gap = lens[i + 1] - (i == 0 ? 0 : lens[i - 1]);
+        if (v_gap < 0 || gap < v_gap) {
+            v = i;
+            v_gap = gap;
+        }
+    }
+    return v;
+}
+
 /// STRATA_CKPT_SPREAD=1 (opt-in): the chain keeps its points spread over the conversation instead of the newest
 /// ones.  Least recent use keeps the last `cap` turn checkpoints, which after a few turns all sit in the last few
 /// thousand tokens: a prompt that differs further back (an agent gateway that clears an old tool output at ~80K of a
