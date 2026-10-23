@@ -8341,6 +8341,17 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+#if defined(STRATA_GPU_METAL)
+        // A3.2 (STRATA_CC_PARK_LEDGER=1, 2026-10-23): the physical-RAM admission in park_current_body asks the elastic ledger
+        // (window_slot_room: the reading the slot adds trust) instead of sample_host_memory().  By day on the 128 GB Mac the
+        // free-page reading sat at 0.5-1.5 GB under the 2.5 GB floor and refused 84 of 85 parks while the ledger's room was
+        // 1-5 GB and the slots kept growing into it (T1b): every conversation that left a slot was lost and read again.
+        // Admitted when the snapshot's new bytes fit under the room less the add hysteresis (what a slot add needs too);
+        // after the capture it is dropped only when the ledger shows a deficit.  Assigned in the elastic block, once its
+        // readers exist; null (the flag off, or no elastic slots) leaves the old gate as it was.
+        const bool park_ledger = [] { const char* v = std::getenv("STRATA_CC_PARK_LEDGER"); return v && v[0] == '1'; }();
+        std::function<bool(double&, double&)> el_park_room;   // -> the room and the add hysteresis, bytes; false: no reading
+#endif
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         auto park_current_body = [&](size_t held) -> bool {
@@ -8513,19 +8524,37 @@ int main(int argc, char** argv) {
                 // needs no physical RAM beside the floor; the cache's own budget (make_room above) still bounds it
 #if defined(STRATA_GPU_METAL)
                 const bool filed = strata::core::conversation_segments_file_dir() != nullptr;
+                // A3.2: the ledger's gate, when it can read (STRATA_CC_PARK_LEDGER=1 and elastic slots)
+                double led_room = 0, led_hyst = 0;
+                const bool ledger = !filed && park_ledger && el_park_room && el_park_room(led_room, led_hyst);
+                auto admit_ledger = [&] { return el_park_room(led_room, led_hyst) && (double) additional + led_hyst <= led_room; };
+                if (ledger) {
+                    while (!admit_ledger() && conversations.size() > 0 && evicted < conversations.slots() && conversations.evict_oldest())
+                        ++evicted;
+                    if (!admit_ledger()) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (ledger admission; need %zu MiB plus %lld MiB hysteresis, room %lld MiB; evicted %zu, %zu still parked)\n",
+                                     additional >> 20, (long long) std::floor(led_hyst / 1048576.0), (long long) std::floor(led_room / 1048576.0),
+                                     evicted, conversations.size());
+                        return true;
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: ledger admission: need %zu MiB plus %lld MiB hysteresis, room %lld MiB; evicted %zu, %zu parked\n",
+                                 additional >> 20, (long long) std::floor(led_hyst / 1048576.0), (long long) std::floor(led_room / 1048576.0),
+                                 evicted, conversations.size());
+                }
 #else
                 const bool filed = false;
+                const bool ledger = false;
 #endif
-                while (!filed && !admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+                while (!filed && !ledger && !admit() && conversations.size() > 0 && evicted < conversations.slots() &&
                        conversations.evict_oldest())
                     ++evicted;
-                if (!filed && !admit()) {
+                if (!filed && !ledger && !admit()) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
                     return true;
                 }
-                if (evicted)
+                if (evicted && !ledger)
                     std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
@@ -8551,12 +8580,21 @@ int main(int argc, char** argv) {
                     image.stage_images.push_back(std::move(part));
                 }
                 const auto mem_after = strata::core::sample_host_memory();
-                if (!filed && !strata::core::conversation_memory_admit(
+                if (!filed && !ledger && !strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
+#if defined(STRATA_GPU_METAL)
+                // A3.2: the snapshot's bytes are allocated but not yet the cache's (put() below), so the room is read short
+                // by that much; a deficit beyond it means another program took the memory meanwhile
+                if (ledger && el_park_room(led_room, led_hyst) && led_room + (double) additional < 0) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (ledger: a deficit after the capture, room %lld MiB against the snapshot's %zu MiB)\n",
+                                 (long long) std::floor(led_room / 1048576.0), additional >> 20);
+                    return true;
+                }
+#endif
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
@@ -10244,6 +10282,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata batch: elastic: no reading: %s\n", e.c_str());
             return false;
         };
+        // A3.2: the park admission's reading (STRATA_CC_PARK_LEDGER=1): the ledger's room and add hysteresis, in bytes
+        if (el_on && park_ledger) {
+            el_park_room = [&](double& room, double& hyst) -> bool {
+                me::ElasticIn in;
+                me::ElasticPlan p;
+                if (!el_read(0, in, p)) return false;
+                room = p.room;
+                hyst = in.add_hyst;
+                return true;
+            };
+            std::fprintf(stderr, "strata batch: elastic: the park admission reads the ledger (STRATA_CC_PARK_LEDGER=1): a snapshot is parked "
+                                 "when its new bytes fit under the room less the add hysteresis\n");
+        }
         auto el_line = [&](const me::ElasticIn& in, const me::ElasticPlan& p, int pressure) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "

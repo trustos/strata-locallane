@@ -1040,6 +1040,14 @@ Unknown telemetry or insufficient RAM skips parking, and the same figure and flo
 decide whether a session file may be saved or restored (below). An 8 GiB budget
 is a cap, not a recommendation for every machine.
 
+On the Metal engine with elastic slots (`STRATA_METAL_SLOTS_ELASTIC=1`), `STRATA_CC_PARK_LEDGER=1`
+replaces that RAM check with the elastic ledger's reading (the one a slot add trusts): a
+snapshot is parked when its new bytes fit under the ledger's room less the add hysteresis
+(`STRATA_METAL_SLOTS_ADD_HYST_GB`, default 1 GB), parked conversations are evicted oldest
+first until it does, and after the capture it is dropped only when the ledger shows a
+deficit. The log says `ledger admission: need N MiB plus H MiB hysteresis, room R MiB` or
+`skip parking (ledger admission; ...)`. Without the flag the gate above is unchanged.
+
 **The RAM figure (`available_host_bytes()`).** The headroom is the smallest of three
 numbers, sampled each time it is asked and not a reservation (other writers can take the
 room afterwards):
