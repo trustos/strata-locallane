@@ -10144,7 +10144,7 @@ int main(int argc, char** argv) {
         me::ElasticSwapRate el_swap;   // B5 (6.2 step 0): swap-outs above STRATA_METAL_SLOTS_SWAPOUT_PPS on two intervals: WARN
         bool el_swap_warn = false;
         long long el_added = 0, el_retired = 0;
-        int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1;
+        int el_said_mask = -1, el_said_addable = -1, el_said_level = -1, el_said_pressure = -1, el_said_holdable = -1;
         double el_said_room = -1e300;   // the room the last SLOTS line said: a new line once it moved by 256 MiB (/health's room)
         bool el_nothing_said = false;
         const double el_mib = 1048576.0;
@@ -10248,19 +10248,21 @@ int main(int argc, char** argv) {
             const int mask = el_mask();
             std::printf("SLOTS present=%d addable=%d room_mib=%lld cache_mib=%lld held_mib=%lld level=%d pressure=%d deficit=%d "
                         "added=%lld retired=%lld swapouts=%llu free_mib=%lld avail_mib=%lld bind=%d evicted=%lld grown=%lld events=%llu "
-                        "swap_pps=%lld file_mib=%lld own_mib=%lld busy=%d\n", mask,
+                        "swap_pps=%lld file_mib=%lld own_mib=%lld busy=%d holdable=%d slots_mib=%lld full_mib=%lld\n", mask,
                         p.addable, (long long) std::floor(p.room / el_mib), (long long) (in.cc_budget / el_mib),
                         (long long) (in.cc_held / el_mib), in.level, pressure, p.slack < 0 ? 1 : 0, el_added, el_retired,
                         (unsigned long long) me::elastic_swapouts(), (long long) std::floor(p.free / el_mib),
                         (long long) std::floor(in.m.available / el_mib), p.bind, el_evicted, el_grown,
                         (unsigned long long) me::window_pressure_events(), (long long) std::llround(el_swap.rate),
-                        (long long) std::floor(in.file / el_mib), (long long) std::floor(in.own / el_mib), in.gpu_busy ? 1 : 0);
+                        (long long) std::floor(in.file / el_mib), (long long) std::floor(in.own / el_mib), in.gpu_busy ? 1 : 0,
+                        p.holdable, (long long) std::floor(in.slots_bytes / el_mib), (long long) std::floor(in.full / el_mib));
             std::fflush(stdout);
             el_said_mask = mask;
             el_said_addable = p.addable;
             el_said_level = in.level;
             el_said_pressure = pressure;
             el_said_room = p.room;
+            el_said_holdable = p.holdable;
         };
         auto el_retire = [&](int b, const char* why, char site, const me::ElasticSlotView& x) -> bool {
             std::string e;
@@ -10394,7 +10396,8 @@ int main(int argc, char** argv) {
             }
             if (changed) el_read(0, in, p);
             const int pressure = open ? 1 : 0;
-            if (changed || now || event || p.addable != el_said_addable || in.level != el_said_level || pressure != el_said_pressure ||
+            if (changed || now || event || p.addable != el_said_addable || p.holdable != el_said_holdable || in.level != el_said_level ||
+                pressure != el_said_pressure ||
                 el_mask() != el_said_mask || std::fabs(p.room - el_said_room) >= 256.0 * el_mib)
                 el_line(in, p, pressure);
         };

@@ -956,6 +956,8 @@ class StrataEngine:
         mask = int(self.info.get("slots_present") or 0) if self.elastic else (1 << self.batch) - 1
         self.slot_present = [bool(mask >> b & 1) for b in range(self.batch)]
         self.slot_addable = 0                           # the engine's figure (the claims on absent slots not taken off)
+        self.slot_holdable = None                       # R-AUTO A3.1: conversations the slots can hold at once (None: the engine
+        self.slots_mib = self.slots_full_mib = None     # does not say); the present slots' bytes and a full conversation's
         self.room_mib = None
         self.cache_budget_live = None                   # the conversation cache's budget now (SLOTS cache_mib)
         self.cache_held_mib = None
@@ -1434,6 +1436,9 @@ class StrataEngine:
                         self.slot_held[b] = []
                     self.slot_present[b] = now
             self.slot_addable = max(0, f.get("addable", self.slot_addable))
+            self.slot_holdable = f.get("holdable", self.slot_holdable)
+            self.slots_mib = f.get("slots_mib", self.slots_mib)
+            self.slots_full_mib = f.get("full_mib", self.slots_full_mib)
             self.room_mib = f.get("room_mib", self.room_mib)
             self.cache_budget_live = f.get("cache_mib", self.cache_budget_live)
             self.cache_held_mib = f.get("held_mib", self.cache_held_mib)
@@ -2138,7 +2143,8 @@ class StrataEngine:
     def _slots_health_elastic(self, mib) -> dict:
         """B2 (8.3): D1's keys (present: the slots present now; free: present ones not busy) and the elastic ones -
         absent, addable (less the absent slots claimed), elastic, room_mib, pressure, added, retired - and the cache's
-        live budget.  D2's capacity is free + addable."""
+        live budget.  D2's capacity is free + addable.  holdable (R-AUTO A3.1, once the engine says it): the conversations
+        of full_mib the slots can hold at once, counting the growth the present ones still need; slots_mib what they hold."""
         n = int(getattr(self, "batch", 0) or 0)
         pres = list(self.slot_present)[:n]
         sbusy = list(self.slot_busy)[:n]
@@ -2156,7 +2162,9 @@ class StrataEngine:
                           "waiting": int(getattr(self, "waiting", 0) or 0),
                           "admitting": int(getattr(self, "admitting", 0) or 0), "elastic": True,
                           "room_mib": self.room_mib, "pressure": pressure, "added": int(self.slots_added or 0),
-                          "retired": int(self.slots_retired or 0)},
+                          "retired": int(self.slots_retired or 0),
+                          **({"holdable": int(self.slot_holdable), "slots_mib": int(self.slots_mib or 0),
+                              "full_mib": int(self.slots_full_mib or 0)} if self.slot_holdable is not None else {})},
                 "conversation_cache": {"budget_mib": budget,
                                        "configured_mib": int(info.get("slots_cc_configured_mib") or 0),
                                        "held_mib": self.cache_held_mib if self.cache_held_mib is not None else 0,

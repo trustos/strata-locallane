@@ -584,6 +584,24 @@ int main() {
             check(ok && pf.addable == 0 && near(pf.grow_to, 17.0, 0.05) && pf.grow_to <= cmax,
                   "(i2) +22 GB: addable 4, each add keeps the cache's 3.96 GB, then T = 17.0 GB", pf.grow_to);
         }
+        // i2b (R-AUTO A3.1): holdable, in full slots F: the room less the hysteresis plus what the present slots hold (each
+        // up to F).  Row 1's room (1.81 GB) with 4 seeds of 0.24 GB: 0 (the seeds still grow); the 4 at full size: 4 (they
+        // hold what they hold); row 2's 23.81 GB: 11, so the cap, 8; at WARN 0; without F: present + addable, 8
+        {
+            auto hold = [&](double avail, double slots_gb, double full_gb, int level) {
+                ElasticIn in = reading(avail, 4, 3.96, 0, 4);
+                in.m.keep_gb = 42.6;
+                in.full = full_gb * kGB;
+                in.slots_bytes = slots_gb * kGB;
+                in.level = level;
+                return elastic_plan(in).holdable;
+            };
+            const int a = hold(48.06, 4 * 0.24, 1.987, 1), b = hold(48.06, 4 * 1.987, 1.987, 1), c = hold(70.06, 4 * 0.24, 1.987, 1),
+                      d = hold(70.06, 4 * 0.24, 1.987, 2), e = hold(70.06, 4 * 0.24, 0, 1);
+            check(a == 0 && b == 4 && c == 8 && d == 0 && e == 8,
+                  "(i2b) holdable: seeds in 1.81 GB 0, full slots 4, 23.81 GB 8 (the cap), WARN 0, no F: present + addable 8",
+                  (double) (a * 10000 + b * 1000 + c * 100 + d * 10 + e) * kGB);
+        }
         // i3: row 3 - the real VM beside 8 slots (5 running, 3 idle), the default keep, 7.1 GB available, the cache at
         // 4.29 GB holding 3.0: withdraw to 3.0; the gate opens on the second reading 1 s later; retire 3, one per plan;
         // then nothing left at -9.0 and no admission

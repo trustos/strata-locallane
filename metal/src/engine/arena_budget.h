@@ -349,6 +349,9 @@ struct ElasticIn {
     double wrapped = 0;      // W: the wrapped packs' bytes (0 streamed)
     bool streamed = false;
     double per = 0;          // one slot's bytes (seq_bytes_at)
+    double full = 0;         // F (R-AUTO A3.1): the bytes a full conversation's slot takes; 0: holdable = present + addable
+    double slots_bytes = 0;  // the bytes the present slots hold now, each counted up to F (a seed grows to F under its
+                             // conversation; a slot past F holds one conversation)
     int present = 0;         // slots present
     int range = 0;           // the table's size: the cap (at most 8)
     int idle = 0;            // present slots that may be retired now (idle, not protected: the driver's count)
@@ -377,6 +380,7 @@ struct ElasticPlan {
     double slack = 0;         // free - U (>= 0: everything held and promised fits)
     double room = 0;          // what slots may take
     int addable = 0;          // slots an admission may add now
+    int holdable = 0;         // conversations of F bytes the slots can hold at once (R-AUTO A3.1; /health's "holdable")
     // pressure (6.2)
     double budget_to = 0;     // step 1: the cache's budget after the withdraw (= B when nothing is withdrawn)
     bool withdraw = false;    // budget_to < B
@@ -429,6 +433,16 @@ inline ElasticPlan elastic_plan(const ElasticIn& in) {
     if (!p.warn && !in.backoff && in.per > 0 && absent > 0) {
         const double k = std::floor((p.room - in.add_hyst) / in.per);
         p.addable = k <= 0 ? 0 : (int) std::min<double>(k, absent);
+    }
+    // holdable (R-AUTO A3.1): how many conversations of F bytes the slots can hold at once - the room less the add
+    // hysteresis plus what the present slots hold already, in units of F, 0..range; 0 at WARN or in a back-off.  addable
+    // counts every present slot as full: 2026-10-23 (T1, the VM up) 3 seeds of 0.24 GB and 3.17 GB of room said 5 where
+    // the memory held 2.  Without F: present + addable, the count the gateway used before.
+    if (in.full > 0) {
+        const double k = p.warn || in.backoff ? 0.0 : std::floor((p.room - in.add_hyst + std::max(0.0, in.slots_bytes)) / in.full);
+        p.holdable = k <= 0 ? 0 : (int) std::min<double>(k, std::max(0, in.range));
+    } else {
+        p.holdable = std::min(std::max(0, in.range), std::max(0, in.present) + p.addable);
     }
     // 1. withdraw: the unfilled budget cut to what is free (nothing evicted, no memory moves)
     p.budget_to = B;

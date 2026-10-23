@@ -428,6 +428,8 @@ private:
     int64_t grow_ = 0, grow_plan_ = 0;
     int64_t seq_cap(int q) const { return q == 0 ? max_cells_ : seqs_[(size_t) q - 1]->cap; }
     uint64_t plan_bytes() const;   // one slot's bytes as the slot rules count it
+    uint64_t full_bytes() const;   // R-AUTO A3.1: F, a full conversation's slot (STRATA_METAL_SLOTS_FULL cells; the plan's)
+    uint64_t slots_bytes(uint64_t full) const;   // what the present slots hold now, each counted up to F
     OwnFileCache own_cache_;   // 20.1: the run-time reading's base (slot_room, with the driver's own_out)
     bool refusing_ = false;    // the refusal is logged once per streak
     void sim_read();

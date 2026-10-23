@@ -413,6 +413,21 @@ double Window::warm_us() const {
 
 uint64_t Window::plan_bytes() const { return seq_bytes_at(grow_ > 0 ? grow_plan_ : max_cells_); }
 
+// R-AUTO A3.1 (/health's holdable): F, the bytes of a full conversation's slot - STRATA_METAL_SLOTS_FULL cells, else the
+// slot rules' plan (65,536 cells with growing slots, the window's max without) - and what the present slots hold now, each
+// counted up to F (a seed grows to F under its conversation; a slot past F holds one conversation)
+uint64_t Window::full_bytes() const {
+    static const int64_t cells = [] { const char* f = std::getenv("STRATA_METAL_SLOTS_FULL"); return f ? std::atoll(f) : 0; }();
+    return cells > 0 ? seq_bytes_at(std::clamp<int64_t>(cells, 4096, max_cells_)) : plan_bytes();
+}
+
+uint64_t Window::slots_bytes(uint64_t full) const {
+    uint64_t sum = 0;
+    for (int k = 0; k < MAXT; ++k)
+        if (present(k + 1)) sum += std::min(seq_bytes_at(seqs_[(size_t) k]->cap), full);
+    return sum;
+}
+
 // STRATA_METAL_SLOTS_GROW: slot q's K/V, scale and pooled buffers made to hold at least `cells` cells (whole G-cell steps,
 // at most max_cells_).  keep: the cells it holds are copied into the new buffers (a slot growing under its conversation);
 // otherwise its K/V is about to be overwritten (seq_copy into it from 0) - nothing is copied, and a slot two steps or more
@@ -621,6 +636,8 @@ bool Window::slot_room(ElasticIn& in, ElasticPlan& plan, std::string& err) {
         }
     }
     in.per = (double) plan_bytes();
+    in.full = (double) full_bytes();
+    in.slots_bytes = (double) slots_bytes((uint64_t) in.full);
     in.present = slots_present();
     in.range = n_slots();
     in.us += warm_us();   // a slot whose pages are being touched: promised, not all of it in the reading yet
