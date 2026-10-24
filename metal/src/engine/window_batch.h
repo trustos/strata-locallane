@@ -165,7 +165,9 @@ bool window_seq_checkpoint_restore(int seq, const strata::core::ConversationChec
 ///  - k, v: int8 codes [cell][kv head (2)][256];
 ///  - k_scale, v_scale: fp16 [cell][kv head][4] (one per 64 values);
 ///  - pooled: the indexer's pooled keys, f32 [row][128] (row b = cells 4b..4b+3), nullptr for the draft layer.
-/// So a snapshot's INT8 layout (conversation_snapshot.cpp) copies a prefix of cells as a prefix of bytes.
+/// So a snapshot's INT8 layout (conversation_snapshot.cpp) copies a prefix of cells as a prefix of bytes.  With
+/// STRATA_METAL_KV4 (window_kv4) a 4-bit side is rotated q4_0 [cell][kv head][8 blocks of 18 B] (kv_q4.hpp), its scale
+/// buffer unused: the snapshot's Q4_0 (1) or K8V4 (v) layout.
 struct WindowKv {
     void* k = nullptr;
     void* v = nullptr;
@@ -184,6 +186,11 @@ struct WindowKv {
 /// own buffers, as on CUDA); -1 with `err` when a batch window is not committed, or for the draft layer's state when
 /// the window has not loaded the draft layer.  Reads nothing on the GPU; the caller copies between window calls.
 int window_kv_of(const strata::core::QsaState* st, WindowKv& out, std::string& err);
+
+/// STRATA_METAL_KV4 (opt-in, read once): the QSA layers' K/V format.  0: int8 K and V (unset, the default); 1: K and V
+/// as Walsh-Hadamard-rotated q4_0, the CUDA `--kv q4_0` (576 B per cell and layer instead of 1,056); 2 (`v`): K int8,
+/// V rotated q4_0, the CUDA `--kv k8v4` (816 B).  qsa.metal QSA_K4 / QSA_V4.
+int window_kv4();
 
 /// The draft layer's QSA state (MtpDrafter::kv_state(), src/core/mtp.cpp's Metal branch of load) - only compared by
 /// address, never read here, so a drafter gone (nullptr unbinds) leaves nothing to dangle.  May be called before the

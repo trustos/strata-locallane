@@ -5,6 +5,8 @@
 // with function constant 9 against qsa_attn_mm on the int8 rows: 0 partial floats may differ) and M1 (qsa_merge_h
 // against qsa_merge + act_f16: 0 halves may differ).
 //   qsa_prompt_parity [--bench]
+//   QSA_KV4=1 | v   the same on 4-bit K/V (qsa.metal QSA_K4 + QSA_V4, or QSA_V4 alone: the engine's STRATA_METAL_KV4): the
+//                   4-bit caches are rotated q4_0 rows (random nibbles, block scales 0.05-0.1); no qsa_flash (not built)
 #include "coop_probe.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -22,6 +24,20 @@ namespace {
 constexpr int QH = 24, QKV = 2, QD = 256, QB = 2051, NCH = 33;
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+// QSA_KV4: 0 int8, 1 K and V q4_0, 2 V q4_0
+int kv4_mode() {
+    const char* e = std::getenv("QSA_KV4");
+    const std::string v = e ? e : "";
+    return v == "1" ? 1 : v == "v" ? 2 : 0;
+}
+// a random int8 cache made a valid q4_0 one where the mode says so: each 144 B row's 8 block scales (the nibbles stay random)
+void q4_rows(mtl::Buffer& b, size_t rows, ref::Rng& r) {
+    for (size_t row = 0; row < rows; ++row)
+        for (int blk = 0; blk < 8; ++blk) {
+            const uint16_t d = ref::f32_to_f16((r.uni() < 0.5f ? -1.0f : 1.0f) * (0.05f + 0.05f * r.uni()));
+            std::memcpy(b.as<uint8_t>() + row * 144 + blk * 18, &d, 2);
+        }
+}
 
 // R9 and M1 (docs/METAL_READ2_SPEC.md, STRATA_METAL_QSA_KVH / STRATA_METAL_QSA_MERGE_H): the engine's dispatches on their
 // own random caches of 40,960 + T cells, a piece of T query tokens at cells 0 (within the budget), 20,480 and 40,960
@@ -38,6 +54,8 @@ int read2_identity(mtl::Context& cx, int lib, ref::Rng& r) {
                 pb = cx.alloc(4 * npart), xp = cx.alloc(4 * (4 * nq + nq / 16)), ha = cx.alloc(2 * nq), hb = cx.alloc(2 * nq);
     for (size_t i = 0; i < nkv; ++i) { kq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); vq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); }
     for (size_t i = 0; i < ksc.bytes / 2; ++i) { ksc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); vsc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); }
+    if (kv4_mode() == 1) q4_rows(kq, (size_t)MAXC * QKV, r);
+    if (kv4_mode()) q4_rows(vq, (size_t)MAXC * QKV, r);
     for (size_t i = 0; i < nq; ++i) qcur.as<float>()[i] = r.sym() * 3.0f;
     for (size_t i = 0; i < (size_t)T * QH * 2 * QD; ++i) qfull.as<float>()[i] = r.sym();
     mtl::Pipeline pq = cx.pipeline(lib, "qsa_q_f16"), pmm = cx.pipeline(lib, "qsa_attn_mm", mtl::Constants().b(7, k4)),
@@ -93,9 +111,12 @@ int read2_identity(mtl::Context& cx, int lib, ref::Rng& r) {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    const bool noflash = std::getenv("QSA_NOFLASH") != nullptr;
+    const int kv4 = kv4_mode();
+    const bool noflash = std::getenv("QSA_NOFLASH") != nullptr || kv4;
     mtl::Context cx;
-    const int lib = cx.compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+    const int lib = cx.compile({"qsa.metal", "qsa_prompt.metal"}, std::string("#define NO_GGML_COMMON 1\n") +
+                                                                      (kv4 == 1 ? "#define QSA_K4 1\n" : "") + (kv4 ? "#define QSA_V4 1\n" : ""));
+    if (kv4) std::printf("QSA_KV4=%s: %s rotated q4_0\n", kv4 == 1 ? "1" : "v", kv4 == 1 ? "K and V" : "V");
     std::printf("device %s\n", cx.device_name().c_str());
     const int T = bench ? 2048 : 96, MAXC = 40000;
     mtl::Buffer kq = cx.alloc((size_t)MAXC * QKV * QD), vq = cx.alloc((size_t)MAXC * QKV * QD), ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4),
@@ -106,10 +127,12 @@ int main(int argc, char** argv) {
     ref::Rng r(5);
     for (size_t i = 0; i < kq.bytes; ++i) { kq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); vq.as<int8_t>()[i] = (int8_t)((int)(r.next() % 255) - 127); }
     for (size_t i = 0; i < ksc.bytes / 2; ++i) { ksc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); vsc.as<uint16_t>()[i] = ref::f32_to_f16(0.004f + 0.004f * r.uni()); }
+    if (kv4 == 1) q4_rows(kq, (size_t)MAXC * QKV, r);
+    if (kv4) q4_rows(vq, (size_t)MAXC * QKV, r);
     for (size_t i = 0; i < (size_t)T * QH * QD; ++i) qcur.as<float>()[i] = r.sym() * 3.0f;
     for (size_t i = 0; i < (size_t)T * QH * 2 * QD; ++i) qfull.as<float>()[i] = r.sym();
     mtl::Pipeline pa = cx.pipeline(lib, "qsa_attn"), pm = cx.pipeline(lib, "qsa_merge"), pmm = cx.pipeline(lib, "qsa_attn_mm", mtl::Constants().b(7, coop_k4(cx)).i(8, std::getenv("QSA_STOP") ? std::atoi(std::getenv("QSA_STOP")) : 0)),
-                  pq = cx.pipeline(lib, "qsa_q_f16"), pf = cx.pipeline(lib, "qsa_flash", mtl::Constants().b(7, coop_k4(cx)));
+                  pq = cx.pipeline(lib, "qsa_q_f16"), pf = noflash && kv4 ? pmm : cx.pipeline(lib, "qsa_flash", mtl::Constants().b(7, coop_k4(cx)));
     mtl::Buffer xf = cx.alloc(2 * (size_t)T * QH * QD);
     std::printf("pipelines: qsa_attn_mm max threads %d, tg mem %d; qsa_flash max threads %d, tg mem %d\n", pmm.max_threads,
                 pmm.static_tg_mem, pf.max_threads, pf.static_tg_mem);
@@ -147,7 +170,7 @@ int main(int argc, char** argv) {
                 return median(t);
             };
             std::printf("pos0 %5u, T %d: qsa_attn %.2f ms, qsa_attn_mm %.2f ms, merge %.2f ms; qsa_flash (no merge) %.2f ms\n", pos0,
-                        T, timeit({ref_ds[0]}) * 1e3, timeit({mm_ds[1]}) * 1e3, timeit({ref_ds[1]}) * 1e3, timeit({fl}) * 1e3);
+                        T, timeit({ref_ds[0]}) * 1e3, timeit({mm_ds[1]}) * 1e3, timeit({ref_ds[1]}) * 1e3, kv4 ? 0.0 : timeit({fl}) * 1e3);
             continue;
         }
         cx.run(ref_ds);

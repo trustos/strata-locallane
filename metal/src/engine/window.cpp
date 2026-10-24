@@ -664,6 +664,39 @@ long repack_pid_running(const std::string& model_file) {
 // the K/V cells Window::init allocates for a context of max_cells (window_seq_bytes rounds the same way)
 constexpr int64_t window_cells(int64_t max_cells) { return std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64); }
 
+int window_kv4() {
+    static const int m = [] {
+        const char* e = std::getenv("STRATA_METAL_KV4");
+        const std::string v = e ? e : "";
+        if (v.empty() || v == "0") return 0;
+        if (v == "1" || v == "v") {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_KV4=%s: the QSA layers' %s as rotated q4_0 (the CUDA --kv %s)\n",
+                         v.c_str(), v == "1" ? "K and V" : "V (K int8)", v == "1" ? "q4_0" : "k8v4");
+            return v == "1" ? 1 : 2;
+        }
+        std::fprintf(stderr, "strata metal: STRATA_METAL_KV4=%s is not 1 or v: int8 K/V\n", v.c_str());
+        return 0;
+    }();
+    return m;
+}
+
+namespace {
+// a cell's bytes in a QSA layer's kq, vq, ksc and vsc buffers (window_kv4): int8 codes [kv head][256] and fp16 scales
+// [kv head][4]; a 4-bit side: 2 x 8 q4_0 blocks of 18 B, the scales inside (its scale buffer unused)
+struct KvCell { size_t k, v, ks, vs; };
+KvCell kv_cell() {
+    const int m = window_kv4();
+    return {m == 1 ? 288u : 512u, m ? 288u : 512u, m == 1 ? 0u : 16u, m ? 0u : 16u};
+}
+// a scale buffer's bytes at `cells`: 16 for an unused one (Metal makes no empty buffer)
+constexpr size_t kv_sc_bytes(size_t cells, size_t per) { return per ? cells * per : 16; }
+// the qsa library's preamble: QSA_K4 / QSA_V4 for 4-bit K/V (qsa.metal)
+std::string qsa_defines() {
+    const int m = window_kv4();
+    return std::string("#define NO_GGML_COMMON 1\n") + (m == 1 ? "#define QSA_K4 1\n#define QSA_V4 1\n" : m == 2 ? "#define QSA_V4 1\n" : "");
+}
+}  // namespace
+
 bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1,
                   int max_t, int64_t max_cells, std::string& err) {
     ss_ = &ss;
@@ -697,7 +730,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                          "glue.metal"});
     rcounter_ = cx_->alloc(16);
     lgdn_ = cx_->compile({"gdn.metal"}, "#define NO_GGML_COMMON 1\n");
-    lqsa_ = cx_->compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");
+    lqsa_ = cx_->compile({"qsa.metal", "qsa2.metal"}, qsa_defines());
     lsmp_ = cx_->compile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
     lple_ = cx_->compile({std::string(STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
 
@@ -741,10 +774,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(A(4 * 10240 * 3));
             ghist_[1].push_back(A(4 * 10240 * 3));
         } else {
-            kq_.push_back(A((size_t) MAXC * 2 * 256));
-            vq_.push_back(A((size_t) MAXC * 2 * 256));
-            ksc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
-            vsc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
+            const KvCell kv = kv_cell();
+            kq_.push_back(A((size_t) MAXC * kv.k));
+            vq_.push_back(A((size_t) MAXC * kv.v));
+            ksc_.push_back(A(kv_sc_bytes(MAXC, kv.ks)));
+            vsc_.push_back(A(kv_sc_bytes(MAXC, kv.vs)));
             tail_.push_back(A(4 * 4 * 128));
             dead_.push_back(A(4 * 128));
             pooled_.push_back(A(4 * (size_t) MB * 128));
@@ -1987,8 +2021,9 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     minj_[0] = A(4 * MAXT * HC); minj_[1] = A(4 * MAXT * HC); mqids_ = A(4 * MAXT * 2051); mlm_ = A(4 * (size_t) n_vocab_);
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     XEn_ = act(N); XHn_ = act(N);
-    mkq_.push_back(A((size_t) MAXC * 2 * 256)); mvq_.push_back(A((size_t) MAXC * 2 * 256));
-    mksc_.push_back(A(2 * (size_t) MAXC * 2 * 4)); mvsc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
+    const KvCell kv = kv_cell();
+    mkq_.push_back(A((size_t) MAXC * kv.k)); mvq_.push_back(A((size_t) MAXC * kv.v));
+    mksc_.push_back(A(kv_sc_bytes(MAXC, kv.ks))); mvsc_.push_back(A(kv_sc_bytes(MAXC, kv.vs)));
     mtail_.push_back(A(4 * 4 * 128)); mdead_.push_back(A(4 * 128)); mpooled_.push_back(A(4 * (size_t) MB * 128));
     {
         std::string vp;
@@ -2512,12 +2547,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal",
                           "prompt.metal"});
     p.lgdn = cx_->compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
-    p.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+    p.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, qsa_defines());
     p.k4 = ::coop_k4(*cx_);
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
     p.flash = eq ? std::string(eq) == "flash" : p.k4;
+    if (window_kv4()) p.flash = false;   // qsa_flash reads int8 K/V only (qsa_prompt.metal)
     const size_t MT = (size_t) C;
     p.maxrows = C * TOPK + NEXP * p.TM;
     p.nblk_max = (C * TOPK + 1023) / 1024;

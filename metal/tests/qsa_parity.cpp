@@ -4,6 +4,8 @@
 //                           2051), then a window of 3 tokens: prep, score, top-k, attention, merge.  Each stage is
 //                           checked against the CPU fed with the GPU's inputs to that stage; the ids exactly.
 //   qsa_parity --bench [P]  GPU time of the window's kernels at context P, 1 and 3 tokens
+//   QSA_KV4=1 | v           4-bit K/V (qsa.metal QSA_K4 + QSA_V4, or QSA_V4 alone: the engine's STRATA_METAL_KV4): the
+//                           CPU decodes the rotated q4_0 rows itself; "vs float" lines give the quantization's cost
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -25,6 +27,21 @@ struct Err {
     double l2() const { return sr > 0 ? std::sqrt(se / sr) : std::sqrt(se); }
 };
 float h2f(uint16_t h) { return ref::f16_to_f32(h); }
+// the orthonormal 256-point Walsh-Hadamard transform (its own inverse), Sylvester order as kv_q4.cu
+void fwht(std::vector<double>& x) {
+    for (int h = 1; h < 256; h <<= 1)
+        for (int i = 0; i < 256; ++i)
+            if (!(i & h)) { const double a = x[i], b = x[i + h]; x[i] = a + b; x[i + h] = a - b; }
+    for (double& v : x) v /= 16.0;
+}
+// element i of a q4_0 row (8 blocks of 18 B: fp16 d, then element j in the low nibble of byte j, j + 16 in the high)
+double q4_deq(const uint8_t* row, int i) {
+    const uint8_t* blk = row + (i / 32) * 18;
+    uint16_t d;
+    std::memcpy(&d, blk, 2);
+    const int j = i % 32, b = blk[2 + j % 16];
+    return (double)(((j < 16 ? b : b >> 4) & 15) - 8) * h2f(d);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -37,9 +54,20 @@ int main(int argc, char** argv) {
     }
     const int MAXT = 8, MAXC = std::max(4096, (P + 64) / 4 * 4 + 64);
     mtl::Context cx;
-    const int lib = cx.compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");
+    const char* kv4e = std::getenv("QSA_KV4");
+    const bool k4 = kv4e && std::string(kv4e) == "1", v4 = kv4e && (k4 || std::string(kv4e) == "v");
+    const int lib = cx.compile({"qsa.metal", "qsa2.metal"}, std::string("#define NO_GGML_COMMON 1\n") + (k4 ? "#define QSA_K4 1\n" : "") +
+                                                                (v4 ? "#define QSA_V4 1\n" : ""));
     // QSA_TOPK=1: the v1 top-k; QSA_ATTN=1|2|3 (default 3): which attention (2 has its own chunking and merge)
     const int av = std::getenv("QSA_ATTN") ? std::atoi(std::getenv("QSA_ATTN")) : 1;
+    if ((k4 || v4) && av != 1) { std::fprintf(stderr, "QSA_KV4: qsa_attn only (QSA_ATTN=1)\n"); return 2; }
+    // a K / V row's element i as the GPU stored it (rotated for a 4-bit side)
+    auto kdeq = [&](const mtl::Buffer& kq, const mtl::Buffer& ksc, size_t row, int i) -> double {
+        return k4 ? q4_deq(kq.as<uint8_t>() + row * 144, i) : (double)(int8_t)kq.as<int8_t>()[row * QD + i] * h2f(ksc.as<uint16_t>()[row * 4 + i / 64]);
+    };
+    auto vdeq = [&](const mtl::Buffer& vq, const mtl::Buffer& vsc, size_t row, int i) -> double {
+        return v4 ? q4_deq(vq.as<uint8_t>() + row * 144, i) : (double)(int8_t)vq.as<int8_t>()[row * QD + i] * h2f(vsc.as<uint16_t>()[row * 4 + i / 64]);
+    };
     const bool v2 = av == 2;
     mtl::Pipeline pprep = cx.pipeline(lib, "qsa_prep", mtl::Constants().b(24, std::getenv("QSA_MROPE") != nullptr)), pscore = cx.pipeline(lib, "qsa_score"),
                   ptopk = cx.pipeline(lib, std::getenv("QSA_TOPK") ? "qsa_topk" : "qsa_topk2"),
@@ -167,7 +195,7 @@ int main(int argc, char** argv) {
     int fails = 0;
     // ---- prep: qcur, qidx, the window cells' KV codes and the pooled keys vs CPU
     {
-        Err eq, ei, ekv, ep;
+        Err eq, ei, ekv, ep, evv;
         auto normrope = [&](const float* x, const float* g, int w, int absp, bool rope, std::vector<double>& out) {
             double ss = 0;
             for (int i = 0; i < w; ++i) ss += (double)x[i] * x[i];
@@ -188,6 +216,7 @@ int main(int argc, char** argv) {
             const int cell = P + t;
             for (int h = 0; h < QH; ++h) {
                 normrope(qfull.as<float>() + ((size_t)cell * QH + h) * 2 * QD, qn.as<float>(), QD, cell, true, o);
+                if (k4) fwht(o);   // the queries are rotated with the keys
                 for (int i = 0; i < QD; ++i) eq.add(qcur.as<float>()[(t * QH + h) * QD + i], o[i]);
             }
             for (int h = 0; h < IH; ++h) {
@@ -196,10 +225,15 @@ int main(int argc, char** argv) {
             }
             for (int h = 0; h < QKV; ++h) {
                 normrope(kc.as<float>() + ((size_t)cell * QKV + h) * QD, kn.as<float>(), QD, cell, true, o);
-                for (int i = 0; i < QD; ++i) {
-                    const size_t row = (size_t)cell * QKV + h;
-                    const double deq = (double)(int8_t)kq.as<int8_t>()[row * QD + i] * h2f(ksc.as<uint16_t>()[row * 4 + i / 64]);
-                    ekv.add(deq, o[i]);
+                const size_t row = (size_t)cell * QKV + h;
+                std::vector<double> deq(QD);
+                for (int i = 0; i < QD; ++i) deq[i] = kdeq(kq, ksc, row, i);
+                if (k4) fwht(deq);   // back from the rotation
+                for (int i = 0; i < QD; ++i) ekv.add(deq[i], o[i]);
+                if (v4) {
+                    for (int i = 0; i < QD; ++i) deq[i] = vdeq(vq, vsc, row, i);
+                    fwht(deq);
+                    for (int i = 0; i < QD; ++i) evv.add(deq[i], vc.as<float>()[row * QD + i]);
                 }
             }
         }
@@ -214,10 +248,13 @@ int main(int argc, char** argv) {
             for (int i = 0; i < ID; ++i) ep.add(pooled.as<float>()[b * ID + i], o[i]);
         }
         // int8 quantization error is ~1/254 of max|x| per group: the KV check is a quantization tolerance
-        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-5 && ekv.l2() < 6e-3;
+        // q4_0's step is ~1/8 of a block's max|x|: rel L2 ~0.1 (measured, not a bound)
+        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-5 && ekv.l2() < (k4 ? 0.15 : 6e-3) && evv.l2() < 0.15;
         fails += !ok;
-        std::printf("prep: q rel L2 %.2e, indexer q %.2e, pooled keys %.2e, K int8 (vs float) %.2e  %s\n", eq.l2(),
-                    ei.l2(), ep.l2(), ekv.l2(), ok ? "PASS" : "FAIL");
+        std::printf("prep: q rel L2 %.2e, indexer q %.2e, pooled keys %.2e, K %s (vs float) %.2e", eq.l2(),
+                    ei.l2(), ep.l2(), k4 ? "q4_0" : "int8", ekv.l2());
+        if (v4) std::printf(", V q4_0 (vs float) %.2e", evv.l2());
+        std::printf("  %s\n", ok ? "PASS" : "FAIL");
     }
     // ---- score
     cx.run({ds[1]});
@@ -269,39 +306,69 @@ int main(int argc, char** argv) {
     // ---- attention + merge (from the GPU's qcur, ids and KV codes)
     cx.run({ds[3], ds[4]});
     {
-        Err eo;
+        Err eo, ef;
+        // the float K / V of a cell (no quantization): what the attention would be without it ("vs float")
+        auto kf = [&](int cell, int g, std::vector<double>& o) {
+            std::vector<double> x;
+            auto nr = [&](const float* src, std::vector<double>& out) {   // normrope of qsa_prep (as the prep check's)
+                double ss = 0;
+                for (int i = 0; i < QD; ++i) ss += (double)src[i] * src[i];
+                const double rs = 1.0 / std::sqrt(ss / QD + 1e-6);
+                out.assign(QD, 0.0);
+                for (int i = 0; i < QD; ++i) out[i] = rs * src[i] * kn.as<float>()[i];
+                for (int i = 0; i < 32; ++i) {
+                    const int pp = mrope ? mtab.as<int>()[cell * 3 + i % 3] : cell;
+                    const double c = cs.as<float>()[(pp * 32 + i) * 2], s = cs.as<float>()[(pp * 32 + i) * 2 + 1];
+                    const double a = out[i], b = out[i + 32];
+                    out[i] = a * c - b * s;
+                    out[i + 32] = a * s + b * c;
+                }
+            };
+            nr(kc.as<float>() + ((size_t)cell * QKV + g) * QD, o);
+        };
         for (int t = 0; t < NT; ++t) {
             const int n_kv = P + t + 1, width = std::min(n_kv, BUDGET);
             for (int h = 0; h < QH; ++h) {
                 const int g = h / (QH / QKV);
-                std::vector<double> s(width);
-                double mx = -1e300;
+                std::vector<double> s(width), sf(width), q(QD), kk;
+                for (int i = 0; i < QD; ++i) q[i] = qcur.as<float>()[(t * QH + h) * QD + i];
+                std::vector<double> qr = q;   // the query in the keys' own basis, for the float reference
+                if (k4) fwht(qr);
+                double mx = -1e300, mxf = -1e300;
+                for (int c = 0; c < width; ++c) {
+                    const int cell = ids.as<int>()[t * BUDGET + c];
+                    const size_t row = (size_t)cell * QKV + g;
+                    double d = 0, df = 0;
+                    for (int i = 0; i < QD; ++i) d += q[i] * kdeq(kq, ksc, row, i);
+                    kf(cell, g, kk);
+                    for (int i = 0; i < QD; ++i) df += qr[i] * kk[i];
+                    s[c] = d / 16.0;
+                    sf[c] = df / 16.0;
+                    mx = std::max(mx, s[c]);
+                    mxf = std::max(mxf, sf[c]);
+                }
+                double l = 0, lf = 0;
+                for (int c = 0; c < width; ++c) { l += (s[c] = std::exp(s[c] - mx)); lf += (sf[c] = std::exp(sf[c] - mxf)); }
+                std::vector<double> o(QD, 0.0), of(QD, 0.0);
                 for (int c = 0; c < width; ++c) {
                     const size_t row = (size_t)ids.as<int>()[t * BUDGET + c] * QKV + g;
-                    double d = 0;
-                    for (int i = 0; i < QD; ++i)
-                        d += (double)qcur.as<float>()[(t * QH + h) * QD + i] * (int8_t)kq.as<int8_t>()[row * QD + i] *
-                             h2f(ksc.as<uint16_t>()[row * 4 + i / 64]);
-                    s[c] = d / 16.0;
-                    mx = std::max(mx, s[c]);
-                }
-                double l = 0;
-                for (int c = 0; c < width; ++c) l += (s[c] = std::exp(s[c] - mx));
-                for (int i = 0; i < QD; ++i) {
-                    double o = 0;
-                    for (int c = 0; c < width; ++c) {
-                        const size_t row = (size_t)ids.as<int>()[t * BUDGET + c] * QKV + g;
-                        o += s[c] * (int8_t)vq.as<int8_t>()[row * QD + i] * h2f(vsc.as<uint16_t>()[row * 4 + i / 64]);
+                    for (int i = 0; i < QD; ++i) {
+                        o[i] += s[c] * vdeq(vq, vsc, row, i);
+                        of[i] += sf[c] * vc.as<float>()[row * QD + i];
                     }
-                    o /= l;
-                    const double gate = qfull.as<float>()[((size_t)(P + t) * QH + h) * 2 * QD + QD + i];
-                    eo.add(xp.as<float>()[t * QH * QD + h * QD + i], o / (1.0 + std::exp(-gate)));
+                }
+                for (int i = 0; i < QD; ++i) { o[i] /= l; of[i] /= lf; }
+                if (v4) fwht(o);   // the values were stored rotated
+                for (int i = 0; i < QD; ++i) {
+                    const double gate = qfull.as<float>()[((size_t)(P + t) * QH + h) * 2 * QD + QD + i], sg = 1.0 / (1.0 + std::exp(-gate));
+                    eo.add(xp.as<float>()[t * QH * QD + h * QD + i], o[i] * sg);
+                    ef.add(xp.as<float>()[t * QH * QD + h * QD + i], of[i] * sg);
                 }
             }
         }
         const bool ok = eo.l2() < 1e-5;
         fails += !ok;
-        std::printf("attention + gate: rel L2 %.2e  %s\n", eo.l2(), ok ? "PASS" : "FAIL");
+        std::printf("attention + gate: rel L2 %.2e  %s   (vs float K/V: %.2e)\n", eo.l2(), ok ? "PASS" : "FAIL", ef.l2());
     }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;

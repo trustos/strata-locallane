@@ -51,8 +51,10 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     for (int c = lane; c < QCH; c += 32) {
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
         cid[c] = id;
+#ifndef QSA_V4
         if (!qsa_kvh)
             for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 4 + j] : half(0.0f);
+#endif
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (qsa_stop == 1) { if (lane < HPG) { pp[lane * (QD + 2) + QD] = 1.0f; pp[lane * (QD + 2) + QD + 1] = 1.0f; } return; }
@@ -73,8 +75,13 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const auto ix = rk.get_multidimensional_index(i);
                     const int k = k0 + ix[0], id = cid[ix[1]];
                     const uint row = uint(id) * QKV + g;
+#ifdef QSA_K4
+                    rk[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)kq)[row * QD + k]
+                                                       : half(q4_at((device const uchar*)kq + row * Q4ROW, k));
+#else
                     rk[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)kq)[row * QD + k]
                                                        : half(float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]));
+#endif
                 }
             } else
 #pragma clang loop unroll(full)
@@ -87,8 +94,14 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     if (qsa_kvh) {
                         w = *(device const half4*)((device const half*)kq + row * QD + k);
                     } else {
+#ifdef QSA_K4
+                        float sc;
+                        const float4 c4 = q4_at4((device const uchar*)kq + row * Q4ROW, k, sc);
+                        w = half4(c4 * sc);
+#else
                         const char4 q4 = *(device const char4*)(kq + row * QD + k);
                         w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
+#endif
                     }
                 }
                 rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
@@ -133,8 +146,13 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
                     const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                     const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
+#ifdef QSA_V4
+                    rv[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)vq)[(uint(id) * QKV + g) * QD + d]
+                                                       : half(q4_at((device const uchar*)vq + (uint(id) * QKV + g) * Q4ROW, d));
+#else
                     rv[i] = id < 0 ? half(0.0f) : qsa_kvh ? ((device const half*)vq)[(uint(id) * QKV + g) * QD + d]
                                                        : half(float(vq[(uint(id) * QKV + g) * QD + d]) * float(vs[c][d >> 6]));
+#endif
                 }
                 tPh = tP.template slice<32, 16>(c0, 0);
                 op.run(tPh, rv, acc);
@@ -165,10 +183,26 @@ kernel void qsa_kv_h(device const char* kq [[buffer(0)]], device const char* vq 
                      device half* vh [[buffer(5)]], constant uint& nrow [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
     const uint e = gid * 4, row = e / QD, k = e % QD;
     if (row >= nrow) return;
+#ifdef QSA_K4
+    {
+        float sc;
+        const float4 c4 = q4_at4((device const uchar*)kq + row * Q4ROW, int(k), sc);
+        *(device half4*)(kh + e) = half4(c4 * sc);
+    }
+#else
     *(device half4*)(kh + e) = half4(float4(*(device const char4*)(kq + e)) * float(ksc[row * 4 + (k >> 6)]));
+#endif
+#ifdef QSA_V4
+    {
+        float sc;
+        const float4 c4 = q4_at4((device const uchar*)vq + row * Q4ROW, int(k), sc);
+        *(device half4*)(vh + e) = half4(half(c4.x * sc), half(c4.y * sc), half(c4.z * sc), half(c4.w * sc));
+    }
+#else
     const float vs = float(vsc[row * 4 + (k >> 6)]);
     const char4 v4 = *(device const char4*)(vq + e);
     *(device half4*)(vh + e) = half4(half(float(v4.x) * vs), half(float(v4.y) * vs), half(float(v4.z) * vs), half(float(v4.w) * vs));
+#endif
 }
 
 // M1 of docs/METAL_READ2_SPEC.md (STRATA_METAL_QSA_MERGE_H=1), the prompt path only: qsa_merge's arithmetic (qsa.metal)
@@ -178,6 +212,9 @@ kernel void qsa_kv_h(device const char* kq [[buffer(0)]], device const char* vq 
 kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                         device half* xh [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+#ifdef QSA_V4
+    threadgroup float rb[256];
+#endif
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
@@ -193,6 +230,9 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
         o = fma(q[tid], e, o);
     }
     o = o / L;
+#ifdef QSA_V4
+    o = fwht256(o, rb, tid, tid & 31);   // the values were stored rotated
+#endif
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     xh[uint(t) * (QH * QD) + uint(h) * QD + tid] = half(y);
@@ -259,7 +299,9 @@ kernel void qsa_score_mm(device const float* qidx [[buffer(0)]], device const fl
 // qsa_flash: the whole attention of a (kv head g, token t) in one threadgroup (no split-K partials, no merge): the
 // width selected cells in chunks of 64 with an online softmax; 4 simdgroups, simdgroup s owns dims 64 s .. 64 s + 63
 // (its slice of S's K sum and its 64 output dims).  Out: xq = (acc / l) * sigmoid(gate) as fp16 (attn_output's GEMM
-// operand).  grid (QKV, n_tok), 128 threads.
+// operand).  grid (QKV, n_tok), 128 threads.  Not with 4-bit K/V (its output is not rotated back): the host then
+// takes the v1 path (qsa_attn + qsa_merge).
+#if !defined(QSA_K4) && !defined(QSA_V4)
 kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
@@ -394,3 +436,4 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
             }
         }
 }
+#endif

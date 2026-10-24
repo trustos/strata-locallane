@@ -9,7 +9,9 @@
 #define QCH2 32
 #define QHG 2
 
-// partials: [n_tok][chunks2][QH][QD + 2].  grid (chunks2, QKV * QHG, n_tok), 256 threads.
+// partials: [n_tok][chunks2][QH][QD + 2].  grid (chunks2, QKV * QHG, n_tok), 256 threads.  qsa_attn2, qsa_merge2
+// and qsa_attn3 read int8 K/V only: not in a library built for 4-bit K/V (qsa.metal QSA_K4 / QSA_V4).
+#if !defined(QSA_K4) && !defined(QSA_V4)
 kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
@@ -117,6 +119,7 @@ kernel void qsa_merge2(device const float* part [[buffer(0)]], device const floa
         xp[4 * plane + uint(t) * (n / 16) + d / 16] = s0 + s1;
     }
 }
+#endif
 
 kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids [[buffer(1)]],
                       constant QsaArgs& a [[buffer(2)]],
@@ -201,6 +204,7 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
 // qsa_attn3: qsa_attn's chunking and partial layout (qsa_merge reads it), without a reduction per (cell, head):
 // for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of 3 heads; q from threadgroup
 // memory, read by every lane alike), for p.v a thread owns a dimension.  grid (33, QKV, n_tok), 256 threads.
+#if !defined(QSA_K4) && !defined(QSA_V4)
 kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
@@ -287,3 +291,4 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         if (tid == 0) { o[QD] = mh[h]; o[QD + 1] = lh[h]; }
     }
 }
+#endif
