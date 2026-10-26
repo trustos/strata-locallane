@@ -943,6 +943,7 @@ class StrataEngine:
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
         self.slot_releasing_stream: dict[int, list[int]] = {}   # what each releasing slot holds at its BDONE
+        self.wait_prompts: dict[int, list[int]] = {}   # STRATA_SPLIT_HINT: the prompts waiting for the control lines, by ticket
         self._orphan_seen: dict[int, float] = {}
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
@@ -1520,6 +1521,36 @@ class StrataEngine:
         order (read when a request arrives: it keeps its mode)."""
         return os.environ.get("STRATA_PARALLEL_FIFO") == "1"
 
+    @staticmethod
+    def split_hint_on() -> bool:
+        """STRATA_SPLIT_HINT=1 (opt-in, with the engine's STRATA_CKPT_HEAD): a prompt about to be read tells the engine
+        where the request waiting behind it differs (split=N), so that one resumes there."""
+        return os.environ.get("STRATA_SPLIT_HINT") == "1"
+
+    def _split_hint(self, ticket: int, prompt: list[int]) -> int:
+        """The longest start `prompt` shares with a request still waiting for the control lines (this one leaves the
+        waiting set here): at least 1,024 tokens and short of the prompt's end, else 0.  The engine cuts its read
+        there and keeps the checkpoint (an anchor), so a fan-out's siblings read their own part only."""
+        with self.slot_cv:
+            self.wait_prompts.pop(ticket, None)
+            others = list(self.wait_prompts.values())
+        best = 0
+        for other in others:
+            lo, hi = 0, min(len(prompt), len(other)) - 1
+            if hi <= best:
+                continue
+            while lo < hi:                      # the longest common start, by halving (slice equality is monotone)
+                mid = (lo + hi + 1) // 2
+                if prompt[:mid] == other[:mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            best = max(best, lo)
+        if best < 1024 or best >= len(prompt) - 1:
+            return 0
+        print(f"[strata] split hint {best} of {len(prompt)} tokens for ticket {ticket}: {len(others)} waiting", flush=True)
+        return best
+
     def _fifo_ticket(self) -> int:
         """D1: the next arrival's ticket."""
         with self.slot_cv:
@@ -1713,11 +1744,19 @@ class StrataEngine:
         self._wait_release(prompt)                      # a slot being released that this prompt continues: its BDONE first
         # D1 (opt-in): this request's place in the arrival order (none for a picture beside text-only slots)
         ticket = self._fifo_ticket() if self.parallel_fifo() and not vsolo else None
+        hinting = ticket is not None and self.split_hint_on()
+        if hinting:
+            with self.slot_cv:
+                self.wait_prompts[ticket] = prompt
         ok = yield from self._take_control(cancel, len(prompt), vision=vsolo, ticket=ticket)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
+        if hinting:
+            hint = self._split_hint(ticket, prompt)
+            if hint:
+                keys += f" split={hint}"
         slot, gen0, reserved = None, None, None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
@@ -2057,6 +2096,9 @@ class StrataEngine:
                             break
                         return
         finally:
+            if ticket is not None:
+                with self.slot_cv:
+                    self.wait_prompts.pop(ticket, None)   # (a request cancelled while it waited)
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
