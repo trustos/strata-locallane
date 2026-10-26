@@ -1637,23 +1637,29 @@ class StrataEngine:
 
     RELEASE_WAIT_S = 2.0     # how long a prompt that continues a releasing slot waits for that slot's BDONE
 
-    def _wait_release(self, prompt: list[int]) -> None:
+    @staticmethod
+    def _continues(a: list[int], b: list[int]) -> bool:
+        """The shorter of two token lists is a prefix of the longer (and at least 64 tokens long)."""
+        k = min(len(a), len(b))
+        return k >= 64 and a[:k] == b[:k]
+
+    def _wait_release(self, prompt: list[int]) -> tuple[int | None, bool]:
         """A prompt that continues the stream of a slot being released (its BSTOP sent, its BDONE not in yet: the
         thinking budget's wrap-up pass, a forced call's opening, a client's quick next turn after a stop string)
         waits for that BDONE, up to RELEASE_WAIT_S.  Sent at once, the prompt reaches the engine while it still
         counts the slot busy (a BSTOP ends the slot at its next window), so the engine falls back to the parked copy
         or a checkpoint and reads the whole held tail again: 4,018 tokens per budget hit in the 2026-10-26 logs,
         for a slot that held the exact prefix.  After the BDONE the slot is free and holds the prefix: the read is
-        the new tokens only."""
-        n = len(prompt)
+        the new tokens only.  Returns (the slot, whether its BDONE came), (None, False) when no releasing slot
+        continues the prompt."""
         with self.slot_cv:
             hit = None
             for b, held in list(self.slot_releasing_stream.items()):
-                if b in self.slot_releasing and 64 <= len(held) <= n and prompt[:len(held)] == held:
+                if b in self.slot_releasing and self._continues(prompt, held):
                     hit = b
                     break
             if hit is None:
-                return
+                return None, False
             t0 = time.monotonic()
             end = t0 + self.RELEASE_WAIT_S
             while hit in self.slot_releasing:
@@ -1664,6 +1670,20 @@ class StrataEngine:
             freed = hit not in self.slot_releasing
         print(f"[strata] the prompt continues slot {hit}, being released: waited {1000 * (time.monotonic() - t0):.0f} ms "
               f"for its BDONE ({'in' if freed else 'not in: on without it'})", flush=True)
+        return hit, freed
+
+    def fed_beyond(self, prefix: list[int]) -> list[int]:
+        """The tokens a slot being released fed past `prefix` (a pass's prompt plus the tokens the pass took) before
+        its BSTOP landed: the window in flight feeds one more, and a later landing one more again.  Waits for that
+        slot's BDONE (as _wait_release).  [] when no releasing slot continues the prefix, when its BDONE did not come
+        in time, or when it holds nothing past the prefix."""
+        hit, freed = self._wait_release(prefix)
+        if hit is None or not freed:
+            return []
+        held = self.slot_held[hit] if hit < len(self.slot_held) else []
+        if len(held) > len(prefix) and held[:len(prefix)] == prefix:
+            return list(held[len(prefix):])
+        return []
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -4767,6 +4787,25 @@ class Service:
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
+                        # F14 (2026-10-26): this pass ran in a batch slot, and the slot fed its thinking a token or
+                        # two past what this pass took before its BSTOP landed (the window in flight feeds one more).
+                        # Take them too, as thinking, so the next pass's prompt is exactly what the slot holds: the
+                        # engine resumes there and reads only the wrap-up, instead of the whole thinking again from
+                        # the parked copy.  Not past a stop token or a </think> the model wrote itself (left as before).
+                        more = getattr(self.engine, "fed_beyond", None) if wrap else None
+                        more = more(prompt + seg) if more is not None else []
+                        if more and not any(t in self.stop_ids for t in more) and THINK_END not in self.tok.decode(more):
+                            for t in more:
+                                n += 1
+                                raw_ids.append(t)
+                                seg.append(t)
+                                thinking_n += parser.state in ("reasoning", "rcall")
+                                piece = detok.push(t)
+                                tail = (tail + piece)[-2:]
+                                evs = cut(parser.feed(piece))
+                                self._note(n, evs, st, rate)
+                                for ev in evs:
+                                    yield "event", ev
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
