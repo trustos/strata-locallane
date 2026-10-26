@@ -11843,12 +11843,16 @@ int main(int argc, char** argv) {
                     int64_t best = 0, best_len = 0, ck = 0;
                     std::string best_src = "-", ck_src = "-";
                     std::vector<int64_t> best_next;   // the held state's tokens at the first difference
+                    std::string cklist;   // every checkpoint held: source:length/shared (F13: where the resume could start)
                     auto hold = [&](const auto& held, const std::string& src) {
                         const int64_t l = lcp(held);
                         // a checkpoint the whole of which starts the prompt: a point a resume could start from
-                        if (src.find("checkpoint") != std::string::npos && l == (int64_t) held.size() && l > ck) {
-                            ck = l;
-                            ck_src = src;
+                        if (src.find("checkpoint") != std::string::npos) {
+                            if (l == (int64_t) held.size() && l > ck) {
+                                ck = l;
+                                ck_src = src;
+                            }
+                            cklist += " " + src + ":" + std::to_string(held.size()) + "/" + std::to_string(l);
                         }
                         if (l <= best) return;
                         best = l;
@@ -11913,6 +11917,8 @@ int main(int argc, char** argv) {
                                  again ? "again " : "", why, (long long) n, (long long) planned, planned_src, (long long) (n - planned),
                                  (long long) best, (long long) best_len, best_src.c_str(), (long long) seen_best,
                                  (long long) seen_len, seen_age, (long long) ck, ck_src.c_str(), diff.c_str());
+                    if (why[0] == 'd' || why[0] == 'u' || why[0] == 'b')   // diverged / diverged-lost / unusable / busy: the list says what was there
+                        std::fprintf(stderr, "strata serve: cache checkpoints:%s\n", cklist.empty() ? " none" : cklist.c_str());
                 }
                 // remember this prompt; an older prompt it extends is the same conversation's earlier turn
                 std::vector<int32_t> mine(ids.begin(), ids.end());
