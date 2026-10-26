@@ -1532,6 +1532,19 @@ static bool ckpt_anchors() {
     return on;
 }
 
+// STRATA_CKPT_HEAD=1 (opt-in, with STRATA_CKPT_ANCHORS): the head that a client's conversations share stays findable.
+// (1) The root checkpoint (the end of the system prompt, --prompt-cache-root) is an anchor (kind 3): the chain's trim
+// and the thinning of a slot's or a parked image's checkpoints keep it - and a read that starts before it saves it too,
+// not only a read from token 0.  A fan-out's siblings come one after another: the first resumed from an older
+// checkpoint and saved no root, the second's split anchor was too late for the third, and 2 of 4 read the whole
+// 16-23K head (2026-10-26).  (2) The request key split=N (the server: the longest start this prompt shares with a
+// request waiting behind it) is a split point like one seen before: the read cuts and anchors a checkpoint there, so
+// the waiting sibling resumes exactly where it differs.
+static bool ckpt_head() {
+    static const bool on = env_count("STRATA_CKPT_HEAD", 0) != 0;
+    return on;
+}
+
 // The `keep` of these checkpoints (pointers into a chain) that stay: the deepest, the anchors, and the rest spread over
 // the conversation (conv_cache::thin_victim).  Sorted by length.
 static std::vector<const ConvCheckpoint*> spread_checks(std::vector<const ConvCheckpoint*> all, int keep) {
@@ -11446,6 +11459,8 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // split=N (STRATA_CKPT_HEAD): where a request waiting behind this one differs from it
+            int64_t req_split = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -11470,6 +11485,7 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "split") req_split = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -12684,11 +12700,22 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 &&
+                (read_from == 0 || resumed_from0 || (ckpt_head() && req_ckpt)))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
+                    }
+            // STRATA_CKPT_HEAD: a root this read starts past is not read again (the cuts below skip it); the chain's
+            // checkpoint there, when it holds one, is the anchor
+            if (ckpt_head() && root_at > 0 && root_at <= read_from)
+                for (ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() == root_at && c.anchor == 0) {
+                        c.anchor = 3;
+                        if (cc_why)
+                            std::fprintf(stderr, "strata serve: ckpt head: the root checkpoint at %lld (held) is an anchor\n",
+                                         (long long) root_at);
                     }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
@@ -12722,6 +12749,14 @@ int main(int argc, char** argv) {
             }
             // STRATA_CKPT_ANCHORS: a cut where this prompt split from one seen before (split_seen above), when that is
             // well past where this read starts - a resume already near it needs none - and before the new turn's header
+            // STRATA_CKPT_HEAD: the server's split=N (a request waiting behind this one differs from it at N) is a split
+            // point like one seen before
+            if (ckpt_head() && req_split > 0 && req_split < n - 1 && req_split > split_seen) {
+                if (cc_why)
+                    std::fprintf(stderr, "strata serve: ckpt head: split=%lld from the server (seen %lld, read from %lld)\n",
+                                 (long long) req_split, (long long) split_seen, (long long) read_from);
+                split_seen = req_split;
+            }
             const int64_t split_at = ckpt_anchors() && req_ckpt && o.prompt_cache > 0 && split_seen > read_from + 1024 &&
                                      split_seen < (turn_at > 0 ? turn_at : n - 1) ? split_seen : -1;
             // ... and the turn checkpoint of a prompt with no reply in it yet (two turn headers before it at most: the
@@ -12803,6 +12838,12 @@ int main(int argc, char** argv) {
                 }
                 if (to == split_at) mark_anchor(to, 2);
                 if (to == turn_at && first_turn) mark_anchor(to, 1);
+                if (to == root_at && ckpt_head()) {   // STRATA_CKPT_HEAD: the root saved by this read is an anchor
+                    mark_anchor(to, 3);
+                    if (cc_why)
+                        std::fprintf(stderr, "strata serve: ckpt head: the root checkpoint at %lld (saved) is an anchor\n",
+                                     (long long) root_at);
+                }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
