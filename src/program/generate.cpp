@@ -1537,9 +1537,10 @@ static bool ckpt_anchors() {
 // and the thinning of a slot's or a parked image's checkpoints keep it - and a read that starts before it saves it too,
 // not only a read from token 0.  A fan-out's siblings come one after another: the first resumed from an older
 // checkpoint and saved no root, the second's split anchor was too late for the third, and 2 of 4 read the whole
-// 16-23K head (2026-10-26).  (2) The request key split=N (the server: the longest start this prompt shares with a
-// request waiting behind it) is a split point like one seen before: the read cuts and anchors a checkpoint there, so
-// the waiting sibling resumes exactly where it differs.
+// 16-23K head (2026-10-26).  (2) The control line `BSPLIT N` during a prompt read (the server: a request that arrived
+// meanwhile shares the first N tokens with the prompt being read) is a split point like one seen before: at the next
+// chunk boundary the read cuts and anchors a checkpoint at N, so the waiting sibling resumes exactly where it differs
+// instead of at the last checkpoint before N (its share of a brief the siblings have in common is not read again).
 static bool ckpt_head() {
     static const bool on = env_count("STRATA_CKPT_HEAD", 0) != 0;
     return on;
@@ -11110,6 +11111,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) continue;   // for a prompt read that has ended meanwhile
+            if (line.rfind("BSPLIT", 0) == 0) continue;   // (STRATA_CKPT_HEAD) the same
 #if defined(STRATA_GPU_METAL)
             if (el_on && line == "BROOM") {   // B2: the tick now, and a SLOTS line
                 el_tick('a', true, -1);
@@ -11459,8 +11461,6 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
-            // split=N (STRATA_CKPT_HEAD): where a request waiting behind this one differs from it
-            int64_t req_split = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -11485,7 +11485,6 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-                    else if (key == "split") req_split = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -12492,6 +12491,9 @@ int main(int argc, char** argv) {
             double il_ms = 0;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
+            // STRATA_CKPT_HEAD: `BSPLIT N` (the server: a request that arrived meanwhile differs from this prompt at N):
+            // the segment being read ends at N and the cuts loop below checkpoints and anchors there (the newest)
+            int64_t split_late = -1;
             // `BYIELD <slot>` (the server: a shorter request is waiting): at the next chunk boundary the part read so
             // far is copied into <slot> (this admission's own, or a free one the server reserved for a solo request),
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
@@ -12555,11 +12557,20 @@ int main(int argc, char** argv) {
                             } else if (it->rfind("BYIELD ", 0) == 0) {
                                 ys = std::atoi(it->c_str() + 7);
                                 it = in_lines.erase(it);
+                            } else if (it->rfind("BSPLIT ", 0) == 0) {
+                                const int64_t sp_at = std::atoll(it->c_str() + 7);
+                                const bool taken = ckpt_head() && o.prompt_cache > 0 && sp_at > q && sp_at < n - 1;
+                                if (taken) split_late = sp_at;
+                                if (cc_why)
+                                    std::fprintf(stderr, "strata serve: ckpt head: BSPLIT %lld %s at %lld of %lld\n",
+                                                 (long long) sp_at, taken ? "taken" : "not taken", (long long) q, (long long) n);
+                                it = in_lines.erase(it);
                             } else {
                                 ++it;
                             }
                         }
                     }
+                    if (split_late > q && split_late < b0) b0 = split_late;   // this segment ends at the split (cuts loop)
 #if defined(STRATA_GPU_METAL)
                     el_tick('c', false, ys);   // B2 site (c): a chunk boundary (never the read's slot, nor the BYIELD's)
 #endif
@@ -12749,14 +12760,6 @@ int main(int argc, char** argv) {
             }
             // STRATA_CKPT_ANCHORS: a cut where this prompt split from one seen before (split_seen above), when that is
             // well past where this read starts - a resume already near it needs none - and before the new turn's header
-            // STRATA_CKPT_HEAD: the server's split=N (a request waiting behind this one differs from it at N) is a split
-            // point like one seen before
-            if (ckpt_head() && req_split > 0 && req_split < n - 1 && req_split > split_seen) {
-                if (cc_why)
-                    std::fprintf(stderr, "strata serve: ckpt head: split=%lld from the server (seen %lld, read from %lld)\n",
-                                 (long long) req_split, (long long) split_seen, (long long) read_from);
-                split_seen = req_split;
-            }
             const int64_t split_at = ckpt_anchors() && req_ckpt && o.prompt_cache > 0 && split_seen > read_from + 1024 &&
                                      split_seen < (turn_at > 0 ? turn_at : n - 1) ? split_seen : -1;
             // ... and the turn checkpoint of a prompt with no reply in it yet (two turn headers before it at most: the
@@ -12787,8 +12790,13 @@ int main(int argc, char** argv) {
             }
 #endif
             int64_t at = read_from;
-            for (const int64_t to : cuts) {
+            for (size_t ci = 0; ci < cuts.size(); ++ci) {
+                int64_t to = cuts[ci];
                 if (to <= at) continue;
+                if (split_late > at && split_late < to) {   // STRATA_CKPT_HEAD: a BSPLIT that fell in a later segment
+                    cuts.insert(cuts.begin() + (std::ptrdiff_t) ci, split_late);
+                    to = split_late;
+                }
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
@@ -12802,6 +12810,10 @@ int main(int argc, char** argv) {
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = win ? read_windows(at, to, err) : read_part(at, to, err);
+                if (sp_ok && split_late > at && split_late < to) {   // STRATA_CKPT_HEAD: read_part stopped at the split
+                    cuts.insert(cuts.begin() + (std::ptrdiff_t) ci, split_late);
+                    to = split_late;
+                }
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     std::fprintf(stderr, "strata trace: read %lld tokens (%s) in %.1f ms\n", (long long) (to - at),
@@ -12830,13 +12842,20 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == split_at) &&
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == split_at || to == split_late) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
-                                                    to != split_at)) {   // the tail kind leaves first
+                                                    to != split_at && to != split_late)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
                 if (to == split_at) mark_anchor(to, 2);
+                if (to == split_late) {   // STRATA_CKPT_HEAD: the server's split is the newest split anchor
+                    mark_anchor(to, 2);
+                    if (cc_why)
+                        std::fprintf(stderr, "strata serve: ckpt head: the checkpoint at %lld (BSPLIT) is an anchor\n",
+                                     (long long) to);
+                    split_late = -1;
+                }
                 if (to == turn_at && first_turn) mark_anchor(to, 1);
                 if (to == root_at && ckpt_head()) {   // STRATA_CKPT_HEAD: the root saved by this read is an anchor
                     mark_anchor(to, 3);

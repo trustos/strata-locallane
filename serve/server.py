@@ -943,7 +943,7 @@ class StrataEngine:
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
         self.slot_releasing_stream: dict[int, list[int]] = {}   # what each releasing slot holds at its BDONE
-        self.wait_prompts: dict[int, list[int]] = {}   # STRATA_SPLIT_HINT: the prompts waiting for the control lines, by ticket
+        self.reading: list[int] | None = None     # STRATA_SPLIT_HINT: the prompt whose read line went out last (_send_read)
         self._orphan_seen: dict[int, float] = {}
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
@@ -1290,6 +1290,8 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if self.reading is not None and line.startswith(("T ", "DONE", "BADM ", "YIELDED ", "ERR")):
+                self.reading = None                      # (STRATA_SPLIT_HINT) the read is over: no hint for it any more
             if line.startswith("T "):
                 on_token(int(line[2:]))
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
@@ -1521,35 +1523,53 @@ class StrataEngine:
         order (read when a request arrives: it keeps its mode)."""
         return os.environ.get("STRATA_PARALLEL_FIFO") == "1"
 
-    @staticmethod
-    def split_hint_on() -> bool:
-        """STRATA_SPLIT_HINT=1 (opt-in, with the engine's STRATA_CKPT_HEAD): a prompt about to be read tells the engine
-        where the request waiting behind it differs (split=N), so that one resumes there."""
-        return os.environ.get("STRATA_SPLIT_HINT") == "1"
+    def split_hint_on(self) -> bool:
+        """STRATA_SPLIT_HINT=1 (opt-in, with the engine's STRATA_CKPT_HEAD; read from the engine's environment, which
+        carries the config's env): a request that arrives while another's prompt is being read tells the engine where
+        it differs from that prompt (`BSPLIT N`), so its own read resumes there."""
+        env = self.spawn[4] if len(self.spawn) > 4 and self.spawn[4] else os.environ
+        return env.get("STRATA_SPLIT_HINT") == "1"
 
-    def _split_hint(self, ticket: int, prompt: list[int]) -> int:
-        """The longest start `prompt` shares with a request still waiting for the control lines (this one leaves the
-        waiting set here): at least 1,024 tokens and short of the prompt's end, else 0.  The engine cuts its read
-        there and keeps the checkpoint (an anchor), so a fan-out's siblings read their own part only."""
-        with self.slot_cv:
-            self.wait_prompts.pop(ticket, None)
-            others = list(self.wait_prompts.values())
-        best = 0
-        for other in others:
+    def _send_read(self, head: str, prompt: list[int]) -> None:
+        """A prompt read's line (GEN/GENI/BGEN/BGENI + the ids), and under the same lock the prompt it reads: a split
+        hint computed against `reading` goes out before any later read line, so it is for that read (_split_hint)."""
+        text = f"{head} {','.join(str(int(t)) for t in prompt)}"
+        btrace("send>", text[:60])
+        try:
+            with self.wlock:
+                self.reading = prompt if self.split_hint_on() else None
+                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.flush()
+        except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+
+    def _split_hint(self, prompt: list[int]) -> int:
+        """STRATA_SPLIT_HINT: the longest start `prompt` shares with the prompt being read now (at least 1,024 tokens,
+        short of both ends), sent to the engine as `BSPLIT N` under the write lock; 0 when there is nothing to tell.
+        The engine (STRATA_CKPT_HEAD) cuts and anchors a checkpoint at N at its next chunk boundary, when N is still
+        ahead of the read, so this request resumes at N instead of at the last checkpoint before it: a fan-out's
+        siblings read their own part only, not the brief they share.  A hint the engine cannot take (N already read,
+        or the read over) costs nothing: a checkpoint is used only where it is a prefix of the prompt."""
+        with self.wlock:
+            other = self.reading
+            if other is None:
+                return 0
             lo, hi = 0, min(len(prompt), len(other)) - 1
-            if hi <= best:
-                continue
-            while lo < hi:                      # the longest common start, by halving (slice equality is monotone)
+            while lo < hi:                          # the longest common start, by halving (slice equality is monotone)
                 mid = (lo + hi + 1) // 2
                 if prompt[:mid] == other[:mid]:
                     lo = mid
                 else:
                     hi = mid - 1
-            best = max(best, lo)
-        if best < 1024 or best >= len(prompt) - 1:
-            return 0
-        print(f"[strata] split hint {best} of {len(prompt)} tokens for ticket {ticket}: {len(others)} waiting", flush=True)
-        return best
+            if lo < 1024 or lo >= len(other) - 1 or lo >= len(prompt) - 1:
+                return 0
+            try:
+                self.proc.stdin.write(f"BSPLIT {lo}\n")
+                self.proc.stdin.flush()
+            except (OSError, AttributeError):
+                return 0
+        print(f"[strata] split hint: a request that arrived during a read of {len(other)} tokens differs at {lo}", flush=True)
+        return lo
 
     def _fifo_ticket(self) -> int:
         """D1: the next arrival's ticket."""
@@ -1744,19 +1764,13 @@ class StrataEngine:
         self._wait_release(prompt)                      # a slot being released that this prompt continues: its BDONE first
         # D1 (opt-in): this request's place in the arrival order (none for a picture beside text-only slots)
         ticket = self._fifo_ticket() if self.parallel_fifo() and not vsolo else None
-        hinting = ticket is not None and self.split_hint_on()
-        if hinting:
-            with self.slot_cv:
-                self.wait_prompts[ticket] = prompt
+        if not vsolo and self.split_hint_on():          # STRATA_SPLIT_HINT: where this prompt differs from the one being read
+            self._split_hint(prompt)
         ok = yield from self._take_control(cancel, len(prompt), vision=vsolo, ticket=ticket)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
-        if hinting:
-            hint = self._split_hint(ticket, prompt)
-            if hint:
-                keys += f" split={hint}"
         slot, gen0, reserved = None, None, None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
@@ -1818,7 +1832,7 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_read(head, prompt)
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -1962,7 +1976,7 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_read(head, prompt)
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -2096,9 +2110,6 @@ class StrataEngine:
                             break
                         return
         finally:
-            if ticket is not None:
-                with self.slot_cv:
-                    self.wait_prompts.pop(ticket, None)   # (a request cancelled while it waited)
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
