@@ -942,6 +942,7 @@ class StrataEngine:
         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
+        self.slot_releasing_stream: dict[int, list[int]] = {}   # what each releasing slot holds at its BDONE
         self._orphan_seen: dict[int, float] = {}
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
@@ -1387,8 +1388,9 @@ class StrataEngine:
         except EngineDied:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
-        releasing = self.slot_releasing
+        releasing, rstream = self.slot_releasing, self.slot_releasing_stream
         releasing.add(slot)
+        rstream[slot] = stream[:-1] if stream else []    # (a prompt continuing it waits for the BDONE: _wait_release)
 
         def wait():
             end = time.monotonic() + 600.0
@@ -1414,6 +1416,7 @@ class StrataEngine:
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
+                rstream.pop(slot, None)
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
@@ -1632,6 +1635,36 @@ class StrataEngine:
         of them but those with pictures beside text-only slots (EN2), which wait for a solo request's DONE instead."""
         return self.waiting - getattr(self, "vision_waiting", 0)
 
+    RELEASE_WAIT_S = 2.0     # how long a prompt that continues a releasing slot waits for that slot's BDONE
+
+    def _wait_release(self, prompt: list[int]) -> None:
+        """A prompt that continues the stream of a slot being released (its BSTOP sent, its BDONE not in yet: the
+        thinking budget's wrap-up pass, a forced call's opening, a client's quick next turn after a stop string)
+        waits for that BDONE, up to RELEASE_WAIT_S.  Sent at once, the prompt reaches the engine while it still
+        counts the slot busy (a BSTOP ends the slot at its next window), so the engine falls back to the parked copy
+        or a checkpoint and reads the whole held tail again: 4,018 tokens per budget hit in the 2026-10-26 logs,
+        for a slot that held the exact prefix.  After the BDONE the slot is free and holds the prefix: the read is
+        the new tokens only."""
+        n = len(prompt)
+        with self.slot_cv:
+            hit = None
+            for b, held in list(self.slot_releasing_stream.items()):
+                if b in self.slot_releasing and 64 <= len(held) <= n and prompt[:len(held)] == held:
+                    hit = b
+                    break
+            if hit is None:
+                return
+            t0 = time.monotonic()
+            end = t0 + self.RELEASE_WAIT_S
+            while hit in self.slot_releasing:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                self.slot_cv.wait(timeout=min(left, 0.5))
+            freed = hit not in self.slot_releasing
+        print(f"[strata] the prompt continues slot {hit}, being released: waited {1000 * (time.monotonic() - t0):.0f} ms "
+              f"for its BDONE ({'in' if freed else 'not in: on without it'})", flush=True)
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -1657,6 +1690,7 @@ class StrataEngine:
         # STOPped into a slot for it, and no read gives way to it.
         vsolo = bool(embeddings) and not self._vision_batched()
         vwait = False       # ... counted in solo_waiting (no new slot is claimed meanwhile, nobody goes back to solo)
+        self._wait_release(prompt)                      # a slot being released that this prompt continues: its BDONE first
         # D1 (opt-in): this request's place in the arrival order (none for a picture beside text-only slots)
         ticket = self._fifo_ticket() if self.parallel_fifo() and not vsolo else None
         ok = yield from self._take_control(cancel, len(prompt), vision=vsolo, ticket=ticket)
