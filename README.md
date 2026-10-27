@@ -1,3 +1,11 @@
+> **This is strata-locallane**, a Mac (Apple Silicon, Metal) line of [Niko1221/Strata](https://github.com/Niko1221/Strata)
+> built for LocalLane: several coding agents at once on one Mac. It starts from upstream
+> v0.1.44.1 (`296b59d`) and adds batched Metal decoding with run-time slots, per-slot sampling, prompt-cache
+> checkpoints and parking (in memory or file-backed), 4-bit V cache, and the server's slot scheduling. The Mac docs
+> are [docs/MAC.md](docs/MAC.md), [docs/METAL_BATCH_SPEC.md](docs/METAL_BATCH_SPEC.md) and
+> [docs/METAL_SAMPLING_SPEC.md](docs/METAL_SAMPLING_SPEC.md); the rest of this README is upstream's. Strata is MIT
+> licensed (see [LICENSE](LICENSE)); upstream's copyright notice is kept, and changes here are under the same license.
+
 <h1 align="center">Strata</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md)

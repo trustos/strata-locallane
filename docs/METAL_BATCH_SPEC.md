@@ -1,6 +1,6 @@
 # Metal batch slots in Strata (EN2): implementation spec (revised after review)
 
-Fork: `/Users/tenev/Projects/Github.Trustos/Strata`, branch `metal-batch` at **`17461ae`** (upstream `296b59d` v0.1.44.1 plus #2502, "Metal: the memory guard reads macOS, and session files say 'metal'"). All paths are relative to that root, and all line numbers were read at `17461ae`.
+Fork: this repository, branch `metal-batch` at **`17461ae`** (upstream `296b59d` v0.1.44.1 plus #2502, "Metal: the memory guard reads macOS, and session files say 'metal'"). All paths are relative to that root, and all line numbers were read at `17461ae`.
 
 #2502 changed only two files:
 - `src/core/conversation_memory.cpp` (+21, guarded by `__APPLE__`).
