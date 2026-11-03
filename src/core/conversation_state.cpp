@@ -62,9 +62,16 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         const auto& st = owned(ss, j);
         const auto block = strata::kernels::qsa_real_shapes().idx_block;
         size_t pooled_bytes = 0;
-        if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
+#if defined(STRATA_GPU_METAL)
+        // the pooled indexer keys are the decode window's (kv_plan gives the session none): the checkpoint save and
+        // restore go to the window, and the K/V copies read its keys through window_state, bounded by its own rows
+        const bool pooled_ok = true;
+#else
+        const bool pooled_ok = st.idx_pooled &&
+            !(tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows));
+#endif
+        if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !pooled_ok ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
-            (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
             !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
             return fail(error, "invalid indexer running-state target");
     }

@@ -52,11 +52,37 @@
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); void* host_view(const void* device_pointer); }   // metal/src/gpu/runtime.cpp
 
 namespace strata::metal_engine {
+
+// The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
+// bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
+// changes the threadgroup memory a core can hold at once).  Measured by metal/tests/gdn_chunk_bench:
+//   Apple M4 (the base chip): gdn_scanr_4_8, 1.16x on the scan, 1.11x on the GDN prompt stage, T 512..32K
+//   Apple M5 Max: gdn_scanr_4_4 from T >= 4096 (1.04x at 4K, 1.10x at 16K); below that the default is as fast
+//   anything else (other chips, unknown names): gdn_scanr_4 as before
+// STRATA_METAL_GDN_SCAN=<gdn_scanr_4 | gdn_scanr_4_8 | gdn_scanr_4_4 | gdn_scanr_4_2> forces a kernel (A/B and diagnosis).
+// STRATA_METAL_GDN_SCAN=gdn_scant_32_16 is oMLX's tree order (gdn_scan_s<32, 16, true>, the same grid): 10% faster on the
+// scan at o rel 7e-8 (gdn_prompt_parity --shuf), a numerics change - for a judged run only.
+// gdn_scant_32_16h / gdn_scant_32_8h: the same with q and k staged as half (oMLX's bf16 inputs), also judged only.
+static const char* gdn_scan_name(const std::string& device, int T) {
+    static const std::string forced = [] {
+        const char* e = std::getenv("STRATA_METAL_GDN_SCAN");
+        const std::string s = e ? e : "";
+        const bool ok = s == "gdn_scanr_4" || s == "gdn_scanr_4_8" || s == "gdn_scanr_4_4" || s == "gdn_scanr_4_2" ||
+                        s == "gdn_scant_32_16" || s == "gdn_scant_32_16h" || s == "gdn_scant_32_8h";
+        if (ok) std::fprintf(stderr, "strata metal: STRATA_METAL_GDN_SCAN=%s: the prompt GDN scan forced\n", s.c_str());
+        return ok ? s : std::string();
+    }();
+    if (!forced.empty()) return forced.c_str();
+    if (device == "Apple M4") return "gdn_scanr_4_8";
+    if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
+    return "gdn_scanr_4";
+}
 
 namespace {
 
@@ -148,18 +174,21 @@ void ckpt_block_pos(strata::core::ConversationCheckpoint& c, size_t layers) {
 struct PromptBufs {
     int lib = -1, lgdn = -1, lqsa = -1;
     bool k4 = false;
-    int C = 0, maxrows = 0;
+    int C = 0, maxrows = 0, tm = 16;   // tm: the routed experts' row tiles (W1)
+    bool gu6 = false;   // G1: mm_gu6 / mm_down6 (pc_gu6)
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0;
     int gu3[4] = {}, dn3[4] = {};
     int kprof_n = 0;   // STRATA_METAL_KPROF_PROMPT: chunks profiled
     mtl::Buffer R, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
-        kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
+        kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, groups, dgroups,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv;
+    mtl::Buffer Rb;   // STRATA_METAL_HC_BF16=1: the residual as bf16 from layer 1 to the final norm
     // R9 (STRATA_METAL_QSA_KVH=1, docs/METAL_READ2_SPEC.md): one QSA layer's K and V rows as fp16, max_cells x 2 kv heads
     // x 256 each (the QSA layers use it in turn); made once by the first pc_setup (init_slots' at start, before its
     // memory reading sizes the slots and the conversation cache) and kept when pc_setup grows the chunk.  Null: off.
     mtl::Buffer kvh_k, kvh_v;
+    mtl::Buffer arena;   // PA1 (STRATA_METAL_PROMPT_ALIAS=1): the memory the phases' scratch views share
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -231,6 +260,10 @@ public:
     // one window of S rows, row s one token of sequence seqs[s] at cell pos[s] (greedy: out[s]); committed by
     // commit_batch, whose rows' logits copy_logits_batch reads until the next window
     bool run_batch(const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+    // S4 (draft rows per slot): G sequences, sequence g's ntok[g] rows consecutive (tokens / out by row, pos by sequence);
+    // a sequence of 1 row is run_batch's row, one of more rows its solo verify window's, folded by commit_batch
+    bool run_batch_groups(const int* seqs, const int* ntok, int G, const int32_t* tokens, const int64_t* pos, int32_t* out,
+                          std::string& err);
     bool commit_batch(const int* keep, std::string& err);
     bool copy_logits_batch(int row, float* host) const;
     const float* batch_logits_row(int row) const;   // row `row` of the last batch window's logits; nullptr = no such row
@@ -381,6 +414,7 @@ private:
         std::vector<mtl::Dispatch> ds;
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
+        size_t ple_gate = 0;   // C4: the first dispatch that reads emb_ (the PLE rows), after layer 0's; 0 = no PLE
     };
     std::map<int, Cached> wcache_;
     std::vector<std::pair<int, int>>* rec_ = nullptr;
@@ -453,21 +487,29 @@ private:
     bool slots_asked_ = false;                 // init_slots ran (once only, whatever it allocated)
     bool bpending_ = false;                    // a batch window ran and is not committed (every state writer refuses)
     int brows_ = 0;
-    int bseq_[MAXT] = {};
-    int32_t btok_[MAXT] = {};
+    int bseq_[MAXT] = {};      // by sequence of the window (by row when every sequence has 1 row)
+    int32_t btok_[MAXT] = {};  // by row
+    int bgroups_ = 0;          // S4: the window's sequences, their row counts, first rows and first cells
+    int bn_[MAXT] = {}, bbase_[MAXT] = {};
+    int64_t bpos_[MAXT] = {};
+    std::vector<float> btsnap_[MAXT];   // a sequence of more rows: its indexer tails before the window (commit's repair)
+    struct BLay {   // the window's layout: sequence g's n[g] rows from row base[g]; S rows in all
+        int G = 0, S = 0;
+        int n[MAXT] = {}, base[MAXT] = {};
+    };
     int64_t cells_in_ = 0;                     // the max_cells init was given (max_cells_ is window_cells of it)
     // the batch window's dispatch list per (S, selection) (window_batch.inc; key S * 2 + sel): rows through rb_,
     // positions patched every run
     struct BCached {
         Cached c;                 // c.qsa: (dispatch, kind) as the solo window's; run by run_ds (plain or streamed)
-        std::vector<int> qrow;    // qrow[k]: the batch row of c.qsa[k]
+        std::vector<int> qrow;    // qrow[k]: the batch sequence (the row when each has 1) of c.qsa[k]
     };
     std::map<int, BCached> bcache_;
     BCached* brec_ = nullptr;     // the list being built (batch_layer records its per-row QSA dispatches)
     int bwin_ = -1;               // the solo window count (win_n_) at the last batch window: its rows' logits valid while equal
     double bms_ = 0;              // the last batch window's time, host included
-    void batch_layer(std::vector<mtl::Dispatch>& ds, int l, int S, bool sel);
-    void build_batch(BCached& b, int S, bool sel);
+    void batch_layer(std::vector<mtl::Dispatch>& ds, int l, const BLay& L, bool sel);
+    void build_batch(BCached& b, const BLay& L, bool sel);
     void bkprof(const std::vector<mtl::Dispatch>& ds, int S);   // STRATA_METAL_KPROF_BATCH=S (test tooling)
     int solo_windows() const { int n = 0; for (int t = 1; t <= MAXT; ++t) n += win_n_[t]; return n; }
     // EN2: R_ holds the last batch window's rows (committed or not), not the last solo window's: the draft layer must not
@@ -489,7 +531,8 @@ private:
     mtl::Buffer predL_, predL2_;     // 48 x MAXT x 512: layer l + 1's (l + 2's) router logits from layer l's FFN input
     int seg_T_ = 0;
     bool stream_arena(std::string& err);
-    double run_ds(Cached& c);
+    double run_ds(Cached& c, const uint32_t* gate_rows = nullptr, int gate_n = 0);
+    double gate_ms_ = 0;   // C4: the last gated gather's host time (ms)
     // prompts on the matrix units (prompt_chunk below)
     struct PromptGemm;
     PromptGemm* pg_ = nullptr;
@@ -629,6 +672,10 @@ private:
     int m5_layout_ = -1;   // the M5's matmul2d layout (coop_k4), asked once: the M4's tiles differ
     bool m5_layout() { if (m5_layout_ < 0) m5_layout_ = coop_k4() ? 1 : 0; return m5_layout_ == 1; }
     bool pc_setup(int C);
+    size_t pc_bytes(int C, bool alias = true);   // W2: what pc_setup(C) allocates from nothing, nothing made (init_slots); alias
+                                                 // false: as without PA1 (STRATA_METAL_PROMPT_ALIAS)
+    size_t* pc_count_ = nullptr;   // set: pc_setup only counts (pc_bytes)
+    bool pc_noalias_ = false;      // set: pc_setup counts as without PA1 (pc_bytes(C, false))
     bool pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& err);
     double pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0, double emb_ms, double ple_ms, double build_ms);   // STRATA_METAL_KPROF_PROMPT
     void pc_hash(int nT, int64_t pos0);   // STRATA_METAL_PC_HASH=1 (tooling): one line of hashes of what a chunk left
@@ -1388,16 +1435,23 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
     // ---- the PLE rows (the table read is the shared host code's), projected on the GPU
+    // C4 (STRATA_METAL_PLE_GATE=1): the gather itself in run_ds, behind layer 0 (past the window's refusals: a failed
+    // gather there ends the process, as a failed command buffer does)
+    static const bool ple_gate = [] {
+        const char* e = std::getenv("STRATA_METAL_PLE_GATE");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool gated = ple_on_ && ple_gate && !stream_;
+    uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
     if (ple_on_) {
         strata::core::SessionState& ss = *ss_;
-        uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < Tn; ++t) {
             strata::kernels::ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows + t * strata::kernels::PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        if (!ss.ple.table->gather_batch(rows, (size_t) Tn, emb_.as<float>(), err)) return false;
+        if (!gated && !ss.ple.table->gather_batch(rows, (size_t) Tn, emb_.as<float>(), err)) return false;
     }
     tp_pre_ = now_ms();
     const bool sel = !(fuse_ && pos0 + Tn <= 2051);
@@ -1433,7 +1487,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         }
         seg_T_ = Tn;
         const double r0 = now_ms();
-        last_gpu_ms_ = 1000.0 * run_ds(c);
+        last_gpu_ms_ = 1000.0 * run_ds(c, gated ? rows : nullptr, Tn);
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
@@ -1450,15 +1504,16 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
+    cur_inj_ = 0;
+    layer(ds, 0, Tn, pos0);
     if (ple_on_) {
+        // C4: the PLE rows' projections after layer 0 (it reads none of emb_ / XE_ / pkey_ / pval_; the PLE block below
+        // is their first reader), so run_ds can gather the rows while the GPU runs layer 0.  Same dispatches, same results
+        cw.ple_gate = ds.size();
         xprep(ds, emb_, XE_, N);
         gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, 10240, Tn);
         nb_ = true;
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
-    }
-    cur_inj_ = 0;
-    layer(ds, 0, Tn, pos0);
-    if (ple_on_) {
         // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
         const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
         GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
@@ -1517,14 +1572,39 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cuts_ = nullptr;
     seg_T_ = Tn;
     const double r0 = now_ms();
-    last_gpu_ms_ = 1000.0 * run_ds(cw);
+    last_gpu_ms_ = 1000.0 * run_ds(cw, gated ? rows : nullptr, Tn);
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
     return finish(Tn, tokens, pos0, head, out, t0);
 }
 
-double Window::run_ds(Cached& c) {
-    if (!stream_) return cx_->run_graph(c.ds);
+double Window::run_ds(Cached& c, const uint32_t* gate_rows, int gate_n) {
+    // C3 (STRATA_METAL_SOLO_SPLIT=N): the solo window in two command buffers as E1's batch window, the GPU starting on
+    // the first ~1/N of the dispatches while the host encodes the rest (0 or unset: one buffer).  C4: with gate_rows
+    // (STRATA_METAL_PLE_GATE=1, run()) the PLE rows are gathered behind layer 0 (run_graph_split_gated).  Not with
+    // SSD streaming.
+    static const int solo_split = [] {
+        const char* e = std::getenv("STRATA_METAL_SOLO_SPLIT");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (!stream_ && gate_rows != nullptr) {
+        struct Gather {
+            Window* w;
+            const uint32_t* rows;
+            int n;
+        } ga{this, gate_rows, gate_n};
+        return cx_->run_graph_split_gated(c.ds, solo_split, c.ple_gate, [](void* u) {
+            Gather& g = *(Gather*) u;
+            const double a = now_ms();
+            std::string e;
+            if (!g.w->ss_->ple.table->gather_batch(g.rows, (size_t) g.n, g.w->emb_.as<float>(), e)) {
+                std::fprintf(stderr, "strata metal: the solo window's PLE gather failed behind layer 0: %s\n", e.c_str());
+                std::exit(5);
+            }
+            g.w->gate_ms_ = now_ms() - a;
+        }, &ga);
+    }
+    if (!stream_) return solo_split > 1 ? cx_->run_graph_split(c.ds, solo_split) : cx_->run_graph(c.ds);
     return cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
 }
 
@@ -2741,7 +2821,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
                mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
                mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, 16 + 24, T, 256);
-            D(PP(p.lgdn, "gdn_scanr_4", mtl::Constants().i(6, 0), "gdn_scanr_4"),
+            D(PP(p.lgdn, gdn_scan_name(cx_->device_name(), T), mtl::Constants().i(6, 0), gdn_scan_name(cx_->device_name(), T)),
               {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                mtl::Arg::B(p.gkq), mtl::Arg::B(p.go), mtl::Arg::V(ga)}, 48 * 4, 1, 32 * 4);
             D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),

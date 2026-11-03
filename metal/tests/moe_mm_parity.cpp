@@ -4,6 +4,10 @@
 //
 //   moe_mm_parity [--gu Q2_0] [--dn Q2_0] [--T 256] [--tile 32,64,64,4]          parity (64 experts)
 //   moe_mm_parity --bench [--gu ..] [--dn ..] [--T 2048] [--tile ..]            per-layer time, 512 experts
+//   --v6 MS SG: gate/up by mm_gu6 (SG simdgroups share one decode over SG consecutive 16 * MS-row tiles of an expert;
+//   the plan's tiles grouped on the host), against --v4 MS's mm_gu4 bit for bit with --dump-y;
+//   --d6 TN SG (with --v6): down by mm_down6 the same way (TN columns, SG tiles a group), against mm_down3
+//   --v6a MS SG: --v6 with mm_gu6a (the output staging in the operand buffers' memory)
 #include "coop_probe.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -32,8 +36,10 @@ float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
 
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, T = 256, TM = 16, TN = 64, TK = 16, SG = 2, DTN = -1, DTK = -1, DSG = -1;
-    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false;
-    int MS = 1;
+    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false;
+    int MS = 1, SG6 = 4, DTN6 = 0, DSG6 = 0;
+    bool v6a = false;
+    const char* dump_y = nullptr;   // parity: y (T x N_EMBD floats) written here, to compare kernels bit for bit
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--gu") gu = type_of(argv[++i]);
@@ -46,9 +52,13 @@ int main(int argc, char** argv) {
         else if (a == "--v3") v2 = v3 = true;   // v2's gather + the register-operand GEMMs (TN per simdgroup)
         else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }   // mm_gu4 with MS 16-row subtiles
         else if (a == "--v5") { v2 = v3 = true; v5 = true; }   // mm_gu5 (weight blocks staged in threadgroup memory)
+        else if (a == "--v6") { v2 = v3 = v6 = true; MS = std::atoi(argv[++i]); SG6 = std::atoi(argv[++i]); }   // mm_gu6
+        else if (a == "--v6a") { v2 = v3 = v6 = v6a = true; MS = std::atoi(argv[++i]); SG6 = std::atoi(argv[++i]); }   // mm_gu6a
+        else if (a == "--d6") { DTN6 = std::atoi(argv[++i]); DSG6 = std::atoi(argv[++i]); }   // mm_down6 (with --v6)
+        else if (a == "--dump-y") dump_y = argv[++i];
     }
     if (bench && T == 256) T = 2048;
-    if (v4) TM = 16 * MS;   // the plan's tile height; mm_gu4's name carries MS instead
+    if (v4 || v6) TM = 16 * MS;   // the plan's tile height; mm_gu4's / mm_gu6's name carries MS instead
     mtl::Context cx;
     const int lib = cx.compile({"quant.metal", "units.metal", "mma.metal", "moe_mm.metal"});
     const int NE = bench ? 512 : 64, LAYERS = bench ? 4 : 1;
@@ -97,16 +107,22 @@ int main(int argc, char** argv) {
     probe.i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0);
     const bool k4 = coop_k4(cx);
     if (v3) std::printf("right-input layout: %s\n", k4 ? "runs of 4 k" : "other (per-element decode)");
-    mtl::Pipeline pgu = v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
+    mtl::Pipeline pgu = v6 ? cx.pipeline(lib, (v6a ? "mm_gu6a_" : "mm_gu6_") + std::to_string(gu) + "_" + std::to_string(MS) + "_" + std::to_string(TN) + "_" +
+                                             std::to_string(TK) + "_" + std::to_string(SG6), mtl::Constants().b(7, k4))
+                      : v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
                                          mtl::Constants().b(7, k4))
                       : v4 ? cx.pipeline(lib, "mm_gu4_" + std::to_string(gu) + "_" + std::to_string(MS) + tl.substr(tl.find('_')),
                                          mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0))
                       : v3 ? cx.pipeline(lib, "mm_gu3_" + std::to_string(gu) + "_" + tl, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr))
                            : cx.pipeline(lib, (v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl, probe),
-                  pdn = v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
+                  pdn = v6 && DSG6 ? cx.pipeline(lib, "mm_down6_" + std::to_string(dn) + "_" + std::to_string(MS) + "_" + std::to_string(DTN6) +
+                                                 "_32_" + std::to_string(DSG6), mtl::Constants().b(7, k4))
+                    : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
                            : cx.pipeline(lib, (v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl)),
                   pgat = cx.pipeline(lib, "mm_gather");
     MmPlanArgs pa{(uint32_t)nent, TOPK, (uint32_t)NE, (uint32_t)TM, (uint32_t)nblk};
+    mtl::Buffer groups = cx.alloc(16 * (size_t)(maxrows / TM + 1)), dgroups = cx.alloc(16 * (size_t)(maxrows / TM + 1));   // mm_gu6 / mm_down6: (expert, row0, tiles, 0)
+    uint32_t ngroups = 0, ndgroups = 0;
     auto encode = [&](int layer, std::vector<mtl::Dispatch>& ds, bool plan, bool gemm) {
         if (plan) {
             const uint32_t nclr = maxrows;
@@ -127,9 +143,13 @@ int main(int argc, char** argv) {
             mtl::Dispatch g; g.p = &pgu;
             if (v2) g.args = {mtl::Arg::B(W), mtl::Arg::B(XS), mtl::Arg::B(HS), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
             else g.args = {mtl::Arg::B(W), mtl::Arg::B(x), mtl::Arg::B(H), mtl::Arg::B(stok), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
-            g.grid[0] = N_FF / (v3 ? TN * SG : TN); g.grid[1] = meta.as<uint32_t>()[0]; g.tg[0] = 32 * SG; ds.push_back(g);
+            g.grid[0] = N_FF / (v3 ? TN * SG : TN); g.grid[1] = meta.as<uint32_t>()[0]; g.tg[0] = 32 * SG;
+            if (v6) { g.args[3] = mtl::Arg::B(groups); g.grid[0] = N_FF / TN; g.grid[1] = ngroups; g.tg[0] = 32 * SG6; }
+            ds.push_back(g);
             mtl::Dispatch d; d.p = &pdn; d.args = {mtl::Arg::B(W), mtl::Arg::B(v2 ? HS : H), mtl::Arg::B(YE), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
-            d.grid[0] = N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN); d.grid[1] = meta.as<uint32_t>()[0]; d.tg[0] = 32 * (v2 ? DSG : SG); ds.push_back(d);
+            d.grid[0] = N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN); d.grid[1] = meta.as<uint32_t>()[0]; d.tg[0] = 32 * (v2 ? DSG : SG);
+            if (v6 && DSG6) { d.args[3] = mtl::Arg::B(dgroups); d.grid[0] = N_EMBD / DTN6; d.grid[1] = ndgroups; d.tg[0] = 32 * DSG6; }
+            ds.push_back(d);
             const uint32_t ca[4] = {(uint32_t)T, N_EMBD, TOPK, 0};
             mtl::Dispatch cb; cb.p = &pcomb; cb.args = {mtl::Arg::B(YE), mtl::Arg::B(pos), mtl::Arg::B(sw), mtl::Arg::B(y), mtl::Arg::V(ca)};
             cb.grid[0] = (T * N_EMBD + 255) / 256; cb.tg[0] = 256; ds.push_back(cb);
@@ -142,6 +162,28 @@ int main(int argc, char** argv) {
     }
     const uint32_t ntiles = meta.as<uint32_t>()[0];
     std::printf("plan: %u tiles of %d, %u padded rows for %d entries\n", ntiles, TM, meta.as<uint32_t>()[1], nent);
+    auto group = [&](mtl::Buffer& gb, int sgn) {   // sgn consecutive tiles of one expert a group
+        const int* tl = tiles.as<int>();
+        int* gp = gb.as<int>();
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < ntiles;) {
+            uint32_t j = i + 1;
+            while (j < ntiles && j - i < (uint32_t)sgn && tl[2 * j] == tl[2 * i]) ++j;
+            gp[4 * n] = tl[2 * i]; gp[4 * n + 1] = tl[2 * i + 1]; gp[4 * n + 2] = (int)(j - i); gp[4 * n + 3] = 0;
+            ++n;
+            i = j;
+        }
+        return n;
+    };
+    if (v6) {
+        ngroups = group(groups, SG6);
+        std::printf("mm_gu6: %u groups of up to %d tiles (%.2f tiles a group), %d rows a decode at most\n", ngroups, SG6,
+                    (double)ntiles / ngroups, TM * SG6);
+        if (DSG6) {
+            ndgroups = group(dgroups, DSG6);
+            std::printf("mm_down6: %u groups of up to %d tiles, TN %d\n", ndgroups, DSG6, DTN6);
+        }
+    }
     if (!bench) {
         // the plan: every entry placed once, rows of an expert contiguous and in entry order
         bool ok_plan = true;
@@ -206,6 +248,11 @@ int main(int argc, char** argv) {
         const bool ok = ok_plan && rel16 < 2e-4;
         std::printf("parity: plan %s; y vs fp16-operand reference rel L2 %.2e, vs exact float reference %.2e  %s\n",
                     ok_plan ? "ok" : "WRONG", rel16, rel, ok ? "PASS" : "FAIL");
+        if (dump_y) {
+            FILE* f = std::fopen(dump_y, "wb");
+            if (!f || std::fwrite(y.ptr, 4, (size_t)T * N_EMBD, f) != (size_t)T * N_EMBD) return 1;
+            std::fclose(f);
+        }
         return ok ? 0 : 1;
     }
     // bench: the plan, the two GEMMs and the combine, LAYERS distinct weight sets rotated

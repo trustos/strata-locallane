@@ -194,6 +194,26 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
 }
+
+#if defined(STRATA_GPU_METAL)
+// 2026-10-31 14:06: a park died in the memmove of a window K/V part (SIGBUS in another thread's stack guard: the copy
+// ran past the memory it started in).  Every part a copy moves (`bytes`, in pools() order) must end inside the window's
+// buffer behind it; one that does not fails the copy with the numbers instead of reading or writing past the buffer.
+bool window_room(const QsaState& st, const std::array<size_t,5>& bytes, std::string& error) {
+    strata::metal_engine::WindowKv w;
+    std::string why;
+    if (strata::metal_engine::window_kv_of(&st, w, why) <= 0) return true;   // not the window's, or refused (layout says why)
+    static const char* const part[5] = {"k", "v", "k_scale", "v_scale", "pooled"};
+    for (size_t i = 0; i < bytes.size(); ++i)
+        if (bytes[i] > w.bytes[i]) {
+            error = "conversation snapshot: past its buffer: the window's " + std::string(part[i]) + " buffer holds " +
+                    std::to_string(w.bytes[i]) + " bytes (" + std::to_string(w.cells) + " cells), the copy needs " +
+                    std::to_string(bytes[i]);
+            return false;
+        }
+    return true;
+}
+#endif
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -240,6 +260,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+#if defined(STRATA_GPU_METAL)
+    if (!window_room(st, sizes, error)) return false;
+#endif
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -281,6 +304,10 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+#if defined(STRATA_GPU_METAL)
+    if (!window_room(st, {src[0]->size(), src[1]->size(), src[2]->size(), src[3]->size(), src[4]->size()}, error))
+        return false;
+#endif
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);

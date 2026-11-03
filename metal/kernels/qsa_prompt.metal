@@ -238,6 +238,161 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
     xh[uint(t) * (QH * QD) + uint(h) * QD + tid] = half(y);
 }
 
+// D2 (oMLX #4020's shape; STRATA_METAL_QSA_1P=1): the whole QSA attention of a (kv head g, token t) in one
+// threadgroup over R9's fp16 K/V rows (qsa_kv_h), no partials and no merge: the selected cells in chunks of 64 with an
+// online softmax, then qsa_merge_h's finish (/ l, the rotation back under QSA_V4, * sigmoid(gate), fp16).  4 simdgroups:
+//   S[12 x 64]: simdgroup s takes cells 32 (s & 1) .. +31 over dims 128 (s >> 1) .. +127 (16x32x32 matmuls, 4 K steps);
+//               a cell's score is the two dim halves' sum
+//   softmax:    8 threads a head row, 8 cells each (max and sum by xor shuffles); P -> fp16 as qsa_attn_mm
+//   O[12 x 256]: simdgroup s owns dims 64 s .. 64 s + 63; each chunk's P V lands in a fresh accumulator, then
+//               O = O * exp(m_old - m_new) + acc
+// grid (QKV, n_tok), 128 threads.  Not bit for bit qsa_attn_mm + qsa_merge_h (one softmax pass instead of 33 merged).
+kernel void qsa_attn_1p(device const half* qh [[buffer(0)]], device const half* kh [[buffer(1)]],
+                        device const half* vh [[buffer(2)]], device const int* ids [[buffer(3)]],
+                        device const float* qfull [[buffer(4)]], device half* xh [[buffer(5)]], constant QsaArgs& a [[buffer(6)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = QH / QKV;
+    threadgroup float smem[16 * QD];   // the score quarters [4][16][32] in the loop, O [16][256] at the end (a 12-row
+                                       // tensor for O's store gives NaN; and 14.6 KB instead of 18.75 was no faster)
+    threadgroup half p[16 * QCH];
+    threadgroup int cid[QCH];
+    threadgroup float fac[16];
+    threadgroup float* sp = smem;
+    const int g = int(tg.x), t = int(tg.y);
+    const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
+    const int nch = int((width + QCH - 1) / QCH);
+    const int row = tid >> 3, sub = tid & 7;   // the softmax: head row, its eighth of the chunk
+    float mrun = -INFINITY, lrun = 0.0f;
+    constexpr auto dS = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto dO = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ((device half*)qh + (uint(t) * QH + g * HPG) * QD,
+                                                               dextents<int32_t, 2>(QD, HPG));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(QCH, 16));
+    auto rv = opO.template get_right_input_cooperative_tensor<half, half, float>();
+    auto tPh = tP.template slice<32, 16>(0, 0);
+    auto acc = opO.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
+                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
+    auto tot = opO.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
+                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+    const int cs = (sg & 1) * 32, ds = (sg >> 1) * 128, d0 = sg * 64;
+    const uint gq = uint(g);
+    for (int ch = 0; ch < nch; ++ch) {
+        const int c0 = ch * QCH, nc = min(QCH, int(width) - c0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // the last chunk's P V has read cid and p
+        if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- this simdgroup's quarter of S: cells cs .. cs + 31, dims ds .. ds + 127
+        {
+            auto rk = opS.template get_right_input_cooperative_tensor<half, half, float>();
+            auto tA = tQ.template slice<32, 16>(ds, 0);
+            auto s = opS.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>,
+                                                                     __tensor_ops_detail::__remove_addrspace_t<decltype(rk)>, float>();
+            for (uint16_t i = 0; i < s.get_capacity(); ++i)
+                if (s.is_valid_element(i)) s[i] = 0.0f;
+            for (int k0 = ds; k0 < ds + 128; k0 += 32) {
+                if (!coop_k4) {
+                    for (uint16_t i = 0; i < rk.get_capacity(); ++i) {
+                        const auto ix = rk.get_multidimensional_index(i);
+                        const int k = k0 + ix[0], id = cid[cs + ix[1]];
+                        rk[i] = id < 0 ? half(0.0f) : kh[(uint(id) * QKV + gq) * QD + k];
+                    }
+                } else
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
+                    const auto ix = rk.get_multidimensional_index(i);
+                    const int k = k0 + ix[0], id = cid[cs + ix[1]];
+                    const half4 w = id < 0 ? half4(0.0h) : *(device const half4*)(kh + (uint(id) * QKV + gq) * QD + k);
+                    rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
+                }
+                tA = tQ.template slice<32, 16>(k0, 0);
+                opS.run(tA, rk, s);
+            }
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp + sg * 16 * 32, dextents<int32_t, 2>(32, 16));
+            s.store(tS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- the online softmax: thread (row, sub) takes cells 8 sub .. 8 sub + 7 of head row `row`
+        {
+            float v[8];
+            float m = -INFINITY;
+            for (int j = 0; j < 8; ++j) {
+                const int c = sub * 8 + j, h = c >> 5, cc = c & 31;
+                v[j] = (sp[(h * 16 + row) * 32 + cc] + sp[((h + 2) * 16 + row) * 32 + cc]) * 0.0625f;
+                if (c < nc) m = max(m, v[j]);
+            }
+            for (ushort o = 1; o < 8; o <<= 1) m = max(m, simd_shuffle_xor(m, o));
+            const float mnew = max(mrun, m);
+            const float f = row < HPG ? exp(mrun - mnew) : 0.0f;
+            float l = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                const int c = sub * 8 + j;
+                const float e = row < HPG && c < nc ? exp(v[j] - mnew) : 0.0f;
+                l += e;
+                p[row * QCH + c] = half(e);
+            }
+            for (ushort o = 1; o < 8; o <<= 1) l += simd_shuffle_xor(l, o);
+            lrun = lrun * f + l;
+            mrun = mnew;
+            if (sub == 0) fac[row] = f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- acc = P V over this simdgroup's 64 dims, then O = O f + acc
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        for (int k0 = 0; k0 < QCH; k0 += 32) {   // K = 32 cells a run (K = 64 is wrong on the M4)
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
+                const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
+                const int c = k0 + ix[0], d = d0 + ix[1], id = cid[c];
+                rv[i] = id < 0 ? half(0.0f) : vh[(uint(id) * QKV + gq) * QD + d];
+            }
+            tPh = tP.template slice<32, 16>(k0, 0);
+            opO.run(tPh, rv, acc);
+        }
+        for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+            if (tot.is_valid_element(i)) {
+                const auto ix = tot.get_multidimensional_index(i);   // (dim, row)
+                tot[i] = fma(tot[i], fac[ix[1]], acc[i]);
+            }
+    }
+    // ---- qsa_merge_h's finish: O / l, rotated back under QSA_V4, * sigmoid(gate), fp16
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sub == 0) fac[row] = lrun;
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tOut(smem, dextents<int32_t, 2>(QD, 16));
+    auto tOs = tOut.template slice<64, 16>(d0, 0);
+    tot.store(tOs);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // simdgroup s finishes head rows s, s + 4, s + 8; lane holds dims 8 lane .. 8 lane + 7
+    for (int r = sg; r < HPG; r += 4) {
+        float x[8];
+        const float il = 1.0f / fac[r];
+        for (int j = 0; j < 8; ++j) x[j] = smem[r * QD + lane * 8 + j] * il;
+#ifdef QSA_V4
+        // H x / 16 (fwht256's transform): strides 1, 2, 4 within the lane, 8 .. 128 across lanes
+        for (int j = 0; j < 8; ++j) x[j] *= 0.0625f;
+        for (int h = 1; h < 8; h <<= 1)
+            for (int j = 0; j < 8; ++j)
+                if (!(j & h)) { const float u = x[j], w = x[j + h]; x[j] = u + w; x[j + h] = u - w; }
+        for (ushort h = 1; h < 32; h <<= 1)
+            for (int j = 0; j < 8; ++j) {
+                const float y = simd_shuffle_xor(x[j], h);
+                x[j] = (lane & h) ? y - x[j] : x[j] + y;
+            }
+#endif
+        const uint hh = uint(g * HPG + r);
+        for (int j = 0; j < 8; ++j) {
+            const uint d = uint(lane * 8 + j);
+            const float gate = qfull[(uint(t) * QH + hh) * 2 * QD + QD + d];
+            xh[uint(t) * (QH * QD) + hh * QD + d] = half(x[j] * (1.0f / (1.0f + exp(-gate))));
+        }
+    }
+}
+
 // qcur (fp32) -> fp16 for qsa_attn_mm
 kernel void qsa_q_f16(device const float* q [[buffer(0)]], device half* qh [[buffer(1)]], constant uint& n [[buffer(2)]],
                       uint gid [[thread_position_in_grid]]) {

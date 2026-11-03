@@ -17,4 +17,16 @@ inline int64_t message_checkpoint_boundary(const std::vector<int64_t>& ids, int6
     return -1;
 }
 
+// STRATA_CKPT_MSG_END: the turn checkpoint (`turn_at`, the new turn's header) in front of the token that closes the
+// last message instead - or of that token and the one after it (the template's newline) - when that is still past
+// `resume`; else `turn_at` as it was.  A side request that sends the same conversation with text added to its last
+// message differs right there, before the header.
+inline int64_t message_end_checkpoint(const std::vector<int64_t>& ids, int64_t resume, int64_t turn_at,
+        int64_t end_token) {
+    if (end_token < 0 || turn_at <= 0 || turn_at > int64_t(ids.size())) return turn_at;
+    for (int64_t back = 1; back <= 2; ++back)
+        if (turn_at - back > resume && ids[std::size_t(turn_at - back)] == end_token) return turn_at - back;
+    return turn_at;
+}
+
 } // namespace strata::program

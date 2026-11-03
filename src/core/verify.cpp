@@ -3081,7 +3081,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // CPU pool: every expert is mapped on Metal)
     (void) pool;
     (void) user;
-    if (S < 1 || S > max_t_ || S > strata::metal_engine::kBatchMaxRows || S > (int) slots_.size()) {
+    if (S < 1 || S > max_t_ || S > strata::metal_engine::kBatchMaxRows) {   // (rows, not slots: a slot's drafts add rows)
         err = "verify: batch window size out of range";
         return false;
     }
@@ -3090,9 +3090,19 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (rows[t] < 0 || rows[t] >= (int) slots_.size()) { err = "verify: a batch row's slot is out of range"; return false; }
         seqs[t] = rows[t] + 1;
     }
+    // copy drafts in slots (STRATA_BATCH_SFX=1): consecutive rows of one slot are its token and its drafts, one sequence of
+    // that many rows (window_run_batch_groups: the solo verify window's rows); one row each is the plain batch window
+    int gseq[strata::metal_engine::kBatchMaxRows], gn[strata::metal_engine::kBatchMaxRows], G = 0;
+    int64_t gpos[strata::metal_engine::kBatchMaxRows];
+    for (int t = 0; t < S; ++t) {
+        if (t > 0 && rows[t] == rows[t - 1]) { ++gn[G - 1]; continue; }
+        gseq[G] = seqs[t]; gn[G] = 1; gpos[G] = pos[t]; ++G;
+    }
     // a refused batch window changed nothing (window_batch.h): the last window's rows and last_batch_ stay valid, so an
     // uncommitted batch window can still be committed through commit_slots
-    if (!strata::metal_engine::window_run_batch(metal_, seqs, S, tokens, pos, out, err)) return false;
+    if (G == S ? !strata::metal_engine::window_run_batch(metal_, seqs, S, tokens, pos, out, err)
+               : !strata::metal_engine::window_run_batch_groups(metal_, gseq, gn, G, tokens, gpos, out, err))
+        return false;
     last_batch_ = true;
     last_t_ = S;
     nf_mask_ = 0;   // the Metal solo window has no non-finite guard either
@@ -3221,10 +3231,12 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
 #if defined(STRATA_GPU_METAL)
     {
-        // EN2: the window commits its batch window by row (phase 1: one kept token per row - commit_slots counts 1 per
-        // slot); it advances each row's PLE history and owner ple_prev itself (ple_stage() is false on Metal: le_ = -1)
-        int krow[strata::metal_engine::kBatchMaxRows];
-        for (int t = 0; t < last_t_ && t < strata::metal_engine::kBatchMaxRows; ++t) krow[t] = keep[last_rows_[t]];
+        // EN2: the window commits its batch window by sequence (one per slot: its kept prefix; one row per slot keeps its
+        // one token - commit_slots counts 1 per slot); it advances each row's PLE history and owner ple_prev itself
+        // (ple_stage() is false on Metal: le_ = -1)
+        int krow[strata::metal_engine::kBatchMaxRows], G = 0;
+        for (int t = 0; t < last_t_ && t < strata::metal_engine::kBatchMaxRows; ++t)
+            if (t == 0 || last_rows_[t] != last_rows_[t - 1]) krow[G++] = keep[last_rows_[t]];
         const Clock::time_point t0 = Clock::now();
         if (!strata::metal_engine::window_commit_batch(metal_, krow, err)) return false;
         ms_commit += ms_since(t0);

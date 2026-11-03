@@ -231,6 +231,96 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
     for (int i = 0; i < R; ++i) state[((i0 + i) * hv + h) * S + j] = st[i];
 }
 
+// gdn_scan_r<4, TB>'s rows split (32 a lane, the same fma chains) over 4 lanes of one simdgroup instead of 4 simdgroups:
+// grid (h_v * 128 / NC), NC * 4 threads (NC columns a threadgroup, 8 a simdgroup).  Per token the 4 partial dots go
+// through simd_shuffle and are added in gdn_scan_r's order ((p0 + p1) + p2) + p3, so the state and o are bit-identical
+// to gdn_scanr_4 with no barrier a token (the barriers stay at the TB-token staging only)
+// H (gdn_scant_*h): q and k staged as half in threadgroup memory (oMLX keeps them bf16), a numerics change
+template <int NC, int TB, bool TREE = false, bool H = false>
+kernel void gdn_scan_s(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
+                       device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
+                       device const float2* gb [[buffer(4)]], device const float* kq [[buffer(5)]],
+                       device float* o [[buffer(6)]], constant GdnPArgs& a [[buffer(7)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int S = 128, R = 32, R4 = R / 4, NT = NC * 4, NG = S / NC;
+    using QT = metal::conditional_t<H, half4, float4>;
+    threadgroup QT qs[TB][32], ks[TB][32];
+    threadgroup float vs[TB][NC];
+    threadgroup float4 gk[TB];   // gate, beta, kq
+    const int h = int(tg.x) / NG, hk = h % int(a.h_k), hv = int(a.h_v), hkn = int(a.h_k);
+    const int c0 = (int(tg.x) % NG) * NC, cl = int(tid) >> 2, j = c0 + cl, i0 = (int(lane) & 3) * R;
+    const ushort l0 = lane & ushort(~3);
+    const int T = int(a.n_tok);
+    const float scale = 1.0f / sqrt(float(S));
+    float st[R];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < R; ++i) st[i] = state[((i0 + i) * hv + h) * S + j];
+    for (int t0 = 0; t0 < T; t0 += TB) {
+        const int nb = min(TB, T - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int idx = tid; idx < nb * 32; idx += NT) {
+            const int tt = idx >> 5, w = idx & 31;
+            qs[tt][w] = QT(qn[((t0 + tt) * hkn + hk) * 32 + w]);
+            ks[tt][w] = QT(kn[((t0 + tt) * hkn + hk) * 32 + w]);
+            if (w == 0) {
+                const float2 g_b = gb[(t0 + tt) * hv + h];
+                gk[tt] = float4(g_b.x, g_b.y, kq[(t0 + tt) * hkn + hk], 0.0f);
+            }
+        }
+        for (int idx = tid; idx < nb * NC; idx += NT) vs[idx / NC][idx % NC] = vc[((t0 + idx / NC) * hv + h) * S + c0 + idx % NC];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int tt = 0; tt < nb; ++tt) {
+            const int t = t0 + tt;
+            float2 s;
+            if (TREE) {
+                float2 pw[R4];
+#pragma clang loop unroll(full)
+                for (int w = 0; w < R4; ++w) {
+                    const float4 k4 = float4(ks[tt][i0 / 4 + w]), q4 = float4(qs[tt][i0 / 4 + w]);
+                    const float4 a4 = float4(st[4 * w], st[4 * w + 1], st[4 * w + 2], st[4 * w + 3]);
+                    pw[w] = float2(dot(a4, k4), dot(a4, q4));
+                }
+                s = ((pw[0] + pw[1]) + (pw[2] + pw[3])) + ((pw[4] + pw[5]) + (pw[6] + pw[7]));
+                s += simd_shuffle_xor(s, 1);
+                s += simd_shuffle_xor(s, 2);
+            } else {
+                float ka = 0.0f, qa = 0.0f;
+#pragma clang loop unroll(full)
+                for (int w = 0; w < R4; ++w) {
+                    const float4 k4 = float4(ks[tt][i0 / 4 + w]), q4 = float4(qs[tt][i0 / 4 + w]);
+                    ka = fma(st[4 * w], k4.x, ka); ka = fma(st[4 * w + 1], k4.y, ka);
+                    ka = fma(st[4 * w + 2], k4.z, ka); ka = fma(st[4 * w + 3], k4.w, ka);
+                    qa = fma(st[4 * w], q4.x, qa); qa = fma(st[4 * w + 1], q4.y, qa);
+                    qa = fma(st[4 * w + 2], q4.z, qa); qa = fma(st[4 * w + 3], q4.w, qa);
+                }
+                s = float2(ka, qa);
+                const float2 p1 = simd_shuffle(s, l0 + 1), p2 = simd_shuffle(s, l0 + 2), p3 = simd_shuffle(s, l0 + 3);
+                s = simd_shuffle(s, l0);
+                s += p1;
+                s += p2;
+                s += p3;
+            }
+            const float4 g_b = gk[tt];
+            const float kqv = g_b.z;
+            const float v = vs[tt][cl];
+            const float g = g_b.x;
+            const float delta = (v - g * s.x) * g_b.y;
+            if ((lane & 3) == 0) o[(t * hv + h) * S + j] = fma(g, s.y, delta * kqv) * scale;
+#pragma clang loop unroll(full)
+            for (int w = 0; w < R4; ++w) {
+                const float4 k4 = float4(ks[tt][i0 / 4 + w]);
+                st[4 * w] = fma(g, st[4 * w], k4.x * delta);
+                st[4 * w + 1] = fma(g, st[4 * w + 1], k4.y * delta);
+                st[4 * w + 2] = fma(g, st[4 * w + 2], k4.z * delta);
+                st[4 * w + 3] = fma(g, st[4 * w + 3], k4.w * delta);
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < R; ++i) state[((i0 + i) * hv + h) * S + j] = st[i];
+}
+
 // gdn_scan_r<8, 16> with the 16 state rows of a lane in four float4 variables (no array): a register-allocation check
 kernel void gdn_scan_v(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
                        device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
@@ -321,6 +411,21 @@ template [[host_name("gdn_scanr_2")]] kernel decltype(gdn_scan_r<2, 16>) gdn_sca
 template [[host_name("gdn_scanr_4")]] kernel decltype(gdn_scan_r<4, 16>) gdn_scan_r<4, 16>;
 template [[host_name("gdn_scanr_8")]] kernel decltype(gdn_scan_r<8, 16>) gdn_scan_r<8, 16>;
 template [[host_name("gdn_scanr_4_8")]] kernel decltype(gdn_scan_r<4, 8>) gdn_scan_r<4, 8>;
+template [[host_name("gdn_scanr_4_4")]] kernel decltype(gdn_scan_r<4, 4>) gdn_scan_r<4, 4>;
+template [[host_name("gdn_scanr_4_2")]] kernel decltype(gdn_scan_r<4, 2>) gdn_scan_r<4, 2>;
+template [[host_name("gdn_scans_16_4")]] kernel decltype(gdn_scan_s<16, 4>) gdn_scan_s<16, 4>;
+template [[host_name("gdn_scans_16_8")]] kernel decltype(gdn_scan_s<16, 8>) gdn_scan_s<16, 8>;
+template [[host_name("gdn_scans_16_16")]] kernel decltype(gdn_scan_s<16, 16>) gdn_scan_s<16, 16>;
+template [[host_name("gdn_scans_32_4")]] kernel decltype(gdn_scan_s<32, 4>) gdn_scan_s<32, 4>;
+template [[host_name("gdn_scans_32_8")]] kernel decltype(gdn_scan_s<32, 8>) gdn_scan_s<32, 8>;
+template [[host_name("gdn_scans_32_16")]] kernel decltype(gdn_scan_s<32, 16>) gdn_scan_s<32, 16>;
+template [[host_name("gdn_scans_8_4")]] kernel decltype(gdn_scan_s<8, 4>) gdn_scan_s<8, 4>;
+template [[host_name("gdn_scant_32_16")]] kernel decltype(gdn_scan_s<32, 16, true>) gdn_scan_s<32, 16, true>;
+template [[host_name("gdn_scant_32_8")]] kernel decltype(gdn_scan_s<32, 8, true>) gdn_scan_s<32, 8, true>;
+template [[host_name("gdn_scant_16_8")]] kernel decltype(gdn_scan_s<16, 8, true>) gdn_scan_s<16, 8, true>;
+template [[host_name("gdn_scant_16_4")]] kernel decltype(gdn_scan_s<16, 4, true>) gdn_scan_s<16, 4, true>;
+template [[host_name("gdn_scant_32_16h")]] kernel decltype(gdn_scan_s<32, 16, true, true>) gdn_scan_s<32, 16, true, true>;
+template [[host_name("gdn_scant_32_8h")]] kernel decltype(gdn_scan_s<32, 8, true, true>) gdn_scan_s<32, 8, true, true>;
 
 // ---- the chunked form (chunks of GC = 32 tokens), the WY / UT form of the gated delta rule.  With G_t the product
 // of the chunk's gates up to t (log space: lg_t) and S0 the state entering the chunk:

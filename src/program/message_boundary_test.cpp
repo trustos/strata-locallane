@@ -29,5 +29,20 @@ int main() {
         message_checkpoint_boundary(ids, 0, 33000, token, 8192, 0) != -1 ||
         message_checkpoint_boundary(ids, 0, 33000, token, -1) != -1) return 1;
     checks += 4;
+    {   // STRATA_CKPT_MSG_END: "... <|im_end|> \n <|im_start|> assistant": the checkpoint in front of <|im_end|>
+        using strata::program::message_end_checkpoint;
+        constexpr int64_t end = 248046, nl = 198;
+        std::vector<int64_t> c(100, 7);
+        c[95] = end; c[96] = nl; c[97] = token;
+        std::vector<int64_t> d(c);
+        d[96] = token;   // no newline after the end token
+        if (message_end_checkpoint(c, 0, 97, end) != 95 || message_end_checkpoint(d, 0, 96, end) != 95 ||
+            message_end_checkpoint(c, 94, 97, end) != 95 ||   // the read starts before it
+            message_end_checkpoint(c, 95, 97, end) != 97 ||   // ... not past it: as it was
+            message_end_checkpoint(c, 0, 97, -1) != 97 ||     // off
+            message_end_checkpoint(c, 0, -1, end) != -1 ||    // no turn boundary
+            message_end_checkpoint(c, 0, 50, end) != 50) return 1;   // no end token right before it
+        checks += 7;
+    }
     std::printf("message_boundary_test OK (%d checks)\n", checks);
 }

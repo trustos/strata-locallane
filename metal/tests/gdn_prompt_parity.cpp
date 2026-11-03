@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,7 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     const int lib = cx.compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
     std::printf("device %s\n", cx.device_name().c_str());
-    const int TMAX = 2048;
+    const int TMAX = 4096;   // --shuf reads up to 4096 tokens
     auto F = [&](size_t n) { return cx.alloc(4 * n); };
     mtl::Buffer qkv = F((size_t)TMAX * CH), al = F(TMAX * HV), be = F(TMAX * HV), z = F((size_t)TMAX * HV * S), cw = F(CH * 4),
                 dt = F(HV), sa = F(HV), gam = F(S), st0 = F(S * HV * S), stA = F(S * HV * S), stB = F(S * HV * S),
@@ -91,6 +92,73 @@ int main(int argc, char** argv) {
         ds.push_back(d3);
     };
     mtl::Pipeline pre = cx.pipeline(lib, "gdn_pre"), post = cx.pipeline(lib, "gdn_post");
+    if (argc > 1 && std::string(argv[1]) == "--shuf") {
+        // gdn_scan_s (the 4 partial dots through simd_shuffle) against gdn_scanr_4 on the same gdn_pre output: the state
+        // and o bit for bit at T 1..4096, then the scan alone at T 2048 and 4096 (median of 5 after a warm-up)
+        const std::vector<std::string> names = {"gdn_scanr_4", "gdn_scanr_4_4", "gdn_scans_8_4", "gdn_scans_16_4",
+                                                "gdn_scans_16_8", "gdn_scans_16_16", "gdn_scans_32_4", "gdn_scans_32_8",
+                                                "gdn_scans_32_16", "gdn_scant_32_16", "gdn_scant_32_8", "gdn_scant_16_8",
+                                                "gdn_scant_16_4", "gdn_scant_32_16h", "gdn_scant_32_8h"};
+        std::vector<mtl::Pipeline> ps;
+        for (const std::string& nm : names) ps.push_back(cx.pipeline(lib, nm, mtl::Constants().i(6, 0)));
+        GdnPArgs a{0, HK, HV, CH, 1e-6f, 1u};
+        auto scan_d = [&](size_t k, int T) {
+            a.n_tok = (uint32_t)T;
+            const bool s = names[k][8] == 's' || names[k][8] == 't';   // gdn_scan{s,t}_<NC>_<TB>: NC columns a threadgroup, 4 lanes a column
+            const int nc = s ? std::atoi(names[k].c_str() + 10) : 32;
+            mtl::Dispatch d;
+            d.p = &ps[k];
+            d.args = {mtl::Arg::B(stB), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(vc), mtl::Arg::B(gb), mtl::Arg::B(kq),
+                      mtl::Arg::B(o), mtl::Arg::V(a)};
+            d.grid[0] = s ? HV * (S / nc) : HV * 4;
+            d.tg[0] = s ? nc * 4 : 128;
+            return d;
+        };
+        int differ = 0;
+        for (int T : {1, 3, 37, 300, 2048, 4096}) {
+            std::vector<mtl::Dispatch> ds;
+            prompt_ds(T, pre, ps[0], post, -4, ds);
+            std::copy(h0.as<float>(), h0.as<float>() + CH * 3, hB.as<float>());
+            cx.run({ds[0]});
+            std::vector<float> st_ref, o_ref;
+            for (size_t k = 0; k < names.size(); ++k) {
+                std::copy(st0.as<float>(), st0.as<float>() + S * HV * S, stB.as<float>());
+                std::fill(o.as<float>(), o.as<float>() + (size_t)T * HV * S, 0.0f);
+                cx.run({scan_d(k, T)});
+                const float *sb = stB.as<float>(), *ob = o.as<float>();
+                if (k == 0) {
+                    st_ref.assign(sb, sb + S * HV * S);
+                    o_ref.assign(ob, ob + (size_t)T * HV * S);
+                    continue;
+                }
+                size_t ns = 0, no = 0;
+                for (size_t i = 0; i < st_ref.size(); ++i) ns += std::memcmp(&st_ref[i], sb + i, 4) != 0;
+                for (size_t i = 0; i < o_ref.size(); ++i) no += std::memcmp(&o_ref[i], ob + i, 4) != 0;
+                const bool tree = names[k][8] == 't';   // gdn_scant: another summation order, so the size of the difference
+                differ += !tree && ns + no > 0;
+                if (tree) {
+                    double se = 0, sr = 0;
+                    for (size_t i = 0; i < o_ref.size(); ++i) { se += (double)(ob[i] - o_ref[i]) * (ob[i] - o_ref[i]); sr += (double)o_ref[i] * o_ref[i]; }
+                    std::printf("T %4d, %-16s o rel %.2e (another summation order)\n", T, names[k].c_str(), std::sqrt(se / std::max(sr, 1e-30)));
+                }
+                std::printf("T %4d, %-16s vs gdn_scanr_4: state %s, o %s\n", T, names[k].c_str(),
+                            ns ? ("DIFFERS in " + std::to_string(ns)).c_str() : "bit-identical",
+                            no ? ("DIFFERS in " + std::to_string(no)).c_str() : "bit-identical");
+            }
+        }
+        auto timeit = [&](const std::vector<mtl::Dispatch>& ds) {
+            cx.warm(ds, 0.3);
+            std::vector<double> t;
+            for (int i = 0; i < 5; ++i) t.push_back(cx.run(ds));
+            return median(t);
+        };
+        for (int T : {2048, 4096})
+            for (int round = 0; round < 2; ++round)
+                for (size_t k = 0; k < names.size(); ++k)
+                    std::printf("T %d, round %d, %-16s: scan %.3f ms\n", T, round + 1, names[k].c_str(), timeit({scan_d(k, T)}) * 1e3);
+        std::printf("%s\n", differ ? "SOME DIFFER" : "ALL BIT-IDENTICAL");
+        return differ ? 1 : 0;
+    }
     int fails = 0;
     if (!bench)
         for (int T : {1, 3, 37, 300})

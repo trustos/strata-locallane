@@ -200,6 +200,16 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     const Alloc* as = find(src, &os);
     check_purged(ad, "copy");
     check_purged(as, "copy");
+    // a copy that starts in a device allocation ends in it: past its end the CPU view runs into whatever follows the
+    // mapping (2026-10-31 14:06: a park's K/V copy died in another thread's stack guard)
+    if ((as && n > as->bytes - os) || (ad && n > ad->bytes - od)) {
+        const bool from = as && n > as->bytes - os;
+        std::fprintf(stderr, "strata metal runtime: a copy of %zu bytes runs past its %s device allocation (at +%zu of %zu); "
+                             "refused\n", n, from ? "source" : "destination", from ? os : od, from ? as->bytes : ad->bytes);
+        void* fr[48];
+        backtrace_symbols_fd(fr, backtrace(fr, 48), 2);   // which host code asked for it
+        return fail(kErrorInvalidValue);
+    }
     if (ad && as) {   // buffer to buffer: a blit, in stream order
         end_encoder(s);
         MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();

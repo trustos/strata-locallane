@@ -176,6 +176,7 @@ struct WindowKv {
     void* pooled = nullptr;
     int64_t cells = 0;         ///< the cells each K/V buffer holds (the window's cell count)
     int64_t pooled_rows = 0;   ///< the rows `pooled` holds (cells / 4 + 2); 0 for the draft layer
+    size_t bytes[5] = {};      ///< the bytes behind k, v, k_scale, v_scale, pooled (a copy must end inside them)
 };
 
 /// The window's K/V behind `st`:
@@ -220,9 +221,20 @@ void window_mtp_kv_bind(const strata::core::QsaState* st);
 bool window_run_batch(void* w, const int* seqs, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                       std::string& err);
 
-/// Commit the last batch window.  keep[t] is the kept count of row t (by row, not by slot); phase 1 requires 1 for
-/// every row (no draft rows).  For each row: the sequence's PLE history takes the row's normalized PLE vector, and
-/// the owner's ple_prev advances by the row's token.  The batch window is then no longer pending.
+/// S4 (draft rows per slot): one batch window over G sequences, sequence g's ntok[g] >= 1 rows consecutive (rows
+/// sum(ntok[0..g)) .. + ntok[g]): its tokens from tokens[that row] on, at cells pos[g] on.  tokens / out by row, seqs /
+/// ntok / pos by sequence.  A sequence of 1 row is window_run_batch's row (with every ntok 1, window_run_batch itself);
+/// one of more rows runs as its solo verify window of T = ntok[g] (no state committed: its GDN state and history wait
+/// for window_commit_batch, which folds the kept prefix).  Pre as window_run_batch's, with pos[g] + ntok[g] + 1 < the
+/// cell count, sum(ntok) <= kBatchMaxRows, and no ntok > 1 with STRATA_METAL_PARTIAL=1.
+bool window_run_batch_groups(void* w, const int* seqs, const int* ntok, int G, const int32_t* tokens, const int64_t* pos,
+                             int32_t* out, std::string& err);
+
+/// Commit the last batch window.  keep[g] is the kept count of the window's sequence g (by row when each sequence has
+/// 1 row: by row, not by slot): 1 for a sequence of 1 row, 1..ntok for one of more (S4: its kept prefix folded into its
+/// GDN state, its conv history turned, its indexer tail repaired when a draft is rejected).  For each kept row: the
+/// sequence's PLE history takes the row's normalized PLE vector, and the owner's ple_prev advances by the row's token.
+/// The batch window is then no longer pending.
 bool window_commit_batch(void* w, const int* keep, std::string& err);
 
 /// Row `row` (n_vocab floats) of the last batch window's head logits into `host`.  Valid until the next window of any

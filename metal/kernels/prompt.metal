@@ -141,6 +141,51 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     for (uint d = tid; d < n; d += 256) o[d] = half(r[d] * w[d] * rs);
 }
 
+// gr_norm_hb (STRATA_METAL_HC_BF16=1): gr_norm_h over a bf16 residual, as the model's own bf16 forward and oMLX keep it:
+// the write applied in fp32 and stored rounded to bf16, the norm over the rounded values; a thread takes column pairs, so
+// a simdgroup moves 128-byte rows of bo and xn and 64 bytes of R.  A numerics change (judged).  Grid and args as gr_norm_h.
+kernel void gr_norm_hb(device bfloat2* R [[buffer(0)]], device const float2* bo [[buffer(1)]],
+                       device const float* inj [[buffer(2)]], device const float2* w_norm [[buffer(3)]],
+                       device half2* xnh [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    const uint c = tg.x, t = tg.y, n2 = a.n_embd / 2;
+    device bfloat2* r = R + (t * a.hc + c) * n2;
+    const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    float ss = 0.0f;
+    for (uint d = tid; d < n2; d += 256) {
+        float2 v = float2(r[d]);
+        if (a.apply) {
+            const bfloat2 vb = bfloat2(fma(bo[t * n2 + d], float2(g), v));
+            r[d] = vb;
+            v = float2(vb);
+        }
+        ss = fma(v.x, v.x, ss);
+        ss = fma(v.y, v.y, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float rs = rsqrt(tot / float(a.n_embd) + a.eps);
+    device half2* o = xnh + (t * a.hc + c) * n2;
+    device const float2* w = w_norm + c * n2;
+    for (uint d = tid; d < n2; d += 256) o[d] = half2(float2(r[d]) * w[d] * rs);
+}
+
+// r_bf16 / r_f32 (STRATA_METAL_HC_BF16=1): the prompt residual into bf16 after layer 0 and its PLE block, and back to
+// fp32 before the final norm (the drafter rows, the head and the PLE kernels read fp32 as before).  grid (n / 256)
+kernel void r_bf16(device const float* x [[buffer(0)]], device bfloat* y [[buffer(1)]], constant uint& n [[buffer(2)]],
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid < n) y[gid] = bfloat(x[gid]);
+}
+kernel void r_f32(device const bfloat* x [[buffer(0)]], device float* y [[buffer(1)]], constant uint& n [[buffer(2)]],
+                  uint gid [[thread_position_in_grid]]) {
+    if (gid < n) y[gid] = float(x[gid]);
+}
+
 // gemm_hc_up: G = lo . w_up^T with w_up's rows interleaved by dq_f16 (perm = hc: row d * hc + c), so a TN-column
 // tile holds TN / hc outputs d with all their streams; the epilogue mixed[t][d] = mean_c xn[t][c][d] *
 // sigmoid(G[t][d * hc + c]) -> fp32 and fp16.  G is never written.  grid (hc * n / TN, ceil(T / TM)), 32 * SG threads.

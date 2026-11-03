@@ -18,8 +18,20 @@ struct Buffer {
     void* handle = nullptr;   // id<MTLBuffer> (retained)
     void* ptr = nullptr;      // CPU address (shared storage)
     size_t bytes = 0;
+    size_t off = 0;           // a view's offset in handle's buffer (view(); 0 for a buffer of its own)
     template <class T> T* as() const { return static_cast<T*>(ptr); }
 };
+
+// bytes [off, off + n) of base as a buffer of its own for binding and host access; base keeps the memory (a view is
+// never freed or purged)
+inline Buffer view(const Buffer& base, size_t off, size_t n) {
+    Buffer v;
+    v.handle = base.handle;
+    v.ptr = static_cast<char*>(base.ptr) + off;
+    v.bytes = n;
+    v.off = base.off + off;
+    return v;
+}
 
 struct Pipeline {
     void* handle = nullptr;   // id<MTLComputePipelineState>
@@ -113,6 +125,12 @@ public:
     // boundary is one more: the buffers are hazard-tracked).  head <= 1 or a short list: run_graph.  Returns the GPU
     // time from the first buffer's start to the last one's end, in seconds.
     double run_graph_split(const std::vector<Dispatch>& ds, int head);
+    // run_graph_split with a host step behind the first `gate` dispatches (C4: the PLE gather behind layer 0): the
+    // first buffer waits on a shared event before dispatch `gate`, is committed as soon as it is encoded, and the host
+    // runs at_gate(user) while the GPU runs [0, gate); then the event is signalled (whatever at_gate did, so the GPU
+    // never hangs) and the rest is encoded and committed.  Same dispatches, same order, same barriers.  The first
+    // buffer ends at the first barrier after both ds.size() / head and gate.  Returns the GPU time as run_graph_split.
+    double run_graph_split_gated(const std::vector<Dispatch>& ds, int head, size_t gate, void (*at_gate)(void*), void* user);
     // run_graph in segments: the dispatches [cuts[s-1], cuts[s]) are one concurrent encoder; after segment s (for
     // s < cuts.size()) the GPU signals a shared event and waits until the host has run at_cut(s) - the host's turn
     // between two parts of one committed command buffer (the SSD-streaming handshake: the routing is read, the
@@ -124,6 +142,24 @@ public:
     double run_timed(const std::vector<Dispatch>& ds, std::vector<double>& start_ms, std::vector<double>& end_ms);
     // One command buffer per `run_cb` call, empty or not: measures commit+wait round trips.
     double run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds = nullptr);
+
+    // A3 (test tooling, STRATA_METAL_HOST_TS): the timestamps of the last run_graph / run_graph_split call, in
+    // seconds.  Metal's GPUStartTime / GPUEndTime are on the host's monotonic clock (mtl_rt.mm already subtracts
+    // them), so they compare directly with the host stamps around commit and wait.  Reset at the start of each call;
+    // `n_cb` = the command buffers that call used (1 for run_graph, 2 for a split one).  Nothing reads this in the
+    // live path: it is filled unconditionally and costs two now_s() calls a window.
+    struct RunTs {
+        double enter = 0;      // the host enters the call (the encode of this part begins here)
+        double commit0 = 0;    // the first command buffer committed
+        double cb0_start = 0;  // cbs[0].GPUStartTime
+        double cb0_end = 0;    // cbs[0].GPUEndTime
+        double commit1 = 0;    // the second command buffer committed (split only)
+        double cb1_start = 0;  // cbs[1].GPUStartTime (split only)
+        double cb1_end = 0;    // cbs[1].GPUEndTime (split only)
+        double wake = 0;       // the host is back from waitUntilCompleted
+        int n_cb = 0;
+    };
+    RunTs last_ts;
 
     // Indirect command buffer: the dispatches recorded once, executed `reps` times in one command buffer.
     // Buffers are bound per command (setKernelBuffer); inline bytes are not allowed (use buffers).

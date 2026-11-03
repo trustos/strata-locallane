@@ -224,6 +224,131 @@ int gdn_test(mtl::Context& cx) {
     return fails;
 }
 
+// S4 step A (draft rows per slot): a sequence may hold 2 consecutive rows (its last accepted token and one draft).
+// Such a pair runs gdn_step#2 with GDN_ROW0 = s and commit 0 (a verify, as the solo T = 2 window), and is committed
+// later by the fold of its first k rows (gdn_step#k, commit 1, y to a dump: window.cpp fold()) from its own rows of
+// the per-layer buffers; a single row keeps today's self-committing gdn_step#1 (#r<s>).  Against each sequence's solo
+// T = 2 verify into rows 0, 1 and its fold of k: the pair's y rows, then the state and history after the fold.
+int gdn_pair_test(mtl::Context& cx) {
+    const int lib = cx.compile({"gdn.metal"}, "#define NO_GGML_COMMON 1\n");
+    std::vector<mtl::Pipeline> p1, p2;   // p1[s]: one token at row s (today's); p2[s]: a pair at rows s, s + 1
+    for (int s = 0; s < MAXT; ++s) {
+        p1.push_back(s ? cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, 1).i(25, s)) : cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, 1)));
+        p2.push_back(s == 0 ? cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, 2))
+                     : s < MAXT - 1 ? cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, 2).i(25, s)) : mtl::Pipeline{});
+    }
+    for (int s = 0; s < MAXT - 1; ++s)
+        if (p1[(size_t) s].max_threads < 512 || p2[(size_t) s].max_threads < 512) {
+            std::printf("gdn pair: a pipeline allows fewer than 512 threads per threadgroup: FAIL\n");
+            return 1;
+        }
+    const size_t st_bytes = 4ull * GS * HV * GS, hi_bytes = 4ull * GC * 3;
+    const int GI = 5;
+    const size_t o_qkv = (size_t) GI * MAXT * GC * 4, o_ab = (size_t) GI * MAXT * HV * 4, o_z = (size_t) GI * MAXT * NY * 4;
+    auto A = [&](size_t n) { return cx.alloc(n); };
+    ref::Rng r(43);
+    mtl::Buffer cw = A(4 * GC * 4), dt = A(4 * HV), sa = A(4 * HV), gm = A(4 * GS);
+    put(cw, rnd_floats(r, (size_t) GC * 4, 0.5f));
+    put(dt, rnd_floats(r, HV, 1.0f));
+    for (int i = 0; i < HV; ++i) sa.as<float>()[i] = -std::exp(r.sym());
+    put(gm, rnd_floats(r, GS, 0.2f, 1.0f));
+    // per sequence: state and history before, two tokens' inputs (row t of the sequence)
+    std::vector<Bytes> st0(NSEQ), h0(NSEQ);
+    std::vector<std::array<Bytes, 2>> qkv(NSEQ), al(NSEQ), be(NSEQ), z(NSEQ);
+    for (int q = 0; q < NSEQ; ++q) {
+        st0[q] = rnd_floats(r, st_bytes / 4, 0.1f);
+        h0[q] = rnd_floats(r, hi_bytes / 4, 1.0f);
+        for (int t = 0; t < 2; ++t) {
+            qkv[q][t] = rnd_floats(r, GC, 2.0f); al[q][t] = rnd_floats(r, HV, 2.0f);
+            be[q][t] = rnd_floats(r, HV, 2.0f); z[q][t] = rnd_floats(r, NY, 2.0f);
+        }
+    }
+    mtl::Buffer xq = A(4ull * (GI + 1) * MAXT * GC), xa = A(4ull * (GI + 1) * MAXT * HV), xb = A(xa.bytes),
+                xz = A(4ull * (GI + 1) * MAXT * NY), y = A(act_bytes(NY)), dump = A(act_bytes(NY));
+    for (mtl::Buffer* b : {&xq, &xa, &xb, &xz}) put(*b, rnd_floats(r, b->bytes / 4, 3.0f));
+    std::vector<mtl::Buffer> st, hi, ho;
+    for (int q = 0; q < NSEQ; ++q) { st.push_back(A(st_bytes)); hi.push_back(A(hi_bytes)); ho.push_back(A(hi_bytes)); }
+    auto step = [&](const mtl::Pipeline& p, int q, int row, const mtl::Buffer& out, uint32_t commit, uint32_t plane) {
+        GdnArgs a{HK, HV, GC, commit, 1e-6f, plane};
+        return disp(p, {Arg::B(st[(size_t) q]), Arg::B(hi[(size_t) q]), Arg::B(xq, o_qkv + (size_t) row * GC * 4),
+                        Arg::B(xa, o_ab + (size_t) row * HV * 4), Arg::B(xb, o_ab + (size_t) row * HV * 4),
+                        Arg::B(xz, o_z + (size_t) row * NY * 4), Arg::B(cw), Arg::B(dt), Arg::B(sa), Arg::B(gm), Arg::B(out),
+                        Arg::V(a), Arg::B(ho[(size_t) q])}, HV, 1, 1, 512);
+    };
+    auto feed = [&](int q, int row, int n) {   // sequence q's tokens 0..n-1 into rows row..
+        for (int t = 0; t < n; ++t) {
+            put(xq, o_qkv + (size_t) (row + t) * GC * 4, qkv[q][t]); put(xa, o_ab + (size_t) (row + t) * HV * 4, al[q][t]);
+            put(xb, o_ab + (size_t) (row + t) * HV * 4, be[q][t]); put(xz, o_z + (size_t) (row + t) * NY * 4, z[q][t]);
+        }
+        put(st[(size_t) q], st0[q]); put(hi[(size_t) q], h0[q]); sentinel(ho[(size_t) q]);
+    };
+    // the fold of k rows from `row` (window.cpp fold(): commit 1, plane 0, y to a dump)
+    auto fold = [&](int q, int row, int k) { return step(k == 1 ? p1[0] : p2[0], q, row, dump, 1u, 0u); };
+    // the layouts: each entry a sequence's row count (1 or 2), rows in order
+    const std::vector<std::vector<int>> layouts = {{2}, {2, 1}, {1, 2}, {2, 2, 2, 2}, {2, 1, 2, 2, 1}, {1, 1, 2, 1, 2, 1}};
+    int fails = 0;
+    for (const uint32_t plane : {(uint32_t) (MAXT * NY), 0u}) {
+        const bool raw = plane == 0;
+        auto yrow = [&](const mtl::Buffer& b, int s) { return raw ? bytes_of(b, (size_t) s * NY * 4, (size_t) NY * 4) : act_row(b, NY, s); };
+        // the reference per sequence: solo T = 2 verify (rows 0, 1), then each k; and solo one-token self-commit
+        std::vector<std::array<Bytes, 2>> ry(NSEQ);
+        std::vector<std::array<Bytes, 2>> rst(NSEQ), rho(NSEQ);
+        std::vector<Bytes> r1y(NSEQ), r1st(NSEQ), r1ho(NSEQ);
+        for (int q = 0; q < NSEQ; ++q) {
+            for (int k = 1; k <= 2; ++k) {   // as the window: the verify, then the fold of k (no refeed between)
+                feed(q, 0, 2); sentinel(y);
+                cx.run_graph({step(p2[0], q, 0, y, 0u, plane)});
+                if (k == 1) { ry[q][0] = yrow(y, 0); ry[q][1] = yrow(y, 1); }
+                cx.run_graph({fold(q, 0, k)});
+                rst[q][k - 1] = bytes_of(st[(size_t) q]); rho[q][k - 1] = bytes_of(ho[(size_t) q]);
+            }
+            feed(q, 0, 1); sentinel(y);
+            cx.run_graph({step(p1[0], q, 0, y, 1u, plane)});
+            r1y[q] = yrow(y, 0); r1st[q] = bytes_of(st[(size_t) q]); r1ho[q] = bytes_of(ho[(size_t) q]);
+        }
+        for (const auto& lay : layouts)
+            for (int k = 1; k <= 2; ++k) {
+                int bad_rows = 0, bad_state = 0, rows = 0;
+                // place the sequences (q = index in the layout, shifted per k so every sequence meets both)
+                std::vector<int> seq, base;
+                for (size_t i = 0; i < lay.size(); ++i) { seq.push_back((int) ((i + (size_t) k * 3) % NSEQ)); base.push_back(rows); rows += lay[i]; }
+                for (size_t i = 0; i < lay.size(); ++i) feed(seq[i], base[i], lay[i]);
+                sentinel(y);
+                std::vector<mtl::Dispatch> ds;
+                for (size_t i = 0; i < lay.size(); ++i) {
+                    const int s = base[i];
+                    ds.push_back(lay[i] == 2 ? step(p2[(size_t) s], seq[i], s, y, 0u, plane) : step(p1[(size_t) s], seq[i], s, y, 1u, plane));
+                    ds.back().barrier = i == 0;
+                }
+                cx.run_graph(ds);
+                for (size_t i = 0; i < lay.size(); ++i) {
+                    const int q = seq[i], s = base[i];
+                    if (lay[i] == 2) bad_rows += (yrow(y, s) != ry[q][0]) + (yrow(y, s + 1) != ry[q][1]);
+                    else bad_rows += yrow(y, s) != r1y[q];
+                }
+                const bool rest = rest_untouched(y, NY, rows, raw);
+                // the commit: each pair's fold of k from its own rows; a single row committed itself already
+                std::vector<mtl::Dispatch> fs;
+                for (size_t i = 0; i < lay.size(); ++i)
+                    if (lay[i] == 2) fs.push_back(fold(seq[i], base[i], k));
+                if (!fs.empty()) cx.run_graph(fs);
+                for (size_t i = 0; i < lay.size(); ++i) {
+                    const int q = seq[i];
+                    bad_state += lay[i] == 2 ? (!same(st[(size_t) q], rst[q][k - 1]) || !same(ho[(size_t) q], rho[q][k - 1]))
+                                             : (!same(st[(size_t) q], r1st[q]) || !same(ho[(size_t) q], r1ho[q]));
+                }
+                const bool ok = bad_rows == 0 && bad_state == 0 && rest;
+                fails += !ok;
+                std::string ls;
+                for (int n : lay) ls += n == 2 ? "P" : "1";
+                std::printf("gdn pair plane %-3s layout %-6s keep %d: rows bitwise: %s, state + history after the commit bitwise: %s, "
+                            "other rows untouched: %s  %s\n", raw ? "off" : "on", ls.c_str(), k, bad_rows ? "NO" : "yes",
+                            bad_state ? "NO" : "yes", rest ? "yes" : "NO", ok ? "PASS" : "FAIL");
+            }
+    }
+    return fails;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- QSA
 int qsa_test(mtl::Context& cx) {
     const int lib = cx.compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");   // as window.cpp
@@ -496,6 +621,7 @@ int main() {
     std::printf("device %s\n", cx.device_name().c_str());
     const double t0 = mtl::now_s();
     int fails = gdn_test(cx);
+    fails += gdn_pair_test(cx);
     fails += qsa_test(cx);
     fails += ple_test(cx);
     std::printf("%s (%.1f s)\n", fails ? "SOME FAILED" : "ALL PASS", mtl::now_s() - t0);

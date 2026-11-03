@@ -169,7 +169,11 @@ void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
     std::exit(6);
 }
 
+// alloc / try_alloc / wrap run inside an autorelease pool (UP2 (2), upstream #3600): Metal autoreleases a reference to
+// a new buffer, and with no pool in place (the engine has none outside the run paths) that reference outlives free(),
+// so a buffer freed without a purge kept all its pages (alloc_pool_probe: +128 MiB a 128 MiB cycle, none given back).
 Buffer Context::alloc(size_t bytes) {
+    @autoreleasepool {
     id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!b) {
         std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
@@ -183,9 +187,11 @@ Buffer Context::alloc(size_t bytes) {
     r.ptr = [b contents];
     r.bytes = bytes;
     return r;
+    }
 }
 
 Buffer Context::try_alloc(size_t bytes, bool zero) {
+    @autoreleasepool {
     id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!b) return Buffer{};
     if (zero) std::memset([b contents], 0, bytes);
@@ -196,9 +202,11 @@ Buffer Context::try_alloc(size_t bytes, bool zero) {
     r.ptr = [b contents];
     r.bytes = bytes;
     return r;
+    }
 }
 
 Buffer Context::wrap(void* p, size_t bytes) {
+    @autoreleasepool {
     id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared deallocator:nil];
     if (!b) {
         std::fprintf(stderr, "mtl: wrap %zu failed\n", bytes);
@@ -211,6 +219,7 @@ Buffer Context::wrap(void* p, size_t bytes) {
     r.ptr = p;
     r.bytes = bytes;
     return r;
+    }
 }
 
 void Context::purge(const Buffer& b) {
@@ -232,14 +241,14 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
     for (size_t i = 0; i < d.args.size(); ++i) {
         const Arg& a = d.args[i];
         if (a.buf)
-            [enc setBuffer:B(*a.buf) offset:a.off atIndex:i];
+            [enc setBuffer:B(*a.buf) offset:a.buf->off + a.off atIndex:i];
         else
             [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:i];
     }
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
     if (d.indirect)
         [enc dispatchThreadgroupsWithIndirectBuffer:B(*d.indirect)
-                               indirectBufferOffset:d.ind_off
+                               indirectBufferOffset:d.indirect->off + d.ind_off
                               threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
     else
         [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
@@ -269,6 +278,8 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
 
 double Context::run_graph(const std::vector<Dispatch>& ds) {
     @autoreleasepool {
+        last_ts = RunTs();
+        last_ts.enter = now_s();
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         for (size_t i = 0; i < ds.size(); ++i) {
@@ -276,8 +287,13 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
             encode(enc, ds[i]);
         }
         [enc endEncoding];
+        last_ts.commit0 = now_s();
         [cb commit];
         [cb waitUntilCompleted];
+        last_ts.wake = now_s();
+        last_ts.cb0_start = cb.GPUStartTime;
+        last_ts.cb0_end = cb.GPUEndTime;
+        last_ts.n_cb = 1;
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
@@ -292,6 +308,8 @@ double Context::run_graph_split(const std::vector<Dispatch>& ds, int head) {
     while (cut < ds.size() && !ds[cut].barrier) ++cut;   // the first buffer ends where a barrier would be anyway
     if (cut == 0 || cut >= ds.size()) return run_graph(ds);
     @autoreleasepool {
+        last_ts = RunTs();
+        last_ts.enter = now_s();
         id<MTLCommandBuffer> cbs[2];
         size_t i = 0;
         for (int p = 0; p < 2; ++p) {
@@ -304,16 +322,81 @@ double Context::run_graph_split(const std::vector<Dispatch>& ds, int head) {
                 encode(enc, ds[i]);
             }
             [enc endEncoding];
+            if (p == 0) last_ts.commit0 = now_s(); else last_ts.commit1 = now_s();
             [cbs[p] commit];
         }
         [cbs[1] waitUntilCompleted];
         [cbs[0] waitUntilCompleted];   // done before the second (one queue, in order): returns at once
+        last_ts.wake = now_s();
+        last_ts.cb0_start = cbs[0].GPUStartTime;
+        last_ts.cb0_end = cbs[0].GPUEndTime;
+        last_ts.cb1_start = cbs[1].GPUStartTime;
+        last_ts.cb1_end = cbs[1].GPUEndTime;
+        last_ts.n_cb = 2;
         for (int p = 0; p < 2; ++p)
             if (cbs[p].status != MTLCommandBufferStatusCompleted) {
                 std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cbs[p].error localizedDescription] UTF8String]);
                 std::exit(5);
             }
         return cbs[1].GPUEndTime - cbs[0].GPUStartTime;
+    }
+}
+
+double Context::run_graph_split_gated(const std::vector<Dispatch>& ds, int head, size_t gate, void (*at_gate)(void*),
+                                      void* user) {
+    if (gate == 0 || gate >= ds.size()) {   // nothing to run behind: the host step first, then the plain split
+        at_gate(user);
+        return run_graph_split(ds, head);
+    }
+    size_t cut = std::max(ds.size() / (size_t) std::max(head, 1), gate + 1);
+    while (cut < ds.size() && !ds[cut].barrier) ++cut;   // the first buffer ends where a barrier would be anyway
+    @autoreleasepool {
+        if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
+        id<MTLSharedEvent> ev = impl_->ev;
+        const uint64_t go = impl_->ev_v + 1;
+        impl_->ev_v = go;
+        last_ts = RunTs();
+        last_ts.enter = now_s();
+        id<MTLCommandBuffer> cbs[2] = {nil, nil};
+        const int ncb = cut < ds.size() ? 2 : 1;
+        size_t i = 0;
+        for (int p = 0; p < ncb; ++p) {
+            const size_t end = p == 0 ? cut : ds.size();
+            cbs[p] = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cbs[p] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            size_t first = i;
+            for (; i < end; ++i) {
+                if (p == 0 && i == gate) {   // the host step's results are read from here on
+                    [enc endEncoding];
+                    [cbs[p] encodeWaitForEvent:ev value:go];
+                    enc = [cbs[p] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    first = i;
+                }
+                if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[i]);
+            }
+            [enc endEncoding];
+            if (p == 0) last_ts.commit0 = now_s(); else last_ts.commit1 = now_s();
+            [cbs[p] commit];
+            if (p == 0) {
+                at_gate(user);
+                ev.signaledValue = go;
+            }
+        }
+        [cbs[ncb - 1] waitUntilCompleted];
+        [cbs[0] waitUntilCompleted];   // done before the second (one queue, in order): returns at once
+        last_ts.wake = now_s();
+        last_ts.cb0_start = cbs[0].GPUStartTime;
+        last_ts.cb0_end = cbs[0].GPUEndTime;
+        last_ts.cb1_start = cbs[ncb - 1].GPUStartTime;
+        last_ts.cb1_end = cbs[ncb - 1].GPUEndTime;
+        last_ts.n_cb = ncb;
+        for (int p = 0; p < ncb; ++p)
+            if (cbs[p].status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cbs[p].error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+        return cbs[ncb - 1].GPUEndTime - cbs[0].GPUStartTime;
     }
 }
 
@@ -475,7 +558,7 @@ double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_
                     std::fprintf(stderr, "mtl: run_icb needs buffer arguments only\n");
                     std::exit(5);
                 }
-                [c setKernelBuffer:B(*d.args[a].buf) offset:d.args[a].off atIndex:a];
+                [c setKernelBuffer:B(*d.args[a].buf) offset:d.args[a].buf->off + d.args[a].off atIndex:a];
                 [used addObject:B(*d.args[a].buf)];
             }
             if (d.tg_mem) [c setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];

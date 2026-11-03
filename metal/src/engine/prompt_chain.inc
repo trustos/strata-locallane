@@ -18,6 +18,7 @@ struct PcEpiArgs { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PcGdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PcMmPlanArgs { uint32_t n_ent, topk, n_expert, tm, n_blocks; };
 struct PcMmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
+struct PcMmGroupArgs { uint32_t n_expert, tm, sg, dsg; };
 int pc_unit_of(int t) {
     return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 || t == 18 || t == 16 || t == 17 || t == 22 ? 16 : 32;
 }
@@ -56,6 +57,111 @@ bool pc_qsa_merge_h() { static const bool on = pc_env_on("STRATA_METAL_QSA_MERGE
 //                                   while a helper reads its rows on its own table (PleFirst, ple_ahead.h); Direct I/O
 //                                   only (the file from window_ple_path)
 bool pc_ple_first() { static const bool on = pc_env_on("STRATA_METAL_PLE_FIRST"); return on; }
+//   Q1  STRATA_METAL_QSA_ROWS=R     a QSA layer's indexer scores, picks, attention and merge run over the piece's rows
+//                                   R at a time (a multiple of 16, at least 64), so the split-attention partials and the
+//                                   scores are made for R rows, not the piece's (817 + 262 KB a row at 262k cells); every
+//                                   row's arithmetic is unchanged (window.cpp's QS sub-blocks do the same).  XQ is made
+//                                   only without M1.  Unset or 0: the whole piece at once
+int pc_qsa_rows() {
+    static const int r = [] {
+        const char* v = std::getenv("STRATA_METAL_QSA_ROWS");
+        const int x = v ? std::atoi(v) : 0;
+        if (x != 0 && (x < 64 || x % 16 != 0)) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_ROWS=%s is not a multiple of 16 of at least 64: off\n", v);
+            return 0;
+        }
+        if (x != 0 && !pc_qsa_merge_h()) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_ROWS=%s needs STRATA_METAL_QSA_MERGE_H=1: off\n", v);
+            return 0;
+        }
+        return x;
+    }();
+    return r;
+}
+//   W1  STRATA_METAL_PROMPT_TM=64   the routed experts' row tiles (OX1, wide reads): 16 (mm_gu3, the default), 32 or 64
+//                                   (mm_gu4 with TM / 16 subtiles: one weight decode for TM rows instead of 16; the
+//                                   IQ-format decode bounds gate/up, so it pays where experts get many rows, 4,096-8,192
+//                                   row pieces).  Down tiles TM x STRATA_METAL_PROMPT_DTN (64 at 16 rows; 32 or 64);
+//                                   gate/up TM x STRATA_METAL_PROMPT_GTN columns (16 at 64 rows, else 32).
+//                                   Every row's arithmetic is mm_gu3's / mm_down3's: answers unchanged.  M5 layout only
+int pc_tm() {
+    static const int t = [] {
+        const char* v = std::getenv("STRATA_METAL_PROMPT_TM");
+        const int x = v ? std::atoi(v) : PC_TM;
+        if (x != 16 && x != 32 && x != 64) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_PROMPT_TM=%s is not 16, 32 or 64: 16\n", v);
+            return PC_TM;
+        }
+        return x;
+    }();
+    return t;
+}
+int pc_gtn(int tm) {   // gate/up's decoded columns a simdgroup: 64-row tiles at 32 spill (bench: 3x slower), so 16 there
+    const char* v = std::getenv("STRATA_METAL_PROMPT_GTN");
+    const int x = v ? std::atoi(v) : (tm == 64 ? 16 : 32);
+    return x == 16 || x == 32 ? x : 32;
+}
+int pc_dtn(int tm) {
+    const char* v = std::getenv("STRATA_METAL_PROMPT_DTN");
+    const int x = v ? std::atoi(v) : (tm == 16 ? 64 : 32);
+    return x == 32 || x == 64 ? x : 64;
+}
+//   D2  STRATA_METAL_QSA_1P=1       a QSA layer's attention in one pass (qsa_attn_1p: one threadgroup a token and kv head
+//                                   over R9's fp16 rows, an online softmax over the 64-cell chunks, qsa_merge_h's finish),
+//                                   no split-attention partials (their scratch not made) and no merge; needs R9 and M1
+//                                   (so the M5's COOP_K4 layout).  The numbers change (one softmax pass, not 33 merged)
+bool pc_qsa_1p() {
+    static const bool on = [] {
+        if (!pc_env_on("STRATA_METAL_QSA_1P")) return false;
+        if (!pc_qsa_kvh() || !pc_qsa_merge_h()) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_1P=1 needs STRATA_METAL_QSA_KVH=1 and STRATA_METAL_QSA_MERGE_H=1: off\n");
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+//   N1  STRATA_METAL_HC_BF16=1      the prompt residual R kept as bf16 from layer 1 to the final norm (gr_norm_hb; r_bf16
+//                                   after layer 0's PLE block, r_f32 before the final norm), as the model's bf16 forward and
+//                                   oMLX keep it: the HC norms move 36% fewer bytes.  The numbers change (judged run only)
+bool pc_hc_bf16() { static const bool on = pc_env_on("STRATA_METAL_HC_BF16"); return on; }
+//   G1  STRATA_METAL_PROMPT_GU6=MS,SG,DTN,DSG[,AL]   the routed experts' decode shared by a threadgroup (gap plan 11-03,
+//                                   moe_mm_parity --v6 / --d6): row tiles of 16 * MS (replaces W1's TM); gate/up by
+//                                   mm_gu6 (SG simdgroups on SG tiles of one expert, 32 columns, one decode a K step for
+//                                   all of them), down by mm_down6 (DSG tiles, DTN columns; DTN,DSG = 0,0 keeps mm_down3 at
+//                                   16 * MS rows); mm_group makes the groups.  AL 1: gate/up by mm_gu6a (the output staging
+//                                   in the operand buffers' memory, 8 KB less a threadgroup), 2: mm_gu6a for IQ2_S only
+//                                   (its 8 KB grid; in the 11-03 engine reads mm_gu6 lost to mm_gu4 on IQ2_S alone).
+//                                   Every row's arithmetic is mm_gu4's / mm_down3's: answers unchanged.  M5 layout only
+struct PcGu6 { bool on = false; int ms = 1, sg = 8, dtn = 64, dsg = 8, al = 0; };
+const PcGu6& pc_gu6() {
+    static const PcGu6 g = [] {
+        PcGu6 r;
+        const char* v = std::getenv("STRATA_METAL_PROMPT_GU6");
+        if (!v || !*v || std::string(v) == "0") return r;
+        int ms = 0, sg = 0, dtn = 0, dsg = 0, al = 0;
+        const int nf = std::sscanf(v, "%d,%d,%d,%d,%d", &ms, &sg, &dtn, &dsg, &al);
+        const bool ok = (nf == 4 || (nf == 5 && al >= 0 && al <= 2)) &&
+                        ((ms == 1 && (sg == 4 || sg == 8)) || (ms == 2 && (sg == 2 || sg == 4 || sg == 8))) &&
+                        ((dtn == 0 && dsg == 0) ||
+                         (ms == 1 && ((dtn == 32 && (dsg == 4 || dsg == 8)) || (dtn == 64 && (dsg == 4 || dsg == 8 || dsg == 16)))) ||
+                         (ms == 2 && dsg == 4 && (dtn == 32 || dtn == 64)));
+        if (!ok) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_PROMPT_GU6=%s is not a built MS,SG,DTN,DSG[,AL]: off\n", v);
+            return r;
+        }
+        r.on = true; r.ms = ms; r.sg = sg; r.dtn = dtn; r.dsg = dsg; r.al = al;
+        return r;
+    }();
+    return g;
+}
+//   PA1 STRATA_METAL_PROMPT_ALIAS=1 the scratch of a layer's GDN or QSA attention, of its routed and shared experts and of
+//                                   layer 0's PLE block in one buffer (pc_setup: each phase's buffers from its start; ~0.45
+//                                   MB a row less, gap plan 11-03): a layer runs its attention, then its experts (the PLE
+//                                   block once, after layer 0's), in one serial encoder, each phase writing its scratch
+//                                   before it reads it and handing its results on in the stream buffers.  The same
+//                                   arithmetic on the same values: answers unchanged (pc_hash)
+bool pc_alias() { static const bool on = pc_env_on("STRATA_METAL_PROMPT_ALIAS"); return on; }
 std::string g_ple_first_path;   // window_ple_path: the PLE table's file (Direct mode), empty when not told
 }  // namespace
 
@@ -83,10 +189,12 @@ bool Window::coop_k4() {
 }
 
 bool Window::pc_setup(int C) {
-    PromptBufs& b = pb_;
+    PromptBufs dry;   // W2's count (pc_count_ set): nothing is made; the bytes a setup from nothing allocates are added up
+    PromptBufs& b = pc_count_ ? dry : pb_;
     if (b.C >= C) return true;
     const double t0 = now_ms();
-    const bool first = b.C == 0;
+    const bool first = !pc_count_ && b.C == 0;
+    if (pc_count_) b.k4 = m5_layout();
     if (first) {
         b.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal",
                               "gemv.metal", "prompt.metal"});
@@ -101,44 +209,117 @@ bool Window::pc_setup(int C) {
     b.C = C;
     const size_t MT = (size_t) C;
     const int MB = (int) max_cells_ / 4 + 2;
-    b.maxrows = (int) MT * TOPK + NEXP * PC_TM;
+    b.tm = b.k4 && C >= 4096 ? pc_tm() : PC_TM;   // W1: wider tiles pay only at 4,096+ rows (2,048: more padding, no gain)
+    b.gu6 = b.k4 && pc_gu6().on;
+    if (b.gu6) b.tm = 16 * pc_gu6().ms;   // G1: the shared decode at every piece size
+    if (first && b.gu6) {
+        const PcGu6& g = pc_gu6();
+        std::fprintf(stderr, "strata metal: STRATA_METAL_PROMPT_GU6=%d,%d,%d,%d,%d: the routed experts' gate/up by %s on %d-row tiles, "
+                             "%d simdgroups a threadgroup; down by %s\n", g.ms, g.sg, g.dtn, g.dsg, g.al,
+                     g.al == 1 ? "mm_gu6a" : g.al == 2 ? "mm_gu6a (IQ2_S) / mm_gu6" : "mm_gu6", b.tm, g.sg,
+                     g.dsg ? "mm_down6" : "mm_down3");
+    }
+    b.maxrows = (int) MT * TOPK + NEXP * b.tm;
     const int nblk_max = ((int) MT * TOPK + 1023) / 1024;
-    auto F32 = [&](size_t n) { return cx_->alloc(4 * n); };
-    auto F16 = [&](size_t n) { return cx_->alloc(2 * n); };
+    auto A = [&](size_t n) {
+        if (pc_count_) { *pc_count_ += n; return mtl::Buffer{}; }
+        return cx_->alloc(n);
+    };
+    auto F32 = [&](size_t n) { return A(4 * n); };
+    auto F16 = [&](size_t n) { return A(2 * n); };
+    // PA1 (pc_alias): S* buffers are a phase's scratch - a GDN layer's, a QSA layer's, the routed experts', layer 0's PLE
+    // block's - laid out from the start of one shared buffer, phase by phase; the others keep memory of their own
+    const bool al = pc_alias() && !pc_noalias_;
+    enum { GDN, QSA, MOE, PLE, NPH };
+    std::vector<std::tuple<mtl::Buffer*, int, size_t>> pend;
+    auto S = [&](mtl::Buffer& d, int ph, size_t n) { if (al) pend.emplace_back(&d, ph, n); else d = A(n); };
+    auto S32 = [&](mtl::Buffer& d, int ph, size_t n) { S(d, ph, 4 * n); };
+    auto S16 = [&](mtl::Buffer& d, int ph, size_t n) { S(d, ph, 2 * n); };
+    // the stream (read across the phases and the layers), the buffers the host writes or reads (meta, pemb, normW) and
+    // Wout (both attention kinds write it): their own memory
     b.R = F32(MT * HC * N); b.bo = F32(MT * N); b.inj[0] = F32(MT * HC); b.inj[1] = F32(MT * HC); b.xn = F32(MT * HC * N);
+    if (pc_hc_bf16()) b.Rb = F16(MT * HC * N);   // bf16, the size of fp16
     b.xnh = F16(MT * HC * N); b.V = F32(MT * (LR + HC)); b.loh = F16(MT * LR); b.mixed = F32(MT * N); b.mixh = F16(MT * N);
-    b.qkv = F32(MT * 10240); b.z = F32(MT * 6144); b.al = F32(MT * 48); b.be = F32(MT * 48); b.yg = F32(MT * 6144);
-    b.ygh = F16(MT * 6144); b.gqn = F32(MT * 16 * 128); b.gkn = F32(MT * 16 * 128); b.gvc = F32(MT * 6144);
-    b.ggb = F32(MT * 48 * 2); b.gkq = F32(MT * 16); b.go = F32(MT * 6144);
-    b.qfull = F32(MT * 12288); b.kcur = F32(MT * 512); b.vcur = F32(MT * 512); b.iqr = F32(MT * 512); b.ikr = F32(MT * 128);
-    b.qcur = F32(MT * 24 * 256); b.qcurh = F16(MT * 24 * 256); b.qidx = F32(MT * 4 * 128); b.scores = F32(MT * MB);
-    b.qids = cx_->alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * 24 * 258); b.XQ = F32(4 * MT * 6144 + MT * 384);
-    b.xqh = F16(MT * 6144);
-    b.logits = F32(MT * NEXP); b.ids = cx_->alloc(4 * MT * TOPK); b.wts = F32(MT * TOPK);
-    b.bcnt = cx_->alloc(4 * (size_t) nblk_max * NEXP); b.boff = cx_->alloc(4 * (size_t) nblk_max * NEXP);
-    b.eoff = cx_->alloc(4 * NEXP); b.tiles = cx_->alloc(8 * (size_t) (b.maxrows / PC_TM + 1)); b.meta = cx_->alloc(64);
-    b.stok = cx_->alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = cx_->alloc(4 * MT * TOPK);
-    b.XS = F16((size_t) b.maxrows * N); b.HS = F16((size_t) b.maxrows * NFF); b.YE = F32((size_t) b.maxrows * N);
-    b.yr = F32(MT * N); b.gsh = F32(MT * NFF); b.ush = F32(MT * NFF); b.hh = F16(MT * NFF); b.ys = F32(MT * N); b.sgv = F32(MT);
-    b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR); b.Wqkv = F16((size_t) 10240 * N);
-    b.Wz = F16((size_t) 6144 * N); b.Wal = F16((size_t) 48 * N); b.Wbe = F16((size_t) 48 * N); b.Wout = F16((size_t) N * 6144);
-    b.Wq = F16((size_t) 12288 * N); b.Wk = F16((size_t) 512 * N); b.Wv = F16((size_t) 512 * N); b.Wiq = F16((size_t) 512 * N);
-    b.Wik = F16((size_t) 128 * N); b.Wr = F16((size_t) NEXP * N); b.Wsg = F16((size_t) N); b.Wshg = F16((size_t) NFF * N);
-    b.Wshu = F16((size_t) NFF * N); b.Wshd = F16((size_t) N * NFF);
-    // the PLE block's rows and projections
-    b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * 10240); b.pval = F32(MT * N); b.keyn = F32(MT * 10240);
-    b.qn = F32(MT * 10240); b.gated = F32(MT * 10240); b.normW = F32(MT * 10240);
-    b.Wpk = F16((size_t) 10240 * N); b.Wpv = F16((size_t) N * N);
+    b.meta = A(128);
+    b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR); b.Wout = F16((size_t) N * 6144);
+    b.pemb = F32(MT * N); b.normW = F32(MT * 10240);
+    // a GDN layer's scratch
+    S32(b.qkv, GDN, MT * 10240); S32(b.z, GDN, MT * 6144); S32(b.al, GDN, MT * 48); S32(b.be, GDN, MT * 48);
+    S32(b.yg, GDN, MT * 6144); S16(b.ygh, GDN, MT * 6144); S32(b.gqn, GDN, MT * 16 * 128); S32(b.gkn, GDN, MT * 16 * 128);
+    S32(b.gvc, GDN, MT * 6144); S32(b.ggb, GDN, MT * 48 * 2); S32(b.gkq, GDN, MT * 16); S32(b.go, GDN, MT * 6144);
+    S16(b.Wqkv, GDN, (size_t) 10240 * N); S16(b.Wz, GDN, (size_t) 6144 * N); S16(b.Wal, GDN, (size_t) 48 * N);
+    S16(b.Wbe, GDN, (size_t) 48 * N);
+    // a QSA layer's
+    S32(b.qfull, QSA, MT * 12288); S32(b.kcur, QSA, MT * 512); S32(b.vcur, QSA, MT * 512); S32(b.iqr, QSA, MT * 512);
+    S32(b.ikr, QSA, MT * 128);
+    const size_t QR = pc_qsa_rows() > 0 ? std::min(MT, (size_t) pc_qsa_rows()) : MT;   // Q1: the rows QSA's scratch holds
+    S32(b.qcur, QSA, MT * 24 * 256); S16(b.qcurh, QSA, MT * 24 * 256); S32(b.qidx, QSA, MT * 4 * 128); S32(b.scores, QSA, QR * MB);
+    S(b.qids, QSA, 4 * MT * PC_QB); S32(b.part, QSA, pc_qsa_1p() && b.k4 ? 16 : QR * PC_QCHUNKS * 24 * 258);
+    S32(b.XQ, QSA, pc_qsa_rows() > 0 && pc_qsa_merge_h() ? 16 : 4 * MT * 6144 + MT * 384);
+    S16(b.xqh, QSA, MT * 6144);
+    S16(b.Wq, QSA, (size_t) 12288 * N); S16(b.Wk, QSA, (size_t) 512 * N); S16(b.Wv, QSA, (size_t) 512 * N);
+    S16(b.Wiq, QSA, (size_t) 512 * N); S16(b.Wik, QSA, (size_t) 128 * N);
+    // the routed experts' (and the shared expert's)
+    S32(b.logits, MOE, MT * NEXP); S(b.ids, MOE, 4 * MT * TOPK); S32(b.wts, MOE, MT * TOPK);
+    S(b.bcnt, MOE, 4 * (size_t) nblk_max * NEXP); S(b.boff, MOE, 4 * (size_t) nblk_max * NEXP);
+    S(b.eoff, MOE, 4 * NEXP); S(b.tiles, MOE, 8 * (size_t) (b.maxrows / b.tm + 1));
+    if (b.gu6) { S(b.groups, MOE, 16 * (size_t) (b.maxrows / b.tm + 1)); S(b.dgroups, MOE, 16 * (size_t) (b.maxrows / b.tm + 1)); }
+    S(b.stok, MOE, 4 * (size_t) b.maxrows); S32(b.sw, MOE, b.maxrows); S(b.pos, MOE, 4 * MT * TOPK);
+    S16(b.XS, MOE, (size_t) b.maxrows * N); S16(b.HS, MOE, (size_t) b.maxrows * NFF); S32(b.YE, MOE, (size_t) b.maxrows * N);
+    S32(b.yr, MOE, MT * N); S32(b.gsh, MOE, MT * NFF); S32(b.ush, MOE, MT * NFF); S16(b.hh, MOE, MT * NFF); S32(b.ys, MOE, MT * N);
+    S32(b.sgv, MOE, MT);
+    S16(b.Wr, MOE, (size_t) NEXP * N); S16(b.Wsg, MOE, (size_t) N); S16(b.Wshg, MOE, (size_t) NFF * N);
+    S16(b.Wshu, MOE, (size_t) NFF * N); S16(b.Wshd, MOE, (size_t) N * NFF);
+    // layer 0's PLE block's rows and projections
+    S16(b.pembh, PLE, MT * N); S32(b.pkey, PLE, MT * 10240); S32(b.pval, PLE, MT * N); S32(b.keyn, PLE, MT * 10240);
+    S32(b.qn, PLE, MT * 10240); S32(b.gated, PLE, MT * 10240);
+    S16(b.Wpk, PLE, (size_t) 10240 * N); S16(b.Wpv, PLE, (size_t) N * N);
+    if (al) {   // each phase from the arena's start, its buffers page-aligned
+        constexpr size_t PG = 16384;
+        size_t end[NPH] = {}, top = 0;
+        std::vector<size_t> at(pend.size());
+        for (size_t i = 0; i < pend.size(); ++i) {
+            const auto& [d, ph, n] = pend[i];
+            at[i] = end[ph];
+            end[ph] += (n + PG - 1) / PG * PG;
+            top = std::max(top, end[ph]);
+        }
+        b.arena = A(top);
+        if (!pc_count_) {
+            for (size_t i = 0; i < pend.size(); ++i) *std::get<0>(pend[i]) = mtl::view(b.arena, at[i], std::get<2>(pend[i]));
+            if (first)
+                std::fprintf(stderr, "strata metal: STRATA_METAL_PROMPT_ALIAS=1: the scratch of a GDN layer, a QSA layer, the experts "
+                                     "and the PLE block share %.2f GB at %zu-row pieces (%.2f + %.2f + %.2f + %.2f GB apart)\n",
+                             top / 1e9, MT, end[GDN] / 1e9, end[QSA] / 1e9, end[MOE] / 1e9, end[PLE] / 1e9);
+        }
+    }
     if (pc_qsa_kvh() && b.k4 && b.kvh_k.ptr == nullptr) {   // R9: made here so init_slots' memory rule counts them
-        b.kvh_k = cx_->alloc((size_t) max_cells_ * 2 * 256 * 2);
-        b.kvh_v = cx_->alloc((size_t) max_cells_ * 2 * 256 * 2);
-        std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_KVH=1: a QSA layer's K/V decoded to fp16 once a prompt piece "
-                             "(2 x %.0f MB at %lld cells)\n", b.kvh_k.bytes / 1048576.0, (long long) max_cells_);
+        b.kvh_k = A((size_t) max_cells_ * 2 * 256 * 2);
+        b.kvh_v = A((size_t) max_cells_ * 2 * 256 * 2);
+        if (!pc_count_)
+            std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_KVH=1: a QSA layer's K/V decoded to fp16 once a prompt piece "
+                                 "(2 x %.0f MB at %lld cells)\n", b.kvh_k.bytes / 1048576.0, (long long) max_cells_);
     } else if (pc_qsa_kvh() && !b.k4 && first) {
         std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_KVH=1 needs the M5's matrix-unit layout (COOP_K4): off\n");
     }
     if (pc_qsa_merge_h() && first)
         std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_MERGE_H=1: the prompt path's QSA merge writes fp16 directly\n");
+    if (pc_qsa_rows() > 0 && first)
+        std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_ROWS=%d: a QSA layer's scores, picks, attention and merge run %d "
+                             "rows at a time (partials %.0f MB + scores %.0f MB at %zu-row pieces, not %.0f + %.0f)\n",
+                     pc_qsa_rows(), pc_qsa_rows(), b.part.bytes / 1048576.0, b.scores.bytes / 1048576.0, MT,
+                     MT * PC_QCHUNKS * 24 * 258 * 4 / 1048576.0, MT * (double) MB * 4 / 1048576.0);
+    if (pc_hc_bf16() && first)
+        std::fprintf(stderr, "strata metal: STRATA_METAL_HC_BF16=1: the prompt residual kept as bf16 from layer 1 to the final "
+                             "norm (%.0f MB)\n", b.Rb.bytes / 1048576.0);
+    if (pc_qsa_1p() && first)
+        std::fprintf(stderr, "strata metal: STRATA_METAL_QSA_1P=1: %s\n",
+                     b.k4 ? "a QSA layer's attention in one pass (qsa_attn_1p), no partials and no merge"
+                          : "needs the M5's matrix-unit layout (COOP_K4): off");
+    if (pc_count_) {   // W2's count: the PLE rows the first setup makes below (the helper reader's when it would open)
+        *pc_count_ += (pc_ple_first() && ple_on_ ? 4 * MT * N : 0) + (ple_ahead_mode() > 0 && ple_on_ ? 4 * MT * N : 0);
+        return true;
+    }
     if (pc_ple_first() && first && ple_on_) {   // R1b: the helper's reader opened once, here (init_slots' memory reading counts it)
         std::string e;
         const bool direct = ss_ && ss_->ple.table && ss_->ple.table->mode() == strata::kernels::PleIo::Direct;
@@ -159,11 +340,15 @@ bool Window::pc_setup(int C) {
         ple_ahead_buf_ = F32(MT * N);
     }
     // the expert GEMM tiles (prompt_chain's defaults): v3 gate/up 16,32,32,4 and down 16,64,32,2 with the M5 layout,
-    // else v2
-    b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 32; b.gu3[3] = 4;
-    b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 32; b.dn3[3] = 2;
+    // else v2; W1: TM rows a tile (mm_gu4 above 16)
+    b.gu3[0] = b.tm; b.gu3[1] = b.tm == 16 ? 32 : pc_gtn(b.tm); b.gu3[2] = 32; b.gu3[3] = 4;
+    b.dn3[0] = b.tm; b.dn3[1] = b.tm == 16 ? 64 : pc_dtn(b.tm); b.dn3[2] = 32; b.dn3[3] = 2;
     b.meta.as<uint32_t>()[2] = b.k4 ? NFF / (b.gu3[1] * b.gu3[3]) : NFF / 64;
     b.meta.as<uint32_t>()[5] = b.k4 ? N / (b.dn3[1] * b.dn3[3]) : N / 64;
+    if (b.gu6) {   // G1: mm_gu6's and mm_down6's column blocks (their group counts come from mm_group)
+        b.meta.as<uint32_t>()[11] = NFF / 32;
+        b.meta.as<uint32_t>()[14] = pc_gu6().dsg ? N / pc_gu6().dtn : 0;
+    }
     std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
                  C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
                  now_ms() - t0);
@@ -278,6 +463,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "act_f16"), {mtl::Arg::B(x), mtl::Arg::B(xh), mtl::Arg::V(nn)}, (nn + 255) / 256, 1, 256);
     };
     int cur_inj = 0;
+    bool rbf = false;   // N1: R lives in b.Rb (bf16) from here
     auto hc_read = [&](const std::string& pre, bool apply) {
         const gguf::Tensor &tn = T(pre + "_norm.weight"), &tdn = T(pre + "_down.weight"), &tin = T(pre + "_inject.weight"),
                            &tup = T(pre + "_up.weight");
@@ -286,7 +472,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         GrArgs a{N, HC, LR, (uint32_t) nT, apply ? 1u : 0u, eps_};
         PcEpiArgs ea{(uint32_t) nT, N, HC, LR};
         dq(tup, b.WU, 0, HC);
-        D(P_(b.lib, "gr_norm_h"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]), mtl::Arg::B(W_, tn.offset),
+        D(P_(b.lib, rbf ? "gr_norm_hb" : "gr_norm_h"), {mtl::Arg::B(rbf ? b.Rb : b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]), mtl::Arg::B(W_, tn.offset),
                                   mtl::Arg::B(b.xnh), mtl::Arg::V(a)}, HC, nT, 256);
         gemm(b.xnh, b.WD, b.V, nT, LR + HC, HC * N);
         D(P_(b.lib, "gr_epi_down"), {mtl::Arg::B(b.V), mtl::Arg::B(b.loh), mtl::Arg::B(b.inj[1 - cur_inj]), mtl::Arg::V(ea)},
@@ -301,6 +487,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     int gi = 0, qi = 0;
     for (int l = 0; l < 48; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
+        if (l == 1 && pc_hc_bf16()) {   // N1: layer 0 and its PLE block ran on fp32 R; bf16 from here
+            const uint32_t nr = (uint32_t) nT * HC * N;
+            D(P_(b.lib, "r_bf16"), {mtl::Arg::B(b.R), mtl::Arg::B(b.Rb), mtl::Arg::V(nr)}, (nr + 255) / 256, 1, 256);
+            rbf = true;
+        }
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
         if (l % 4 != 3) {
             dq(T(bl + "attn_qkv.weight"), b.Wqkv);
@@ -319,7 +510,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(W_, T(bl + "ssm_a").offset), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc),
                mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
               16 + 24, nT, 256);
-            D(P_(b.lgdn, "gdn_scanr_4", mtl::Constants().i(6, 0)),
+            D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
               {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
               48 * 4, 1, 32 * 4);
@@ -349,51 +540,71 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               33, nT, 256);
-            if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
+            // Q1: the rows in blocks of QR (one block, the whole piece, unless STRATA_METAL_QSA_ROWS is set); a block's rows
+            // are the cells pos0 + r0 .. and its scores and partials sit at the scratch's start
+            const int QR = pc_qsa_rows() > 0 ? pc_qsa_rows() : nT;
+            for (int r0 = 0; r0 < nT; r0 += QR) {
+            const int nr = std::min(QR, nT - r0);
+            const QsaArgs as{(uint32_t) (pos0 + r0), 0, (uint32_t) max_cells_, (uint32_t) nr, eps_};
+            const size_t o = (size_t) r0;
+            if (pos0 + r0 + nr > PC_QB) {   // some row's context is past the budget: the indexer selects
                 if (b.k4)
-                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                                 mtl::Arg::B(b.scores), mtl::Arg::V(a)},
-                      (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);
+                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx, o * 4 * 128 * 4), mtl::Arg::B(pooled_[(size_t) qi]),
+                                                 mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(b.scores), mtl::Arg::V(as)},
+                      (uint32_t) (((pos0 + r0 + nr) / 4 + 1 + 63) / 64), (nr + 15) / 16, 128);
                 else
-                    D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                              mtl::Arg::B(b.scores), mtl::Arg::V(a)},
-                      (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
+                    D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx, o * 4 * 128 * 4), mtl::Arg::B(pooled_[(size_t) qi]),
+                                              mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(b.scores), mtl::Arg::V(as)},
+                      (uint32_t) (((pos0 + r0 + nr) / 4 + 1 + 7) / 8), nr, 256);
             }
-            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids, o * PC_QB * 4), mtl::Arg::V(as)}, nr, 1, 1024);
             if (b.k4) {
-                const uint32_t nq = (uint32_t) nT * 24 * 256;
                 // R9 (STRATA_METAL_QSA_KVH=1): the layer's K/V rows [0, pos0 + nT) - every cell a pick can name, this
                 // piece's own included (qsa_prep wrote them) - decoded to fp16 once into the shared scratch, and
                 // qsa_attn_mm reads the halves (function constant 9): the same operand bits, so the same partials
                 const bool kvh = b.kvh_k.ptr != nullptr;
-                if (kvh) {
-                    const uint32_t nrow = (uint32_t) ((pos0 + nT) * 2);
-                    D(P_(b.lqsa, "qsa_kv_h"), {mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
-                                              mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.kvh_k), mtl::Arg::B(b.kvh_v), mtl::Arg::V(nrow)},
-                      (nrow * 64 + 255) / 256, 1, 256);
+                if (r0 == 0) {   // the whole piece's K/V halves and fp16 queries, once
+                    const uint32_t nq = (uint32_t) nT * 24 * 256;
+                    if (kvh) {
+                        const uint32_t nrow = (uint32_t) ((pos0 + nT) * 2);
+                        D(P_(b.lqsa, "qsa_kv_h"), {mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
+                                                  mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.kvh_k), mtl::Arg::B(b.kvh_v), mtl::Arg::V(nrow)},
+                          (nrow * 64 + 255) / 256, 1, 256);
+                    }
+                    D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                 }
-                D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
-                if (kvh)
+                if (kvh && pc_qsa_1p())   // D2: the attention and the merge's finish in one pass, into attn_output's operand
+                    D(P_(b.lqsa, "qsa_attn_1p", mtl::Constants().b(7, true), "qsa_attn_1p#k4"),
+                      {mtl::Arg::B(b.qcurh, o * 24 * 256 * 2), mtl::Arg::B(b.kvh_k), mtl::Arg::B(b.kvh_v),
+                       mtl::Arg::B(b.qids, o * PC_QB * 4), mtl::Arg::B(b.qfull, o * 12288 * 4), mtl::Arg::B(b.xqh, o * 6144 * 2),
+                       mtl::Arg::V(as)},
+                      2, nr, 128);
+                else if (kvh)
                     D(P_(b.lqsa, "qsa_attn_mm", mtl::Constants().b(7, true).b(9, true), "qsa_attn_mm#k4kvh"),
-                      {mtl::Arg::B(b.qcurh), mtl::Arg::B(b.kvh_k), mtl::Arg::B(b.kvh_v), mtl::Arg::B(ksc_[(size_t) qi]),
-                       mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
-                      PC_QCHUNKS, 2, 32, nT);
+                      {mtl::Arg::B(b.qcurh, o * 24 * 256 * 2), mtl::Arg::B(b.kvh_k), mtl::Arg::B(b.kvh_v), mtl::Arg::B(ksc_[(size_t) qi]),
+                       mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids, o * PC_QB * 4), mtl::Arg::B(b.part), mtl::Arg::V(as)},
+                      PC_QCHUNKS, 2, 32, nr);
                 else
                     D(P_(b.lqsa, "qsa_attn_mm", mtl::Constants().b(7, true), "qsa_attn_mm#k4"),
-                      {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
-                       mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
-                      PC_QCHUNKS, 2, 32, nT);
+                      {mtl::Arg::B(b.qcurh, o * 24 * 256 * 2), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
+                       mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids, o * PC_QB * 4),
+                       mtl::Arg::B(b.part), mtl::Arg::V(as)},
+                      PC_QCHUNKS, 2, 32, nr);
             } else {
-                D(P_(b.lqsa, "qsa_attn"), {mtl::Arg::B(b.qcur), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
-                                          mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids),
-                                          mtl::Arg::B(b.part), mtl::Arg::V(a)},
-                  PC_QCHUNKS, 2, 256, nT);
+                D(P_(b.lqsa, "qsa_attn"), {mtl::Arg::B(b.qcur, o * 24 * 256 * 4), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
+                                          mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids, o * PC_QB * 4),
+                                          mtl::Arg::B(b.part), mtl::Arg::V(as)},
+                  PC_QCHUNKS, 2, 256, nr);
             }
-            if (pc_qsa_merge_h()) {   // M1: the merge straight into attn_output's fp16 operand (= act_f16 of plane 0)
-                D(P_(b.lqsa, "qsa_merge_h"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.xqh), mtl::Arg::V(a)}, 24, nT, 256);
-            } else {
+            if (b.k4 && b.kvh_k.ptr != nullptr && pc_qsa_1p()) {
+                // D2: qsa_attn_1p wrote xqh
+            } else if (pc_qsa_merge_h()) {   // M1: the merge straight into attn_output's fp16 operand (= act_f16 of plane 0)
+                D(P_(b.lqsa, "qsa_merge_h"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull, o * 12288 * 4), mtl::Arg::B(b.xqh, o * 6144 * 2),
+                                             mtl::Arg::V(as)}, 24, nr, 256);
+            } else {   // one block only (Q1 needs M1): qsa_merge's planes are strided by the piece's rows
                 D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, 24, nT, 256);
                 act16(b.XQ, b.xqh, (size_t) nT * 6144);
+            }
             }
             gemm(b.xqh, b.Wout, b.bo, nT, N, 6144);
             ++qi;
@@ -410,7 +621,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t nt = (uint32_t) nT;
         D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt)}, (nT + 7) / 8, 1, 256);
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
-        PcMmPlanArgs pa{(uint32_t) nent, TOPK, NEXP, (uint32_t) PC_TM, (uint32_t) nblk};
+        PcMmPlanArgs pa{(uint32_t) nent, TOPK, NEXP, (uint32_t) b.tm, (uint32_t) nblk};
         const uint32_t nclr = (uint32_t) b.maxrows;
         D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
         D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -418,6 +629,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                 mtl::Arg::V(pa)}, 1, 1, NEXP);
         D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok),
                                  mtl::Arg::B(b.sw), mtl::Arg::B(b.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
+        if (b.gu6) {
+            const PcMmGroupArgs ga{NEXP, (uint32_t) b.tm, (uint32_t) pc_gu6().sg, (uint32_t) pc_gu6().dsg};
+            D(P_(b.lib, "mm_group"), {mtl::Arg::B(b.eoff), mtl::Arg::B(b.meta), mtl::Arg::B(b.groups), mtl::Arg::B(b.dgroups),
+                                     mtl::Arg::V(ga)}, 1, 1, NEXP);
+        }
         PcMmArgs ma{eg.offset, eu.offset, ed.offset, 0, 0, (uint32_t) ref::row_bytes(eg.type, N), (uint32_t) ref::row_bytes(ed.type, NFF),
                     N, NFF};
         ma.gu_stride = (uint64_t) ma.gu_row * NFF;
@@ -432,29 +648,42 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         ds.push_back(g);
         auto tl3 = [](const int* t) { return std::to_string(t[0]) + "_" + std::to_string(t[1]) + "_" + std::to_string(t[2]) + "_" + std::to_string(t[3]); };
         mtl::Dispatch gu;
-        if (b.k4) {
-            const std::string fn = "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
+        if (b.gu6) {
+            const bool al = pc_gu6().al == 1 || (pc_gu6().al == 2 && eg.type == 22);   // 22: IQ2_S
+            const std::string fn = (al ? "mm_gu6a_" : "mm_gu6_") + std::to_string(eg.type) + "_" + std::to_string(pc_gu6().ms) + "_32_32_" +
+                                   std::to_string(pc_gu6().sg);
+            gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.k4) {
+            const std::string fn = b.tm > 16 ? "mm_gu4_" + std::to_string(eg.type) + "_" + std::to_string(b.tm / 16) +
+                                                   tl3(b.gu3).substr(tl3(b.gu3).find('_'))
+                                             : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2_tile(eg.type);
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.k4 ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = b.gu6 ? 32 * pc_gu6().sg : b.k4 ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
+        if (b.gu6) { gu.args[3] = mtl::Arg::B(b.groups); gu.ind_off = 11 * 4; }
         ds.push_back(gu);
         mtl::Dispatch dn;
-        if (b.k4) {
+        if (b.gu6 && pc_gu6().dsg) {
+            const std::string fn = "mm_down6_" + std::to_string(ed.type) + "_" + std::to_string(pc_gu6().ms) + "_" + std::to_string(pc_gu6().dtn) +
+                                   "_32_" + std::to_string(pc_gu6().dsg);
+            dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.k4) {
             const std::string fn = "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2_tile(ed.type));
         }
         dn.args = {mtl::Arg::B(W_), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.k4 ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = b.gu6 && pc_gu6().dsg ? 32 * pc_gu6().dsg : b.k4 ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
+        if (b.gu6 && pc_gu6().dsg) { dn.args[3] = mtl::Arg::B(b.dgroups); dn.ind_off = 14 * 4; }
         ds.push_back(dn);
         const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
         D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
@@ -495,6 +724,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
+        if (rbf) {   // N1: back to fp32 for the final norm and every reader after it
+            const uint32_t nr = (uint32_t) nT * HC * N;
+            D(P_(b.lib, "r_f32"), {mtl::Arg::B(b.Rb), mtl::Arg::B(b.R), mtl::Arg::V(nr)}, (nr + 255) / 256, 1, 256);
+        }
         GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                 mtl::Arg::B(W_, T("output_hc_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
@@ -693,8 +926,23 @@ double Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t po
     return g;
 }
 
-// the prompt chain's chunk rows (Window::prompt; init_slots makes the prompt buffers at it, window_prompt_chunk reads it)
+// W2: the bytes pc_setup(C) allocates from nothing (pc_count_: no buffer made, pb_ untouched)
+size_t Window::pc_bytes(int C, bool alias) {
+    size_t n = 0;
+    pc_count_ = &n;
+    pc_noalias_ = !alias;
+    pc_setup(C);
+    pc_count_ = nullptr;
+    pc_noalias_ = false;
+    return n;
+}
+
+// the prompt chain's chunk rows (Window::prompt; init_slots makes the prompt buffers at it, window_prompt_chunk reads it).
+// W2 (STRATA_METAL_PROMPT_CHUNK_FIT=1 or 2): init_slots decides between 2,048 and STRATA_METAL_PROMPT_CHUNK by memory and
+// sets g_prompt_chunk; from then on every caller reads that
+int g_prompt_chunk = 0;
 static int prompt_chunk_cap() {
+    if (g_prompt_chunk > 0) return g_prompt_chunk;
     const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
     return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
 }
@@ -702,7 +950,7 @@ static int prompt_chunk_cap() {
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (bpending_) { err = "metal window: a batch window is not committed"; return false; }
-    static const int C = prompt_chunk_cap();
+    const int C = prompt_chunk_cap();   // (not cached: W2 sets it at init_slots)
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = 0;

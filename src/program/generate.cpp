@@ -4589,6 +4589,30 @@ int main(int argc, char** argv) {
             batch_mtp = false;
         }
     }
+#if defined(STRATA_GPU_METAL)
+    // copy drafts in slots (speed research 10-28; STRATA_BATCH_SFX=1, opt-in): each batch slot proposes the tokens that
+    // followed the longest earlier occurrence of its suffix (its own SuffixDrafter over its prompt and output, as the solo
+    // window's --suffix-draft does); the rows left of the window's 8 go to those proposals, a slot's draft rows right
+    // after its token's row (window_run_batch_groups), and each slot commits its kept prefix.  A proposal is taken from a
+    // match of at least STRATA_BATCH_SFX_MIN tokens (a,b,c: with 1-2, 3-4, 5+ slots writing; default 6,16,24 from
+    // tests/verify/sfx_cover.py), up to STRATA_BATCH_SFX_K (3) tokens a slot.  Rows sample as plain decoding does (each
+    // row its slot's sampler at its own position), so the tokens are plain decoding's when the rows are.
+    const bool batch_sfx = [] { const char* e = std::getenv("STRATA_BATCH_SFX"); return e != nullptr && std::atoi(e) == 1; }() &&
+                           !batch_mtp && o.batch >= 2;
+    const int sfx_k = [] { const char* e = std::getenv("STRATA_BATCH_SFX_K"); return e ? std::max(1, std::min(7, std::atoi(e))) : 3; }();
+    int sfx_min[3] = {6, 16, 24};
+    if (const char* e = std::getenv("STRATA_BATCH_SFX_MIN"))
+        std::sscanf(e, "%d,%d,%d", &sfx_min[0], &sfx_min[1], &sfx_min[2]);
+    if (batch_sfx)
+        std::fprintf(stderr, "strata generate: copy drafts in the batch slots (STRATA_BATCH_SFX): up to %d a slot, from a match of "
+                             "%d / %d / %d tokens (1-2 / 3-4 / 5+ slots writing)\n", sfx_k, sfx_min[0], sfx_min[1], sfx_min[2]);
+#else
+    const bool batch_sfx = false;
+    const int sfx_k = 0;
+    int sfx_min[3] = {0, 0, 0};
+    (void) sfx_k;
+    (void) sfx_min;
+#endif
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
@@ -8040,9 +8064,11 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        // --batch-mtp and copy drafts (STRATA_BATCH_SFX): slot rotation / a slot's draft rows make many layouts (LRU);
+        // 0.1.39 keeps all.  Both put more rows than slots in a window: the verifier holds kVerifyMaxT rows
+        if (batch_mtp || batch_sfx) ver.set_batch_graph_limit(64);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
+                      batch_mtp || batch_sfx ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
@@ -8580,8 +8606,17 @@ int main(int argc, char** argv) {
 #endif
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
+                // a K/V copy the bounds checks refused (conversation_snapshot.cpp window_room, the Metal runtime's copy
+                // check, 2026-10-31): this conversation is not parked (read again if it comes back) and the server goes on
+                const auto refused = [&]() {
+                    if (err.find("past its buffer") == std::string::npos &&
+                        err.find("conversation snapshot copy:") == std::string::npos) return false;
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                    err.clear();
+                    return true;
+                };
                 if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft0, err,
-                        std::move(reuse), &reused_bytes)) return false;
+                        std::move(reuse), &reused_bytes)) return refused();
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -8590,7 +8625,7 @@ int main(int argc, char** argv) {
                     strata::core::SavedConversation part;
                     if (!strata::core::conversation_snapshot_save(part, view_k, st->ss, g, draft_of(k), err,
                             std::move(stage_reuse[k]), &reused_bytes))
-                        return false;
+                        return refused();
                     image.stage_images.push_back(std::move(part));
                 }
                 const auto mem_after = strata::core::sample_host_memory();
@@ -10139,8 +10174,12 @@ int main(int argc, char** argv) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            bool sfx_synced = false;       ///< STRATA_BATCH_SFX: its drafter holds ids + x (rebuilt at its first window)
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // STRATA_BATCH_SFX: each slot's copy drafter, made at its first proposal and kept across its requests (reset then)
+        std::vector<std::unique_ptr<strata::spec::SuffixDrafter>> bsfx(bs.size());
+        int64_t bt_sfx_offered = 0;
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -10722,6 +10761,40 @@ int main(int argc, char** argv) {
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
+#if defined(STRATA_GPU_METAL)
+            if (batch_sfx) {
+                // copy drafts: every active slot its token's row, then its proposal from the rows left of the window's 8
+                // (slot order), each draft row after its slot's own
+                int na = 0;
+                for (const BSlot& x : bs) na += x.active ? 1 : 0;
+                int spare = strata::kernels::kVerifyMaxT - std::min(na, strata::kernels::kVerifyMaxT);
+                const int mm = na <= 2 ? sfx_min[0] : na <= 4 ? sfx_min[1] : sfx_min[2];
+                for (size_t b = 0; b < bs.size() && S < strata::kernels::kVerifyMaxT; ++b) {
+                    BSlot& x = bs[b];
+                    if (!x.active) continue;
+                    first[A] = S;
+                    active[A++] = (int) b;
+                    rows[S] = (int) b; tok[S] = x.x; pos[S] = x.p; ++S;
+                    const int64_t room = std::min<int64_t>({(int64_t) sfx_k, (int64_t) spare, o.max_context - x.p - 3,
+                                                            x.max_new - x.produced - 1});
+                    if (room <= 0 || x.stop) continue;
+                    std::unique_ptr<strata::spec::SuffixDrafter>& d = bsfx[b];
+                    if (!d) d = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) o.max_context + 4096);
+                    if (!x.sfx_synced) {
+                        d->reset();
+                        d->append(x.ids.data(), x.ids.size());
+                        d->append(x.x);
+                        x.sfx_synced = true;
+                    }
+                    int32_t prop[strata::kernels::kVerifyMaxT];
+                    const int k = d->propose((int) room, prop);
+                    if (k <= 0 || d->last_match() < mm) continue;
+                    for (int j = 0; j < k; ++j) { rows[S] = (int) b; tok[S] = prop[j]; pos[S] = x.p + 1 + j; ++S; }
+                    spare -= k;
+                    bt_sfx_offered += k;
+                }
+            } else
+#endif
             for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxT; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (bs[(size_t) b].active) {
@@ -10803,14 +10876,22 @@ int main(int argc, char** argv) {
 #endif
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
+            auto rows_of = [&](int a) { return (a + 1 < A ? first[a + 1] : S) - first[a]; };   // the slot's token + drafts
+            auto is_eos = [&](int32_t y) { return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end(); };
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
+                if (batch_sfx) {   // copy drafts: the drafts the target picked in order, up to an end token (room was checked at the offer)
+                    int k = 1;
+                    while (k < rows_of(a) && outb[i + k - 1] == tok[i + k] && !is_eos(outb[i + k - 1]) && !sl.stop) ++k;
+                    keep[b] = k;
+                    continue;
+                }
+                const bool eos = is_eos(outb[i]);
                 keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
                           sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            if (!(batch_mtp || batch_sfx ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -10827,7 +10908,7 @@ int main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[t]; r < first[t] + rows_of(t); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -10864,6 +10945,9 @@ int main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
+                // copy drafts: the drafter held ids + x; the kept outputs make it ids + x again (each kept draft was the
+                // output before it, the last output is the new x)
+                if (batch_sfx && sl.active && sl.sfx_synced) bsfx[(size_t) b]->append(outb + first[t], (size_t) keep[b]);
                 if (batch_mtp && sl.active) {
                     // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                     // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
@@ -10935,6 +11019,10 @@ int main(int argc, char** argv) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
                 }
+                if (batch_sfx)
+                    std::fprintf(stderr, "strata batch: copy drafts accepted %lld of %lld offered (%.1f%%)\n", (long long) bt_accepted,
+                                 (long long) bt_sfx_offered, 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_sfx_offered, 1));
+                bt_sfx_offered = 0;
                 if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
@@ -12741,6 +12829,14 @@ int main(int argc, char** argv) {
             // Only add a snapshot; the existing token and image checks still decide reuse.
             const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token) : -1;
+            // STRATA_CKPT_MSG_END=ID (opt-in; 248046 = <|im_end|>): the turn checkpoint goes in front of the token that
+            // closes the last message (and the newline after it), not at the new turn's header.  A client's side request
+            // sends the same conversation with text added to its LAST message - Claude Code's "Describe your most recent
+            // action", its compaction - so it differs 2 tokens before the header; a slot keeps the root and that
+            // checkpoint, so it read the whole conversation again from the root (2026-10-31: 165 such requests, 80-156K
+            // tokens each).  The chat's own next turn reads those 2 tokens again.
+            static const int64_t msg_end = env_count("STRATA_CKPT_MSG_END", -1);
+            turn_at = strata::program::message_end_checkpoint(ids, resume, turn_at, msg_end);
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
