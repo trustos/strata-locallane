@@ -433,7 +433,9 @@ int main() {
             const Block c_live{c.live.gdn.data(), c.live.gdn.capacity()};
             const size_t b_large = large_bytes(blocks_of(b));
             check(b_k.size() == 2, "K in two segments");
-            check(cache.put(std::move(a)) && cache.put(std::move(b)) && cache.put(std::move(c)) && cache.size() == 3, "three parked");
+            // b before a: parking a conversation drops the parked ones it extends (live_extended_by, upstream #6833), so
+            // b parked after a would replace it; parked first, b stays and a (shorter) stays beside it
+            check(cache.put(std::move(b)) && cache.put(std::move(a)) && cache.put(std::move(c)) && cache.size() == 3, "three parked");
             const size_t held = cache.bytes(), mapped = conversation_segments_mapped();
             check(held == a_bytes + b_bytes + c_bytes, "their bytes");
             check(emptied_by_macos(b_k[1]), "macOS empties the second K segment of the longest one");
