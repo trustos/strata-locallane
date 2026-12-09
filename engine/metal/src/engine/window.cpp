@@ -3166,7 +3166,14 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     if (b < 0 || b >= n_slot_sets()) { err = "metal window: no such batch slot"; return false; }
     activate(0);
     SeqSet& o = *sets_[(size_t) b + 1];
-    if (pend_fold_ > 0 || o.pend_fold > 0) { err = "metal window: a slot copy with a fold pending"; return false; }
+    if (o.pend_fold > 0 || (into_slot && pend_fold_ > 0)) { err = "metal window: a slot copy with a fold pending"; return false; }
+    if (!into_slot) {
+        // A restore replaces the main sequence's running state with the slot's (or, kv_only, the checkpoint restore that
+        // follows does), as checkpoint_restore and reset do: the fold its own last window left pending is not wanted - and
+        // could not run here anyway (fold reads the last window's projections, which a slot's window may have rewritten).
+        // Refusing it made the request read its whole prompt again (LocalLane 12-09: 6 a day, up to 163K tokens, 73 s).
+        pend_fold_ = 0;
+    }
     if (into_slot && mrope_on() && o.mrope.bytes > 0) {
         // the slot's positions from the request's table: its cells [0, upto) as they are (the K/V rows hold them rotated
         // already), then the text after them, one position a cell on from the last one (a prompt never ends in an image,
