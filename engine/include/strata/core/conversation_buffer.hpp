@@ -244,6 +244,11 @@ inline bool conversation_block_emptied(const void* p, size_t bytes) {
 /// A parked conversation's other large parts, a checkpoint's running state (~120 MB a checkpoint at this model's size,
 /// most of a short conversation's bytes): the same allocator, so their eviction gives memory back too.
 using ConversationBytes = std::vector<uint8_t, ConversationSegmentAlloc<uint8_t>>;
+#else
+// Other backends: conversations park in plain host memory - no mapped, file-backed or purgeable segments.
+inline bool conversation_segments_mmap() { return false; }
+inline bool conversation_segments_purgeable() { return false; }
+inline bool conversation_segments_external() { return false; }
 #endif
 
 namespace conversation_buffer_detail {
