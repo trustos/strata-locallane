@@ -12344,6 +12344,40 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
+def qwen4_picture_reader(eng: Path) -> Path | None:
+    """The program a Qwen4-35B-A3B build reads its mmproj with (strata-vision, docs/QWEN4_35B.md section 10): the engine component's
+    own when it carries one, else the one compiled here from tools/vision and kept in build-vision/ (compiled again when its sources
+    change). It is our own tower without CUDA: a GGUF build reads pictures with it on the CPU, and on a Mac the same program holds the
+    Metal tower (the CMake default there) that a .strata build's `gpu: true` asks for. The q4_lite component carries no reader
+    (strata_control/shape_engine.py EXTRA_PROGRAMS), so without this a fresh install had pictures off. The reader stays out of the
+    component's folder: that folder is signed, and an update replaces it. None when there is no reader and none can be compiled (the
+    desktop app runs only its bundled tools; a build that fails): said in one line, and pictures are off."""
+    own = Path(eng) / VEXE
+    if own.is_file():
+        return own
+    built, stamp = ROOT / "build-vision" / "bin" / VEXE, ROOT / "build-vision" / "BUILD.json"
+    try:
+        vsrc = source_hash(VISION_SOURCES)
+        try:
+            if built.is_file() and json.loads(stamp.read_text(encoding="utf-8")).get("vision_src") == vsrc:
+                return built
+        except (OSError, ValueError, AttributeError):
+            pass                                                          # no record, or one that cannot be read: compiled again
+        say(f"  Compiling the picture reader ({VEXE}, 1-3 minutes) ...")
+        cmake_build(ROOT / "tools" / "vision", ROOT / "build-vision", "strata-vision",
+                    ["-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=OFF"],
+                    find_vcvars() if WIN else None,
+                    "build-vision-cpu.bat" if WIN else "")
+        if not built.is_file():
+            raise OSError(f"{built} was not made")
+        stamp.write_text(json.dumps({"vision_src": vsrc}, indent=1), encoding="utf-8")
+    except (acquisition.AcquisitionRefused, SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the picture reader program ({VEXE}) is not in the engine package and could not be compiled here ({e}): pictures are off for now")
+        return None
+    ok(f"picture reader: {built}")
+    return built
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -12471,9 +12505,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     profile = (folder if (folder / qwen4_family.GGUF_PROFILE_FILE).is_file() else prep) / qwen4_family.GGUF_PROFILE_FILE     # the uniform expert profile the engine wants beside the pack (81,944 B)
     if not profile.is_file():
         qwen4_family.write_uniform_profile(profile)
-    reader = Path(eng) / VEXE
-    if mmproj is not None and not reader.is_file():
-        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+    reader = qwen4_picture_reader(Path(eng)) if mmproj is not None else None
+    if reader is None:
         mmproj = None
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
@@ -12782,9 +12815,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         fail("the tokenizer files (tokenizer.json and three small ones) were not found beside the model and no source could give them", f"put them in {folder / qwen4_family.TOKENIZER_DIR} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds them) and run this again")
     mtp_ok = qwen4_metal_prepare(mp, strata, ple_path, tok, mtp_strata)
     vision_ok = qwen4_metal_vision(mp, vision_strata) if vision else False
-    reader = Path(eng) / VEXE
-    if vision_ok and not reader.is_file():
-        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+    reader = qwen4_picture_reader(Path(eng)) if vision_ok else None
+    if reader is None:
         vision_ok = False
     ok(f"model prepared: {mp['gguf']}")
     ok(f"tokenizer: {mp['pack'] / 'tokenizer'}")

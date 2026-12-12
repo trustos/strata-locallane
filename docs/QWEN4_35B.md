@@ -198,7 +198,15 @@ Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.
 
 Qwen4-35B-A3B ships `mmproj-BF16.gguf` (0.9 GB, `qwen3vl_merger`).  The reader that works with this model is the
 0.2.25 own-tower `strata-vision` (no llama.cpp inside); the 0.1.59 `strata-vision` binary fails on the file's
-`qwen4` tokenizer ("unknown pre-tokenizer type").  Build it from the source tree:
+`qwen4` tokenizer ("unknown pre-tokenizer type").
+
+`setup.py` gets the reader itself (`qwen4_picture_reader`): the engine package's own when it carries one, else it
+compiles `terminal/tools/vision` into `terminal/build-vision/` and points the run config's `vision.exe` there (the
+q4_lite package carries no reader, so before this an install said "pictures are off for now" and wrote no `vision`
+section).  The reader is compiled again when its sources change.  Where nothing may be compiled (the desktop app) or
+the compile fails, the install goes on with pictures off and says so in one line.
+
+For an engine that was built by hand rather than installed, build the reader from the source tree:
 
 ```sh
 cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
