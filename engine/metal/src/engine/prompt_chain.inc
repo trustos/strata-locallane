@@ -314,6 +314,19 @@ bool Window::pc_setup(int C) {
             const strata_metal::MslLib L = strata_metal::lib_q4m_mm();
             lmm_ = cx_->compile(L.files, L.prelude);
         }
+    } else if (sx_on_) {
+        // Apple M1-M4 (!b.k4): simdgroup_half8x8 matrix-unit prompt kernels in lsx_ (q4m_moe.metal, no MPP dependency).
+        // Explicit Q4M_PF_SG=0/1 wins; otherwise active under STRATA_Q4_ARCH=1 (disabled in exact mode unless Q4M_PF_HL=1 / Q4M_HL=1).
+        const char* hl_e = std::getenv("Q4M_PF_HL");
+        if (!hl_e || !hl_e[0]) hl_e = std::getenv("Q4M_HL");
+        const bool hl_explicit_on = hl_e && hl_e[0] && std::atoi(hl_e) != 0;
+        if (strata::core::q4_arch_flag("Q4M_PF_SG", /*lossy=*/!hl_explicit_on)) {
+            b.sxsg = true;
+            const auto ti = f_.meta_str.find("qwen4exp.strata_tier");
+            const bool hl_def = ti != f_.meta_str.end() && ti->second == "balanced";
+            b.sxhl = (hl_e && hl_e[0]) ? (std::atoi(hl_e) != 0) : hl_def;
+            b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
+        }
     }
     if (b.dn3[0] != b.tm) { std::fprintf(stderr, "strata metal: STRATA_PROMPT_GU/DN tile heights differ: using %d for both\n", b.tm); b.dn3[0] = b.tm; }
     b.maxrows = (int) MT * TOPK + nexp_ * b.tm;
@@ -347,6 +360,15 @@ bool Window::pc_setup(int C) {
     b.meta = A(128);
     b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR); b.Wout = F16((size_t) N * G_QOUT);
     b.pemb = K(4 * MT * N); b.normW = F32(MT * G_HCD);
+    {   // upstream 12-12 (pr2.4), both opt-in: the WY chunked GDN prompt scan and rotated fp16 activations
+        auto flag_on = [](const char* name) {
+            if (const char* e = std::getenv(name); e && e[0]) return std::atoi(e) != 0;
+            if (const char* a = std::getenv("STRATA_Q4_ARCH"); a && a[0]) return std::atoi(a) != 0;
+            return false;
+        };
+        b.gwy = std::getenv("Q4M_GDN_WY") != nullptr && std::atoi(std::getenv("Q4M_GDN_WY")) != 0;
+        b.rot_act = rot_ && (N & 127) == 0 && (G_ZV & 127) == 0 && (G_QOUT & 127) == 0 && (NFF & 127) == 0 && flag_on("Q4S_ROT_ACT");
+    }
     if (had_on_) b.mixr = F32(MT * N);
     if (pc_pf_i8()) {
         // the widest activation row and the most weight rows of a dense prompt GEMM that PF_I8 takes (pc_chunk's gemm: Flash-Next 6144 and 12288)
@@ -364,7 +386,17 @@ bool Window::pc_setup(int C) {
     } else {
         S32(b.qkv, GDN, MT * G_CONV); S32(b.z, GDN, MT * G_ZV); S32(b.al, GDN, MT * G_HV); S32(b.be, GDN, MT * G_HV);
     }
-    S32(b.yg, GDN, MT * G_ZV); S16(b.ygh, GDN, MT * G_ZV); S32(b.gqn, GDN, MT * G_HK * G_SS); S32(b.gkn, GDN, MT * G_HK * G_SS);
+    S32(b.yg, GDN, MT * G_ZV); S16(b.ygh, GDN, MT * G_ZV); if (!b.gwy) { S32(b.gqn, GDN, MT * G_HK * G_SS); S32(b.gkn, GDN, MT * G_HK * G_SS); }
+    if (b.gwy) {   // Q4M_GDN_WY: q/k padded to 32-row chunks, the padding kept zero - so memory of their own, not the shared scratch
+        const size_t MT32 = ((MT + 31) / 32) * 32, ncm = (MT + 31) / 32;
+        b.gqn = F32(MT32 * G_HK * G_SS); b.gkn = F32(MT32 * G_HK * G_SS);
+        if (b.gqn.ptr) std::memset(b.gqn.ptr, 0, MT32 * G_HK * G_SS * 4);
+        if (b.gkn.ptr) std::memset(b.gkn.ptr, 0, MT32 * G_HK * G_SS * 4);
+        b.gwy_U = F32((size_t) G_HV * ncm * 32 * G_SS);
+        b.gwy_W = F32((size_t) G_HV * ncm * 32 * G_SS);
+        b.gwy_lg = F32((size_t) G_HV * ncm * 32);
+        b.gwy_M = F32((size_t) G_HV * ncm * 32 * 32);
+    }
     S32(b.gvc, GDN, MT * G_ZV); S32(b.ggb, GDN, MT * G_HV * 2); S32(b.gkq, GDN, MT * G_HK); S32(b.go, GDN, MT * G_ZV);
     if (b.fused) {
         S16(b.Wcat, GDN, (size_t) G_GDNF * N);
@@ -392,7 +424,7 @@ bool Window::pc_setup(int C) {
     // (upstream 12-08: the .strata matrix-unit experts' hi/lo activations double XS and HS, and their gate/up rows need GU)
     S16(b.XS, MOE, (size_t) b.maxrows * N * (b.sxhl ? 2 : 1)); S16(b.HS, MOE, (size_t) b.maxrows * NFF * (b.sxhl ? 2 : 1));
     S32(b.YE, MOE, (size_t) b.maxrows * N);
-    if (b.sxmm) S32(b.GU, MOE, (size_t) b.maxrows * NFF);
+    if (b.sxmm || b.sxsg) S32(b.GU, MOE, (size_t) b.maxrows * NFF);
     S32(b.yr, MOE, MT * N); S32(b.gsh, MOE, MT * NFF); S32(b.ush, MOE, MT * NFF); S16(b.hh, MOE, MT * NFF); S32(b.ys, MOE, MT * N);
     S32(b.sgv, MOE, MT);
     S16(b.Wr, MOE, (size_t) nexp_ * N); S16(b.Wsg, MOE, (size_t) N); S16(b.Wshg, MOE, (size_t) NFF * N);
@@ -709,10 +741,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         PcDqArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(t.type, n_in), perm};
         D(P_(b.lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W_, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
           (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64);
-        if (rot_ && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
+        if (rot_ && !b.rot_act && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
             const uint32_t nk = (uint32_t) n_in;
             D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)}, (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
         }
+    };
+    auto rot16 = [&](const mtl::Buffer& xh, int n_cols) {
+        if (!b.rot_act) return;
+        const uint32_t nk = (uint32_t) n_cols;
+        D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(xh), mtl::Arg::V(nk)}, (uint32_t) ((n_cols / 128 + 3) / 4), (uint32_t) nT, 128);
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {
         const uint32_t nn = (uint32_t) n;
@@ -737,6 +774,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "gemm_hc_up_64_64_4"), {mtl::Arg::B(b.loh), mtl::Arg::B(b.WU), mtl::Arg::B(b.xnh), mtl::Arg::B(b.mixed),
                                            mtl::Arg::B(b.mixh), mtl::Arg::V(g), mtl::Arg::V(ea)},
           HC * N / 64, (nT + 63) / 64, 128);
+        rot16(b.mixh, N);
         cur_inj = 1 - cur_inj;
     };
     const int hp = hp_;
@@ -749,6 +787,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             rbf = true;
         }
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, b.mixed, N, tap_pro_buf(b.C + MAXT), nT);   // DFlash2 block-input
         if (l % G_QI != G_QI - 1) {
             dq(T(bl + "ssm_out.weight"), b.Wout);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
@@ -781,10 +820,23 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             }
-            D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
-              {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
-               mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-              G_HV * 4, 1, 32 * 4);
+            if (b.gwy && nT >= 32) {
+                const uint32_t nc = (uint32_t) ((nT + 31) / 32);
+                D(P_(b.lgdn, "gdn_cprep2", mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
+                   mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M), mtl::Arg::V(ga)},
+                  G_HV, nc, 256);
+                D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn),
+                   mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                   mtl::Arg::B(b.go), mtl::Arg::V(ga)},
+                  G_HV * 4, 1, 128);
+            } else {
+                D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
+                   mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
+                  G_HV * 4, 1, 32 * 4);
+            }
             if (b.fused)
                 D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
                   {mtl::Arg::B(b.go), mtl::Arg::B(b.yf, (size_t) 4 * G_CONV), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
@@ -794,6 +846,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 D(P_(b.lgdn, "gdn_post"), {mtl::Arg::B(b.go), mtl::Arg::B(b.z), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
                                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
+            rot16(b.ygh, G_ZV);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
             ++gi;
         } else {
@@ -885,6 +938,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
             }
+            rot16(b.xqh, G_QOUT);
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
             ++qi;
         }
@@ -966,6 +1020,46 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                     dn.tg[0] = 32 * b.dn3[3];
                     dn.indirect = &b.meta;
                     dn.ind_off = 5 * 4;
+                    ds.push_back(dn);
+                }
+                const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+                D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)}, (nT * N + 255) / 256, 1, 256);
+            } else if (b.sxsg) {
+                // M1-M4 simdgroup_half8x8 grouped expert GEMMs (TM = 16, TN = 32, 4 simdgroups = 128 threads)
+                const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
+                PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, 16u, (uint32_t) nblk, (uint32_t) ((NFF + 31) / 32), (uint32_t) ((N + 31) / 32)};
+                const uint32_t nclr = (uint32_t) b.maxrows;
+                D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
+                D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                D(P_(b.lib, "mm_scan"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta), mtl::Arg::V(pa)}, 1, 1, nexp_);
+                D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok), mtl::Arg::B(b.sw), mtl::Arg::B(b.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                struct QmSgArgs { int32_t layer_base, n_embd, n_ff, hl; } qa{l * nexp_, N, NFF, b.sxhl ? b.maxrows : 0};
+                {
+                    mtl::Dispatch g;
+                    g.p = P_(lsx_, "q4m_sg_gather");
+                    g.args = {mtl::Arg::B(sxp_xr_), mtl::Arg::B(b.stok), mtl::Arg::B(b.XS), mtl::Arg::V(qa)};
+                    g.tg[0] = 256; g.indirect = &b.meta; g.ind_off = 8 * 4;
+                    ds.push_back(g);
+                }
+                {
+                    mtl::Dispatch gu;
+                    gu.p = P_(lsx_, "q4m_sg_gu");
+                    gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.XS), mtl::Arg::B(b.GU), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    gu.tg[0] = 128; gu.indirect = &b.meta; gu.ind_off = 2 * 4;
+                    ds.push_back(gu);
+                }
+                {
+                    mtl::Dispatch ac;
+                    ac.p = P_(lsx_, "q4m_sg_act");
+                    ac.args = {mtl::Arg::B(b.GU), mtl::Arg::B(b.HS), mtl::Arg::V(qa)};
+                    ac.tg[0] = 32 * (NFF / 128); ac.indirect = &b.meta; ac.ind_off = 8 * 4;
+                    ds.push_back(ac);
+                }
+                {
+                    mtl::Dispatch dn;
+                    dn.p = P_(lsx_, "q4m_sg_dn");
+                    dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    dn.tg[0] = 128; dn.indirect = &b.meta; dn.ind_off = 5 * 4;
                     ds.push_back(dn);
                 }
                 const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
@@ -1070,12 +1164,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
+        rot16(b.hh, NFF);
         gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
         gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N);
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
