@@ -240,10 +240,10 @@ bool Window::pc_setup(int C) {
     if (b.pemb.ptr) cx_->free(b.pemb);   // not among b.owned: R1 / R1b swap it with their own rows' buffer (pc_chunk)
     const mtl::Buffer kvh_k = b.kvh_k, kvh_v = b.kvh_v;   // R9's scratch does not depend on the chunk: kept
     b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};   // (re)allocated below for the larger chunk
-    // the v3 register-operand chain covers the ordinary quant types and the pair trellis (TQP5/6/7, 147-149, whose
-    // W8 shares one window between the lane's runs); the TQK trio (144-146) has the v2 kernels only
+    // the v3 register-operand chain covers every expert type; the trellis trio (TQ2_T, TQK6, TQK7, 144-146) since the
+    // LocalLane W4 / W8 decoders (bitwise the v2 kernels); STRATA_METAL_TQ_V3=0 keeps those on v2
     const int egt = T("blk.0.ffn_gate_exps.weight").type;
-    b.v3e = b.k4 && (egt < 144 || egt >= 147);
+    b.v3e = b.k4 && (egt < 144 || egt >= 147 || tq_v3());
     b.kvh_k = kvh_k;
     b.kvh_v = kvh_v;
     b.C = C;

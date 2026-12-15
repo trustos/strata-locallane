@@ -590,6 +590,33 @@ template <int KB, int BB> struct W4Tqp {
 template <> struct W4<T_TQP5> { static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) { return W4Tqp<5, 42>::run(row, k, tab); } };
 template <> struct W4<T_TQP6> { static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) { return W4Tqp<6, 50>::run(row, k, tab); } };
 template <> struct W4<T_TQP7> { static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) { return W4Tqp<7, 58>::run(row, k, tab); } };
+// ---- the trellis trio (TQ2_T / TQK6 / TQK7, ggml 144 / 145 / 146: Gyro-M / Gyro-S) --------------------------------
+// A 128-value block is 32 steps of 4 weights, so the lane's run k .. k + 3 is exactly step t = (k & 127) >> 2: one 15-bit
+// state, two codebook points.  TQ2_T's state is two neighbouring stream bytes (qs[(t + 31) % 32] << 8 | qs[t]); TQK's the 16
+// stream bits from bit (31 - t) * K, circular over 2 * K u16 words.  Same arithmetic as quant.metal's deq_tq.
+static inline float4 tq_step4(uint s, threadgroup const uint* tab) {
+    const uint x = (s & 0x7FFFu) * 0x9e3779b1u;
+    return float4(float2(as_type<half2>(g_tq(tab, x >> 21))), float2(as_type<half2>(g_tq(tab, (x >> 10) & 2047u))));
+}
+template <> struct W4<T_TQ2T> {
+    static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) {
+        device const uchar* b = row + (k >> 7) * 34;
+        const int t = (k & 127) >> 2;
+        return half4(tq_step4((uint(b[2 + ((t + 31) & 31)]) << 8) | uint(b[2 + t]), tab) * rdh(b));
+    }
+};
+template <int KB, int BB> struct W4Tqk {
+    static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) {
+        device const uchar* b = row + (k >> 7) * BB;
+        device const ushort* qs16 = (device const ushort*)(b + 2);
+        constexpr int NW = 2 * KB;
+        const int off = (31 - ((k & 127) >> 2)) * KB, wb = off >> 4, r = off & 15;
+        const uint v = uint(qs16[wb]) | (uint(qs16[wb + 1 >= NW ? wb + 1 - NW : wb + 1]) << 16);
+        return half4(tq_step4(v >> r, tab) * rdh(b));
+    }
+};
+template <> struct W4<T_TQK6> { static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) { return W4Tqk<6, 26>::run(row, k, tab); } };
+template <> struct W4<T_TQK7> { static inline half4 run(device const uchar* row, int k, threadgroup const uint* tab) { return W4Tqk<7, 30>::run(row, k, tab); } };
 // W8<F>: the runs k .. k + 3 and k + 16 .. k + 19 of a row (k % 32 < 16): one 32-group, so the per-group fields (scale,
 // sign word) are read once.  The generic one is two W4.
 // ---- the K-quant / legacy-quant W4 decoders (the UD-Q4/5/6_K_XL packs' experts): values k .. k + 3 (k % 4 == 0)
@@ -820,6 +847,17 @@ template <> struct W8<T_NVFP4> {   // k and k+16 are adjacent 16-value sub-block
         }
         a = half4(qa * sc0);
         b = half4(qb * sc1);
+    }
+};
+template <> struct W8<T_TQ2T> {   // steps t and t + 4 (t % 8 < 4) of one 128-value block: one d, the state bytes read together
+    static inline void run(device const uchar* row, int k, threadgroup const uint* tab, thread half4& a, thread half4& b) {
+        device const uchar* bl = row + (k >> 7) * 34;
+        const int t = (k & 127) >> 2;
+        device const uchar* q = bl + 2 + t;
+        const float d = rdh(bl);
+        const uint s0 = (uint(t ? q[-1] : bl[33]) << 8) | uint(q[0]), s1 = (uint(q[3]) << 8) | uint(q[4]);
+        a = half4(tq_step4(s0, tab) * d);
+        b = half4(tq_step4(s1, tab) * d);
     }
 };
 // (a W8<T_Q2_0> sharing the block scale was measured slower than the two W4 of the generic one: 5.5 vs 3.5-4.2 ms)
@@ -1235,6 +1273,7 @@ kernel void mm_down3(device const uchar* W [[buffer(0)]], device const half* HS 
     MMDN3(F, 16, 32, 16, 2) MMDN3(F, 32, 32, 32, 2) MMDN3(F, 16, 64, 32, 1) MMDN3(F, 16, 64, 32, 4)     MMDN3(F, 16, 64, 16, 2) MMDN3(F, 16, 32, 16, 4) MMDN3(F, 16, 64, 32, 5) MMDN3(F, 16, 64, 16, 4)
 MM3_GU(T_Q2_K) MM3_GU(T_Q3_K) MM3_GU(T_Q4_K) MM3_GU(T_Q5_K) MM3_GU(T_Q6_K) MM3_GU(T_Q8_0) MM3_GU(T_IQ4_XS) MM3_GU(T_Q2_0) MM3_GU(T_IQ3_XXS) MM3_GU(T_IQ2_XXS) MM3_GU(T_IQ2_XS) MM3_GU(T_IQ2_S) MM3_GU(T_IQ3_S) MM3_GU(T_NVFP4)
 MM3_GU(T_TQP5) MM3_GU(T_TQP6) MM3_GU(T_TQP7)   // the pair trellis on the register-operand chain (COOP_K4)
+MM3_GU(T_TQK6) MM3_GU(T_TQ2T)   // the trellis trio on it (W4 = one step)
 MM3_GU(T_IQ1_M)   // the GSQ IQ2_XS pack's IQ1_M expert gate/up on the register-operand chain (W8<T_IQ1_M> above; #4886 added mm_gu and mm_gu2 only)
 MM3_DN(T_Q2_0) MM3_DN(T_IQ4_NL) MM3_DN(T_Q5_1) MM3_DN(T_Q5_0) MM3_DN(T_Q8_0) MM3_DN(T_IQ3_XXS) MM3_DN(T_NVFP4)
 MM3_DN(T_IQ2_XXS) MM3_DN(T_IQ2_XS) MM3_DN(T_IQ2_S)   // the Qwen4 GSQ-RCO IQ2 downs
@@ -1242,6 +1281,7 @@ MM3_DN(T_IQ2_XXS) MM3_DN(T_IQ2_XS) MM3_DN(T_IQ2_S)   // the Qwen4 GSQ-RCO IQ2 do
 MM3_DN(T_Q2_K) MM3_DN(T_Q4_K) MM3_DN(T_Q5_K) MM3_DN(T_Q6_K) MM3_DN(T_Q3_K) MM3_DN(T_IQ4_XS) MM3_DN(T_IQ3_S)
 #endif
 MM3_DN(T_TQP5) MM3_DN(T_TQP6) MM3_DN(T_TQP7)
+MM3_DN(T_TQK7) MM3_DN(T_TQ2T)
 // 64-row down tiles, for mm_gu4 MS 4's plan
 #define MM3_DN64(F) MMDN3(F, 64, 32, 32, 2) MMDN3(F, 64, 64, 32, 2) MMDN3(F, 64, 32, 32, 4) MMDN3(F, 64, 16, 32, 4)
 MM3_DN64(T_Q2_0) MM3_DN64(T_IQ4_NL)
@@ -1348,6 +1388,7 @@ kernel void mm_gu4(device const uchar* W [[buffer(0)]], device const half* XS [[
     MMGU4(F, 4, 32, 32, 4) MMGU4(F, 4, 32, 32, 2) MMGU4(F, 4, 16, 32, 4) MMGU4(F, 4, 16, 32, 8)
 MM4_GU(T_Q2_0) MM4_GU(T_IQ3_XXS) MM4_GU(T_IQ2_XXS) MM4_GU(T_IQ2_XS) MM4_GU(T_IQ2_S) MM4_GU(T_IQ3_S) MM4_GU(T_IQ4_XS)
 MM4_GU(T_Q2_K) MM4_GU(T_Q3_K) MM4_GU(T_Q4_K) MM4_GU(T_Q5_K) MM4_GU(T_Q6_K) MM4_GU(T_Q8_0) MM4_GU(T_NVFP4)
+MM4_GU(T_TQK6) MM4_GU(T_TQ2T)
 
 // mm_gu6: mm_gu4 with the decode shared by the threadgroup.  Its SG simdgroups take up to SG consecutive tiles
 // (16 * MS rows each) of one expert and the same TN output columns; per K step the threadgroup decodes the TN x TK
@@ -1678,6 +1719,7 @@ template [[host_name("mm_gu6p8_32_4")]] kernel decltype(mm_gu6p8<32, 4>) mm_gu6p
 #define MM6_GU(F) MMGU6(F, 2, 32, 32, 4) MMGU6(F, 2, 32, 32, 2) MMGU6(F, 2, 32, 32, 8) MMGU6(F, 1, 32, 32, 4) \
     MMGU6(F, 1, 32, 32, 8) MMGU6(F, 2, 16, 32, 4)
 MM6_GU(T_Q2_0) MM6_GU(T_IQ3_XXS) MM6_GU(T_IQ2_XXS) MM6_GU(T_IQ2_XS) MM6_GU(T_IQ2_S) MM6_GU(T_IQ3_S) MM6_GU(T_IQ4_XS)
+MM6_GU(T_TQK6) MM6_GU(T_TQ2T)
 
 // mm_group (for mm_gu6 / mm_down6, after mm_scan): each expert's tiles in groups of a.sg (gate/up) and a.dsg (down; 0:
 // no down groups, mm_down3 runs) consecutive tiles, in expert order: groups[i] / dgroups[i] = (expert, first row, tiles,
@@ -1784,6 +1826,7 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
 #define MM6_DN(F) MMDN6(F, 1, 32, 32, 8) MMDN6(F, 1, 64, 32, 8) MMDN6(F, 1, 32, 32, 4) MMDN6(F, 1, 64, 32, 4) \
     MMDN6(F, 2, 32, 32, 4) MMDN6(F, 2, 64, 32, 4) MMDN6(F, 1, 64, 32, 16)
 MM6_DN(T_Q2_0) MM6_DN(T_IQ4_NL) MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
+MM6_DN(T_TQK7) MM6_DN(T_TQ2T)
 
 // mm_gu5: mm_gu3 (COOP_K4 layout, TK 32) with the threadgroup's weight rows staged block by block (QK = 256 values a
 // row, gate and up) into threadgroup memory by coalesced ushort loads, the lanes decoding from there: the decode's
@@ -2080,7 +2123,9 @@ MM6R_DN(T_Q5_1) MM6R_DN(T_Q8_0)
 // the other sets' types (UD-IQ4_XS-v31, IQ3_S): the one tile shape the engine uses (MS 4; gate/up TN 16, down TN 32, SG 4)
 #define MM6R_GU1(F) MMGU6R(F, 4, 16, 32, 4)
 #define MM6R_DN1(F) MMDN6R(F, 4, 32, 32, 4)
+MM6R_GU1(T_TQK6) MM6R_GU1(T_TQ2T)
 MM6R_GU1(T_Q2_K) MM6R_GU1(T_Q3_K) MM6R_GU1(T_Q6_K) MM6R_GU1(T_Q8_0) MM6R_GU1(T_IQ3_XXS) MM6R_GU1(T_IQ2_S) MM6R_GU1(T_IQ4_XS) MM6R_GU1(T_IQ3_S) MM6R_GU1(T_IQ2_XS) MM6R_GU1(T_IQ2_XXS) MM6R_GU1(T_NVFP4)
+MM6R_DN1(T_TQK7) MM6R_DN1(T_TQ2T)
 MM6R_DN1(T_Q5_0) MM6R_DN1(T_IQ4_NL) MM6R_DN1(T_Q2_0) MM6R_DN1(T_IQ3_XXS) MM6R_DN1(T_NVFP4)
 #ifdef STRATA_KQ_DOWN
 MM6R_DN1(T_Q2_K) MM6R_DN1(T_Q4_K) MM6R_DN1(T_Q5_K) MM6R_DN1(T_Q6_K) MM6R_DN1(T_Q3_K) MM6R_DN1(T_IQ4_XS) MM6R_DN1(T_IQ3_S)

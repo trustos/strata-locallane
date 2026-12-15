@@ -198,6 +198,11 @@ std::string row_logits(const float* lg, int n) {
 }
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
+// the trellis experts' prompt GEMMs (Gyro) on the M5's register-operand kernels; the answers are the v2 kernels' bit for bit
+bool tq_v3() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_TQ_V3"); return !(e && std::string(e) == "0"); }();
+    return on;
+}
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
 // the threadgroup copy's values, 3-7% faster on the M5 Max; STRATA_METAL_CTAB=0 turns it off
 bool metal_ctab() {
@@ -4088,7 +4093,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.k4 = ::coop_k4(*cx_);
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
-    if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
+    if (T("blk.0.ffn_gate_exps.weight").type >= 144 && !tq_v3()) p.gu_v3 = p.dn_v3 = false;   // STRATA_METAL_TQ_V3=0: the v2 kernels
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
     p.flash = eq ? std::string(eq) == "flash" : p.k4;
     if (window_kv4()) p.flash = false;   // qsa_flash reads int8 K/V only (qsa_prompt.metal)
