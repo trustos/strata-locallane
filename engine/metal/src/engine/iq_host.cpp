@@ -15,13 +15,13 @@ namespace {
 // agentionai's trellis types (Gyro): TQ2_T (144), TQK6 (145), TQK7 (146); 128 weights a block
 bool is_tq(int t) { return t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149; }
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;   // 14: Q6_K (Unsloth's Q5/Q6 gate/up)
+    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 ||
+           t == 11 || t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;   // 10: Q2_K (the ISTA Q4_K_S build's gate/up); 14: Q6_K (Unsloth's Q5/Q6 gate/up)
 }
 // values per block of the types the grouped expert kernels take (0 = none): STRATA_GU_FMTS / STRATA_D_FMTS
 int gu_qk(int t) {
     switch (t) {
-        case 16: case 17: case 18: case 21: case 22: case 23: case 29: case 12: case 13: case 14: return 256;
+        case 16: case 17: case 18: case 21: case 22: case 23: case 29: case 10: case 11: case 12: case 13: case 14: return 256;   // 10: Q2_K, 11: Q3_K (moe.metal GU_SET since the UD-Q2/Q3_K_XL packs)
         case 42: return 64;
         case 144: case 145: case 147: case 148: case 149: return 128;   // TQ2_T / TQK6 / TQP5-7 gate/up (the CUDA engine's STRATA_GU_FMTS)
         case 8: return 32;   // Q8_0 (the UD-Q5/Q6_K_XL packs); Q5_0 / Q4_0 / Q4_1 gate/up have no Metal kernel (moe.metal GU_SET)
@@ -54,6 +54,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);   // Q2_K (the ISTA Q4_K_S build's gate/up)
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
